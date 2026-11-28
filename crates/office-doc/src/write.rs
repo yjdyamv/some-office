@@ -426,6 +426,55 @@ pub struct CommentSpec {
 /// Bookmarks are pure CP ranges: unlike footnotes and comments they put no
 /// character in the text, so a document that has them is byte-identical to one
 /// that does not apart from the three tables (`docs/doc.md` §14.18).
+/// One paragraph style in the style sheet.
+///
+/// The style sheet is the array of styles Word shows in the style gallery; a
+/// paragraph joins one through [`ParaProps::style_id`], which is the style's
+/// index in the `Documents::styles` array. Writing no styles leaves the sheet
+/// with the single unnamed `Normal` style the writer has always emitted.
+#[derive(Clone, Debug)]
+pub struct StyleSpec<'a> {
+    /// The name Word shows in the style pane, for example `Heading 1`.
+    pub name: &'a str,
+    /// The style this one inherits from, as an index into the same array; the
+    /// caller-written properties win over the inherited ones.
+    pub based_on: Option<u16>,
+    /// Paragraph properties the style carries (`sprmP*`).
+    pub para: ParaProps,
+    /// Character properties the style carries (`sprmC*`).
+    pub char_props: CharProps,
+}
+
+impl<'a> StyleSpec<'a> {
+    /// A style with a name and nothing else: it only groups paragraphs.
+    pub fn new(name: &'a str) -> Self {
+        StyleSpec {
+            name,
+            based_on: None,
+            para: ParaProps::default(),
+            char_props: CharProps::default(),
+        }
+    }
+
+    /// The paragraph properties the style carries.
+    pub fn para(mut self, para: ParaProps) -> Self {
+        self.para = para;
+        self
+    }
+
+    /// The character properties the style carries.
+    pub fn char_props(mut self, char_props: CharProps) -> Self {
+        self.char_props = char_props;
+        self
+    }
+
+    /// Inherit from the style at `istd`.
+    pub fn based_on(mut self, istd: u16) -> Self {
+        self.based_on = Some(istd);
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct BookmarkSpec<'a> {
     /// The name Word shows in Insert > Bookmark. Must be unique.
@@ -567,6 +616,8 @@ pub struct Documents<'a> {
     /// Named ranges in the main text (Word's Insert > Bookmark). Each one
     /// resolves `start`/`end` to a character offset in the body text.
     pub bookmarks: &'a [BookmarkSpec<'a>],
+    /// The style sheet. Empty keeps the built-in one-style sheet (`Normal`).
+    pub styles: &'a [StyleSpec<'a>],
 }
 
 impl<'a> Documents<'a> {
@@ -586,9 +637,16 @@ impl<'a> Documents<'a> {
             lists: &[],
             comments: &[],
             bookmarks: &[],
+            styles: &[],
             summary: None,
             doc_summary: None,
         }
+    }
+
+    /// Replace the style sheet. A paragraph's `style_id` indexes this array.
+    pub fn styles(mut self, styles: &'a [StyleSpec<'a>]) -> Self {
+        self.styles = styles;
+        self
     }
 
     /// Add bookmarks: named character ranges in the body text.
@@ -717,6 +775,7 @@ pub fn write_document_and(paragraphs: &[Paragraph], extras: &Documents<'_>) -> V
         extras.lists,
         extras.comments,
         extras.bookmarks,
+        extras.styles,
         extras.summary.clone(),
         extras.doc_summary.clone(),
     )
@@ -746,6 +805,8 @@ struct Builder<'a> {
     doc_summary: Option<office_oleps::DocSummary>,
     /// Named character ranges in the body text.
     bookmarks: &'a [BookmarkSpec<'a>],
+    /// The style sheet, empty for the built-in `Normal`-only one.
+    styles: &'a [StyleSpec<'a>],
     /// `sprmSFTitlePage`: the section uses the first-page header pair.
     title_page: bool,
     /// `DOP.fFacingPages`: even pages get their own header pair.
@@ -789,7 +850,9 @@ pub fn write_document_all(
     notes: &[Vec<Paragraph>],
     endnotes: &[Vec<Paragraph>],
 ) -> Vec<u8> {
-    write_document_all_with(paragraphs, slots, notes, &[], endnotes, None, &[], &[], &[], None, None)
+    write_document_all_with(
+        paragraphs, slots, notes, &[], endnotes, None, &[], &[], &[], &[], None, None,
+    )
 }
 
 /// Write a document in several sections, each with its own page setup.
@@ -819,6 +882,7 @@ pub fn write_document_sections_all(
         summary: None,
         doc_summary: None,
         bookmarks: &[],
+        styles: &[],
         slots,
         notes,
         note_marks: &[],
@@ -842,6 +906,7 @@ pub fn write_document_all_with(
     lists: &[ListSpec],
     comments: &[CommentSpec],
     bookmarks: &[BookmarkSpec<'_>],
+    styles: &[StyleSpec<'_>],
     summary: Option<office_oleps::Summary>,
     doc_summary: Option<office_oleps::DocSummary>,
 ) -> Vec<u8> {
@@ -855,6 +920,7 @@ pub fn write_document_all_with(
         lists,
         comments,
         bookmarks,
+        styles,
         slots,
         notes,
         note_marks,
@@ -1238,6 +1304,13 @@ impl Builder<'_> {
     // ---- 1Table: CLX, stylesheet, section table, BTE tables -----------------
     let mut table: Vec<u8> = Vec::new();
 
+    // Stylesheet first: every Word file we have starts its table stream with
+    // the `STSH`, and Word reads the style names only out of that place.
+    let stsh_at = table.len() as u32;
+    let sheet = stsh_bytes(self.styles);
+    table.extend_from_slice(&sheet);
+    let stsh_len = table.len() as u32 - stsh_at;
+
     // CLX: one piece per story, stored as UTF-16. A piece may not span a story
     // boundary, so the body and the header subdocument get their own.
     let mut pieces: Vec<(u32, u32)> = vec![(0, 0)]; // (CP start, offset in fc space)
@@ -1270,28 +1343,7 @@ impl Builder<'_> {
         table.extend_from_slice(&0u16.to_le_bytes()); // prm
     }
     let clx_len: u32 = 5 + lcb;
-
-    // Stylesheet: `cbStshi` + `STSHI` + one `Normal` style.
-    let stsh_at = table.len() as u32;
-    let cb_base: u16 = 10;
-    table.extend_from_slice(&18u16.to_le_bytes()); // cbStshi
-    table.extend_from_slice(&1u16.to_le_bytes()); // cstd
-    table.extend_from_slice(&cb_base.to_le_bytes()); // cbSTDBaseInFile
-    table.extend_from_slice(&1u16.to_le_bytes()); // flags: names written
-    table.extend_from_slice(&1u16.to_le_bytes()); // stiMaxWhenSaved
-    table.extend_from_slice(&15u16.to_le_bytes()); // istdMaxFixedWhenSaved
-    table.extend_from_slice(&1u16.to_le_bytes()); // nVerBuiltInNamesWhenSaved
-    table.extend_from_slice(&[0u8; 6]); // rgftc[3]
-    let name = "Normal";
-    let cb_std = cb_base as usize + 2 + name.len() * 2 + 2;
-    table.extend_from_slice(&(cb_std as u16).to_le_bytes());
-    table.extend_from_slice(&[0u8; 10]); // STDBase: defaults
-    table.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    for ch in name.chars() {
-        table.extend_from_slice(&(ch as u16).to_le_bytes());
-    }
-    table.extend_from_slice(&0u16.to_le_bytes()); // NUL terminator
-    let stsh_len = table.len() as u32 - stsh_at;
+    let clx_at = stsh_len;
 
     // One section covering the whole text. Word closes the section at the end
     // of *every* story plus one character whenever the document has a footnote
@@ -1662,7 +1714,7 @@ impl Builder<'_> {
     fib[0x102..0x106].copy_from_slice(&papx_plc_at.to_le_bytes());
     fib[0x106..0x10A].copy_from_slice(&papx_plc_len.to_le_bytes());
     let clx_pair = 0x9A + 33 * 8;
-    fib[clx_pair..clx_pair + 4].copy_from_slice(&0u32.to_le_bytes()); // fcClx
+    fib[clx_pair..clx_pair + 4].copy_from_slice(&clx_at.to_le_bytes()); // fcClx
     fib[clx_pair + 4..clx_pair + 8].copy_from_slice(&clx_len.to_le_bytes());
     // Pair 31 is `fcDop/lcbDop`; the odd/even header switch lives in it.
     let dop_pair = 0x9A + 31 * 8;
@@ -1887,6 +1939,193 @@ fn char_grpprl(props: &CharProps) -> Vec<u8> {
         push_sprm(&mut out, 0x0855, &[v as u8]);
     }
     out
+}
+
+/// Serialise the style sheet (`STSH`): `cbStshi` + `Stshif` + `cstd` × `STD`.
+///
+/// The `Stshif` fields come first — `cstd`, `cbSTDBaseInFile` (0x0012, because
+/// every `STD` here carries an `StdfPost2000`), the flags word (bit 0 says the
+/// names are written), `stiMaxWhenSaved`, `istdMaxFixedWhenSaved`,
+/// `nVerBuiltInNamesWhenSaved` and `rgftc[3]` — and `cbStshi` declares 1566
+/// bytes, the size Word itself declares, so the `STD`s start where Word looks
+/// for them.
+///
+/// Each `STD` is `cbStd` + `StdfBase` + `StdfPost2000` + the name as an `Xstz`
+/// (UTF-16 count, the characters, a NUL unit) + the `grupe` array of
+/// `cbUPX u16` + `grpprl` entries. `cupx` counts them: a paragraph style carries
+/// the paragraph properties and then the character properties, so it writes
+/// two. Every record must be an even number of bytes — Word discards the whole
+/// sheet otherwise.
+///
+/// The first fifteen slots are Word's own styles, with their built-in indexes;
+/// the caller's styles follow from slot 15.
+fn stsh_bytes(styles: &[StyleSpec<'_>]) -> Vec<u8> {
+    // The sheet's `STD`s all carry an `StdfPost2000`, so 0x0012.
+    const CB_STD_BASE: u16 = 18;
+    // The first fifteen `istd`s are reserved for Word's own styles, so the
+    // caller's styles start at 15 (`style_id` = 15 + position).
+    const FIRST_FREE_ISTD: u16 = 15;
+    // The thirteen styles Word keeps in the fixed range, in `istd` order, each
+    // with its built-in index (`sti`), its kind (`stk`: 1 paragraph, 2
+    // character, 3 table, 4 numbering) and the number of property blocks it
+    // carries (`cupx`). Slots 13 and 14 stay empty (`cbStd` 0), exactly as
+    // Word's own files leave them.
+    const BUILT_IN: [(&str, u16, u16, u8); 13] = [
+        ("Normal", 0x0000, 1, 2),
+        ("Heading 1", 0x0001, 1, 2),
+        ("Heading 2", 0x0002, 1, 2),
+        ("Heading 3", 0x0003, 1, 2),
+        ("Heading 4", 0x0004, 1, 2),
+        ("Heading 5", 0x0005, 1, 2),
+        ("Heading 6", 0x0006, 1, 2),
+        ("Heading 7", 0x0007, 1, 2),
+        ("Heading 8", 0x0008, 1, 2),
+        ("Heading 9", 0x0009, 1, 2),
+        ("Default Paragraph Font", 0x0041, 2, 1),
+        ("Normal Table", 0x0069, 3, 3),
+        ("No List", 0x006B, 4, 1),
+    ];
+    let count = FIRST_FREE_ISTD as usize + styles.len();
+    let mut out = Vec::new();
+    // `cbStshi` is the size of the `Stshif`. The fields documented for it are
+    // 18 bytes, but every Word file seen here declares 1566 and puts the `STD`s
+    // after that many bytes, so the tail is written as zeros to keep the `STD`s
+    // where Word looks for them.
+    const CB_STSHI: u16 = 1566;
+    out.extend_from_slice(&CB_STSHI.to_le_bytes()); // cbStshi
+    out.extend_from_slice(&(count as u16).to_le_bytes()); // cstd
+    out.extend_from_slice(&CB_STD_BASE.to_le_bytes()); // cbSTDBaseInFile
+    out.extend_from_slice(&1u16.to_le_bytes()); // flags: names are written
+    out.extend_from_slice(&1u16.to_le_bytes()); // stiMaxWhenSaved
+    out.extend_from_slice(&15u16.to_le_bytes()); // istdMaxFixedWhenSaved
+    out.extend_from_slice(&1u16.to_le_bytes()); // nVerBuiltInNamesWhenSaved
+    out.extend_from_slice(&[0u8; 6]); // rgftc[3]
+    // Pad the `Stshif` out to its declared size so the `STD`s start where Word
+    // expects them.
+    out.resize(2 + CB_STSHI as usize, 0);
+    for (istd, (name, sti, stk, cupx)) in BUILT_IN.iter().enumerate() {
+        let built = StdBase {
+            name,
+            sti: *sti,
+            stk: *stk,
+            base: if istd == 0 || !(1..=9).contains(&istd) { 0x0FFF } else { 0 },
+            next: if *stk == 1 { 0 } else { istd as u16 },
+            cupx: *cupx,
+            grfstd: match istd {
+                0 | 1 => 0x140C,
+                2..=9 => 0x1D0C,
+                10 | 11 => 0x0D0C,
+                _ => 0x0D00,
+            },
+        };
+        push_std(&mut out, &built, &[], &[], istd);
+    }
+    // istd 13 and 14: Word writes nothing but the length there.
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    for (offset, style) in styles.iter().enumerate() {
+        let istd = FIRST_FREE_ISTD as usize + offset;
+        let built = StdBase {
+            name: style.name,
+            sti: 0x0FFE,
+            stk: 1,
+            base: style.based_on.unwrap_or(0),
+            next: istd as u16,
+            cupx: 2,
+            grfstd: 0x000C,
+        };
+        push_std(
+            &mut out,
+            &built,
+            &para_grpprl(&style.para),
+            &char_grpprl(&style.char_props),
+            istd,
+        );
+    }
+    out
+}
+
+/// One style as Word records it: the `StdfBase` fields, with the properties
+/// kept apart so the caller decides what goes in the `grupe` blocks.
+struct StdBase<'a> {
+    name: &'a str,
+    /// Built-in index; 0x0FFE marks a style the user made.
+    sti: u16,
+    /// 1 paragraph, 2 character, 3 table, 4 numbering.
+    stk: u16,
+    /// Parent style, or 0x0FFF for none.
+    base: u16,
+    /// The style a fresh paragraph takes next.
+    next: u16,
+    /// Number of property blocks (`grupe` entries).
+    cupx: u8,
+    grfstd: u16,
+}
+
+/// Append one `STD` (a style definition) to a stylesheet.
+///
+/// The layout is `cbStd` + `StdfBase` + `StdfPost2000OrNone` + the name as an
+/// `Xstz` + the `grupe` array of `cbUPX u16` + `grpprl` entries.
+fn push_std(out: &mut Vec<u8>, built: &StdBase<'_>, para: &[u8], chars: &[u8], istd: usize) {
+    // `StdfBase` (10 bytes) plus an eight-byte `StdfPost2000`, which Word
+    // always writes for `nFib` 0x00C1 files: `cbSTDBaseInFile` is 0x0012.
+    const CB_STD_BASE: usize = 18;
+    let mut grupe: Vec<u8> = Vec::new();
+    let cupx: u8 = if built.stk == 1 {
+        // A paragraph style's first block starts with the style's own `istd`,
+        // counted in its `cb`, and only then the paragraph sprms. Word's
+        // `samples/ms/custom-style.doc` shows the two-byte form (`cb` 2 with
+        // nothing but the `istd`); a block without it makes Word drop the
+        // whole stylesheet. Paragraph styles always write both blocks.
+        let mut block = Vec::with_capacity(2 + para.len());
+        block.extend_from_slice(&(istd as u16).to_le_bytes());
+        block.extend_from_slice(para);
+        grupe.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        grupe.extend_from_slice(&block);
+        grupe.extend_from_slice(&(chars.len() as u16).to_le_bytes());
+        grupe.extend_from_slice(chars);
+        2
+    } else {
+        // Character, table and numbering styles carry `cupx` blocks of their
+        // own; only the first one is filled here.
+        grupe.extend_from_slice(&(chars.len() as u16).to_le_bytes());
+        grupe.extend_from_slice(chars);
+        for _ in 1..built.cupx {
+            grupe.extend_from_slice(&0u16.to_le_bytes());
+        }
+        built.cupx
+    };
+    let name: Vec<u16> = built.name.encode_utf16().collect();
+    let mut cb_std = CB_STD_BASE + 2 + name.len() * 2 + 2 + grupe.len();
+    // Every `STD` Word writes is an even number of bytes: it pads the last
+    // block with one zero when the record would be odd. A stylesheet with an
+    // odd record makes Word throw the whole sheet away.
+    if cb_std % 2 == 1 {
+        grupe.push(0);
+        cb_std += 1;
+    }
+    out.extend_from_slice(&(cb_std as u16).to_le_bytes());
+    // `sti` is twelve bits; the top nibble holds Word's own flags (0b0110 for
+    // `Normal` and for every style a user made), which it writes back as-is.
+    out.extend_from_slice(&(0x6000u16 | (built.sti & 0x0FFF)).to_le_bytes());
+    // `stk` sits in the low four bits, `istdBase` in the upper twelve. A style
+    // may never be its own parent, which `istdBase` spells 0x0FFF for none.
+    out.extend_from_slice(&(((built.base & 0x0FFF) << 4) | (built.stk & 0x0F)).to_le_bytes());
+    out.extend_from_slice(&(((built.next & 0x0FFF) << 4) | u16::from(cupx)).to_le_bytes());
+    out.extend_from_slice(&(cb_std as u16).to_le_bytes()); // bchUpe: equals cbStd
+    out.extend_from_slice(&built.grfstd.to_le_bytes());
+    if built.sti == 0x0FFE {
+        // `StdfPost2000OrNone` as Word writes it for a style a user made.
+        out.extend_from_slice(&[0x24, 0x00, 0x05, 0x7B, 0x0A, 0x00, 0x00, 0x00]);
+    } else {
+        out.extend_from_slice(&[0u8; 8]); // no original style, no rsid
+    }
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    for unit in &name {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes()); // NUL terminator
+    out.extend_from_slice(&grupe);
 }
 
 /// Serialise one `LVL` record: `LVLF` (28) + `grpprlPapx` + `grpprlChpx` + `Xst`.
@@ -2731,6 +2970,78 @@ mod tests {
         let doc = crate::parse(&bytes).unwrap();
         assert!(doc.bookmarks.is_empty());
         assert!(doc.fib.ccp_counts[0] > 0);
+    }
+
+    #[test]
+    fn styles_land_in_the_sheet_with_their_properties() {
+        let heading = StyleSpec::new("Heading 1").para(ParaProps {
+            dya_before: Some(480),
+            outline_level: Some(0),
+            ..ParaProps::default()
+        });
+        let body = StyleSpec::new("Body Text");
+        let styles = [heading, body];
+        let paragraphs = [
+            Paragraph {
+                props: ParaProps { style_id: Some(15), ..ParaProps::default() },
+                ..Paragraph::text("Report title")
+            },
+            Paragraph {
+                props: ParaProps { style_id: Some(16), ..ParaProps::default() },
+                ..Paragraph::text("Body paragraph.")
+            },
+        ];
+        let docs = Documents::new(&[], &[]).styles(&styles);
+        let bytes = write_document_and(&paragraphs, &docs);
+        let doc = crate::parse(&bytes).expect("parse back");
+        // Slots 0..15 are Word's own styles; the caller's follow.
+        assert_eq!(doc.styles.len(), 17);
+        assert_eq!(doc.styles[0].name.as_deref(), Some("Normal"));
+        assert_eq!(doc.styles[10].name.as_deref(), Some("Default Paragraph Font"));
+        assert_eq!(doc.styles[15].name.as_deref(), Some("Heading 1"));
+        assert_eq!(doc.styles[15].para.dya_before, Some(480));
+        assert_eq!(doc.styles[15].para.outline_level, Some(0));
+        assert_eq!(doc.styles[16].name.as_deref(), Some("Body Text"));
+        // And the paragraphs point at them.
+        assert_eq!(doc.para_runs[0].props.style_id, Some(15));
+        assert_eq!(doc.para_runs[1].props.style_id, Some(16));
+    }
+
+    #[test]
+    fn every_style_record_is_an_even_number_of_bytes() {
+        // Word throws the whole stylesheet away when a record is odd, which is
+        // easy to trip: a two-byte `istd` plus an odd-length name is odd.
+        let styles = [
+            StyleSpec::new("A"),
+            StyleSpec::new("Body Text"),
+            StyleSpec::new("Heading 1").char_props(CharProps {
+                bold: Some(true),
+                ..CharProps::default()
+            }),
+        ];
+        let sheet = stsh_bytes(&styles);
+        let cb_stshi = u16::from_le_bytes([sheet[0], sheet[1]]) as usize;
+        let cstd = u16::from_le_bytes([sheet[2], sheet[3]]) as usize;
+        assert_eq!(cstd, 18, "15 built-in slots plus three styles");
+        let mut at = 2 + cb_stshi;
+        for slot in 0..cstd {
+            let cb = u16::from_le_bytes([sheet[at], sheet[at + 1]]) as usize;
+            assert_eq!(cb % 2, 0, "slot {slot} is {cb} bytes");
+            at += 2 + cb;
+        }
+        assert_eq!(at, sheet.len(), "the records fill the sheet exactly");
+    }
+
+    #[test]
+    fn a_document_without_styles_still_has_words_own_sheet() {
+        let bytes = write_document(&[Paragraph::text("plain")]);
+        let doc = crate::parse(&bytes).expect("parse back");
+        assert_eq!(doc.styles.len(), 15);
+        assert_eq!(doc.styles[1].name.as_deref(), Some("Heading 1"));
+        assert_eq!(doc.styles[11].name.as_deref(), Some("Normal Table"));
+        assert_eq!(doc.styles[12].name.as_deref(), Some("No List"));
+        // A PAPX always states its `istd`; a plain paragraph names `Normal`.
+        assert_eq!(doc.para_runs[0].props.style_id, Some(0));
     }
 
     #[test]

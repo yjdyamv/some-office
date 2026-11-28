@@ -312,6 +312,36 @@ fn main() {
         println!("samples/written-bookmark-link.doc ({} bytes)", doc.len());
     }
 
+    // Two styles of our own on top of Word's built-in sheet: a heading and a
+    // body style. Word shows them in the styles gallery by these names.
+    {
+        use office_doc::write::{write_document_and, Documents, Paragraph, StyleSpec};
+        let heading = StyleSpec::new("Heading 1")
+            .para(ParaProps {
+                dya_before: Some(480),
+                dya_after: Some(80),
+                outline_level: Some(0),
+                ..ParaProps::default()
+            })
+            .char_props(CharProps { bold: Some(true), size_half_points: Some(28), ..CharProps::default() });
+        let body_style = StyleSpec::new("Body Text");
+        let styles = [heading, body_style];
+        let body = vec![
+            Paragraph {
+                props: ParaProps { style_id: Some(15), ..ParaProps::default() },
+                ..Paragraph::text("STYLE-HEADING-001")
+            },
+            Paragraph {
+                props: ParaProps { style_id: Some(16), ..ParaProps::default() },
+                ..Paragraph::text("STYLE-BODY-002 in the body style.")
+            },
+        ];
+        let documents = Documents::new(&[], &[]).styles(&styles);
+        let doc = write_document_and(&body, &documents);
+        std::fs::write("samples/written-styles.doc", &doc).unwrap();
+        println!("samples/written-styles.doc ({} bytes)", doc.len());
+    }
+
     // A document carrying File > Properties metadata in both property sets.
     {
         use office_doc::write::{write_document_and, Documents, Paragraph};

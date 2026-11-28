@@ -1750,3 +1750,106 @@ paras=3 bookmarks=1 hyperlinks=1
 `samples/ms/hyperlink-internal.doc` 是 Word 自己写的同款文件，读回来是
 `[("alpha", "jump")]`，单测 `lib::tests::reads_an_internal_hyperlink_with_its_bookmark`
 钉住这件事。
+
+### 14.19 写样式表（`STSH`）与读回来
+
+做到 §14.18 为止，写入器的样式表里只有一个 `Normal`，段落用 `style_id`
+也指不到任何有名字的样式。现在调用方可以自己定义样式，Word 的样式面板里
+会按这些名字显示：
+
+```rust
+use office_doc::fmt::{CharProps, ParaProps};
+use office_doc::write::{write_document_and, Documents, Paragraph, StyleSpec};
+
+let heading = StyleSpec::new("Heading 1")
+    .para(ParaProps { dya_before: Some(480), dya_after: Some(80), outline_level: Some(0), ..Default::default() })
+    .char_props(CharProps { bold: Some(true), size_half_points: Some(28), ..Default::default() });
+let styles = [heading, StyleSpec::new("Body Text")];
+let body = vec![
+    Paragraph { props: ParaProps { style_id: Some(15), ..Default::default() }, ..Paragraph::text("Title") },
+    Paragraph { props: ParaProps { style_id: Some(16), ..Default::default() }, ..Paragraph::text("Body.") },
+];
+let bytes = write_document_and(&body, &Documents::new(&[], &[]).styles(&styles));
+```
+
+`style_id` 从 **15** 起：`istd` 0..14 被 Word 的内建样式占着，调用方的样式
+排在后面（第 `i` 个 → `15 + i`）。
+
+#### 14.19.1 结构
+
+`STSH` = `cbStshi`（`u16`）+ `Stshif` + `cstd` 条 `STD`：
+
+| `Stshif` 字段 | 值 | 说明 |
+|---|---|---|
+| `cstd` | 15 + 样式数 | `MUST` ≥ 0x000F |
+| `cbSTDBaseInFile` | 0x0012 | 每个 `STD` 都带 8 字节 `StdfPost2000` |
+| `flags` | 0x0001 | bit0 `fStdStylenamesWritten` |
+| `stiMaxWhenSaved` | 1 | 实测不影响读取 |
+| `istdMaxFixedWhenSaved` | 0x000F | `MUST` 15 |
+| `nVerBuiltInNamesWhenSaved` | 1 | 实测不影响读取 |
+| `rgftc[3]` | 0,0,0 | 实测不影响读取 |
+
+`cbStshi` 写 **1566**（Word 自己也是这个数）：`Stshif` 的文档化字段只有 18
+字节，但 Word 在每个文件里都声明 1566 并把 `STD` 放在 `2 + 1566` 处，所以
+中间补零（实测把这段尾巴清零，Word 照样读得对，说明它不看这一千多字节）。
+
+每条 `STD` = `cbStd` + `StdfBase`（10）+ `StdfPost2000`（8）+ `Xstz`
+（`cch u16` + UTF-16 + NUL 单元）+ `grupe`（`cbUPX u16` + `grpprl` 数组）。
+
+`StdfBase`：
+
+| 字段 | 位 | 说明 |
+|---|---|---|
+| `sti` | 0..12 | 内建索引；用户样式 0x0FFE；高位 nibble 是 Word 自己的标记，Normal 与用户样式写 0b0110 |
+| `fScratch`/`fInvalHeight`/`fHasUpe`/`fMassCopy` | 12..16 | 同上，写在 `sti` 的高 4 位里 |
+| `stk` | 低 4 位 | 1 段落、2 字符、3 表格、4 编号 |
+| `istdBase` | 高 12 位 | 父样式；0x0FFF 表示无（样式不能当自己的父） |
+| `cupx` | 低 4 位 | `grupe` 条数：段落样式 `MUST` 2 |
+| `istdNext` | 高 12 位 | 下一个段落用的样式 |
+| `bchUpe` | — | `MUST` 等于 `cbStd` |
+| `grfstd` | — | Word 的标记位（Normal 0x140C、标题 0x1D0C、字符/表格 0x0D0C） |
+
+内建槽位（`samples/ms/custom-style.doc` 实测）：
+
+| `istd` | `sti` | `stk` | 名字 |
+|---|---|---|---|
+| 0 | 0x000 | 1 | Normal |
+| 1..9 | 0x001..0x009 | 1 | Heading 1..9 |
+| 10 | 0x041 | 2 | Default Paragraph Font |
+| 11 | 0x069 | 3 | Normal Table |
+| 12 | 0x06B | 4 | No List |
+| 13, 14 | — | — | 空（`cbStd` = 0），Word 自己也只写这两个 0 |
+
+#### 14.19.2 两个坑
+
+1. **每条 `STD` 必须是偶数长度**。Word 的样式表里每条记录都是偶数
+   （66、78、88…），末尾该补一个 0 就补。我们第一版的 `Body Text`
+   （`cbStd` = 49）让 Word **把整张样式表丢掉**——段落显示成内建的「页眉」，
+   改名字也没反应，像是文件里没有我们的样式。这个症状很有欺骗性：改名
+   （同长度、原地改）无效，把 Word 自己的样式表拼进我们的文件却能读出来，
+   最后靠「Word 的每条记录都是偶数」才定位到。
+2. **段落样式的第一块 `grpprl` 以样式自己的 `istd` 开头**，并把这个 2 字节
+   计入 `cbUPX`。Word 的 `custom-style.doc` 里用户样式的 `grupe[0]` 就是
+   `02 00 23 00`（`cb` 2，内容只有 `istd` 35）。少了它 Word 也会丢整张表。
+
+`StdfPost2000`：用户样式写 `24 00 05 7B 0A 00 00 00`（Word 的原样），内建
+样式写 8 个 0。
+
+#### 14.19.3 读回来
+
+`Doc::styles` 是 `Vec<fmt::StyleDef>`（`name`、`para`、`char`），下标就是
+`istd`；`para_runs[i].props.style_id` 给段落的样式号。真 Word 2016 读
+`samples/written-styles.doc`（`tools/check_docstyles.ps1`）：
+
+```text
+app path: C:\Program Files\Microsoft Office\Root\Office16
+paras=2
+  style=[Heading 1] outline=1 bold=-1 size=14 text=[STYLE-HEADING-001]
+  style=[Body Text] outline=10 bold=0 size=10 text=[STYLE-BODY-002 in the body style.]
+```
+
+名字、粗体、14 磅都来自我们写的 `StyleSpec`。单测
+`write::tests::styles_land_in_the_sheet_with_their_properties` 钉住名字与
+属性，`every_style_record_is_an_even_number_of_bytes` 钉住偶数长度，
+`a_document_without_styles_still_has_words_own_sheet` 钉住「没有样式时仍然
+有 Word 的 15 条内建样式」。
