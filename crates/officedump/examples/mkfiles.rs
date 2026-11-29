@@ -425,6 +425,18 @@ fn main() {
         println!("samples/written-table-format.doc ({} bytes)", doc.len());
     }
 
+    // A page with a red box around it.
+    {
+        use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
+        use office_doc::{Border, PageBorder, PageSetup};
+        let body = vec![Paragraph::text("PAGE-BORDER-001 text inside a boxed page.")];
+        let page = PageSetup::a4()
+            .border(PageBorder::boxed(Border::single(12, (0xFF, 0, 0)).spacing(24)));
+        let doc = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+        std::fs::write("samples/written-page-border.doc", &doc).unwrap();
+        println!("samples/written-page-border.doc ({} bytes)", doc.len());
+    }
+
     // A table with two cells merged across.
     {
         use office_doc::write::{Table, write_table_document};

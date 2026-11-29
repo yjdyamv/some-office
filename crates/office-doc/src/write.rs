@@ -546,6 +546,7 @@ const DEFAULT_PAGE: PageSetup = PageSetup {
     top: None,
     bottom: None,
     columns: None,
+    border: None,
 };
 
 /// The property body of one `SEPX`: the page size and margins that Word reads
@@ -573,6 +574,20 @@ fn sepx_body(page: PageSetup, title_page: bool) -> Vec<u8> {
     }
     if let Some(bottom) = page.bottom {
         push_sprm(&mut sepx, 0x9024, &bottom.to_le_bytes()); // sprmSDyaBottom
+    }
+    if let Some(border) = page.border {
+        // `sprmSPgbBrcTop` 0xD234 .. `sprmSPgbBrcRight` 0xD237, eight-byte
+        // `Brc`s with their own length byte, then the Word 6/95 `Brc80` twins.
+        for (sprm, twin, edge) in [
+            (0xD234, 0x702B, border.top),
+            (0xD235, 0x702C, border.left),
+            (0xD236, 0x702D, border.bottom),
+            (0xD237, 0x702E, border.right),
+        ] {
+            if let Some(edge) = edge {
+                push_border(&mut sepx, sprm, twin, edge);
+            }
+        }
     }
     if let Some(columns) = page.columns.filter(|c| c.count > 1) {
         // Word appends the column sprms after the paper ones. `sprmSCcolumns`
@@ -3058,6 +3073,7 @@ mod tests {
                 top: None,
                 bottom: None,
                 columns: None,
+                border: None,
             })
         );
     }
@@ -3451,6 +3467,29 @@ mod tests {
         assert_eq!(end.props.cell_merge.len(), 2, "one cell fewer");
         assert_eq!(end.props.col_widths, vec![0, 2880, 4320]);
         assert_eq!(end.props.cell_merge[0], 0x0600, "no merge flag at all");
+    }
+
+    #[test]
+    fn a_page_border_lands_in_the_section_properties() {
+        // `sprmSPgbBrcTop` 0xD234 .. `sprmSPgbBrcRight` 0xD237, one per edge.
+        let body = vec![Paragraph::text("Boxed.")];
+        let border = crate::Border::single(12, (0xFF, 0, 0)).spacing(24);
+        let page = PageSetup::a4().border(crate::PageBorder::boxed(border));
+        let bytes = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+        let doc = crate::parse(&bytes).expect("parse back");
+        let page = doc.page.expect("page setup");
+        let border = page.border.expect("page border");
+        assert_eq!(border.top, Some(border_top(12)));
+        assert_eq!(border.left, Some(border_top(12)));
+        assert_eq!(border.bottom, Some(border_top(12)));
+        assert_eq!(border.right, Some(border_top(12)));
+        // A section without a page border writes none of them.
+        let plain = crate::parse(&write_document(&body)).expect("parse back");
+        assert!(plain.page.expect("page").border.is_none());
+    }
+
+    fn border_top(width: u8) -> crate::Border {
+        crate::Border::single(width, (0xFF, 0, 0)).spacing(24)
     }
 
     #[test]

@@ -289,6 +289,12 @@ impl Border {
             colour: Some(rgb),
         }
     }
+
+    /// The gap between the line and what it surrounds, in points.
+    pub fn spacing(mut self, points: u8) -> Self {
+        self.space = points;
+        self
+    }
 }
 
 /// The six sides a paragraph can have (`sprmPBrc*`). `between` draws a line
@@ -511,7 +517,7 @@ fn shd80(word: u16) -> (u16, u8, u8) {
 }
 
 /// `Brc`: `cv`(4) + `dptLineWidth`(1) + `brcType`(1) + `dptSpace`(1) + flags(1).
-fn read_brc(data: &[u8]) -> Option<Border> {
+pub(crate) fn read_brc(data: &[u8]) -> Option<Border> {
     let kind = *data.get(5)?;
     if kind == 0 {
         return None;

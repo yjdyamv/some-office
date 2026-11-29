@@ -2409,3 +2409,52 @@ rows=2 columns=3 cells=5
 单测：`write::tests::a_vertical_merge_marks_the_cells_below`、
 `write::tests::a_horizontal_merge_drops_a_boundary`、
 `lib::tests::reads_merges_from_the_sample`。
+
+### 14.27 页边框
+
+```rust
+use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
+use office_doc::{Border, PageBorder, PageSetup};
+
+let page = PageSetup::a4()
+    .border(PageBorder::boxed(Border::single(12, (0xFF, 0, 0)).spacing(24)));
+let bytes = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+```
+
+页边框是**节**属性，四个边各一条 `sprm`：
+
+| sprm | 编号 | 边 |
+|---|---|---|
+| `sprmSPgbBrcTop` | `0xD234` | 上 |
+| `sprmSPgbBrcLeft` | `0xD235` | 左 |
+| `sprmSPgbBrcBottom` | `0xD236` | 下 |
+| `sprmSPgbBrcRight` | `0xD237` | 右 |
+
+`spra` 是 6（自带长度字节），操作数是 8 字节 `Brc`，与段落边框同形；Word
+还会各写一条 Word 6/95 的 `Brc80` 双胞胎（`0x702B`–`0x702E`，4 字节）。
+`Brc` 的 `dptSpace` 就是「距页边」的磅数（Word 对象模型里的
+`Borders.DistanceFromTop`）。
+
+Word 自己写的 `samples/ms/page-border.doc`（红 1.5 磅方框、距页边 24 磅）实测：
+
+```text
+sprm 0x702b len=4 bytes=0c010618     ← Brc80：宽 12、线型 1、ico 6（红）、间距 24
+sprm 0xd234 len=8 bytes=ff000000 0c011800
+```
+
+（`0xD234` 的 `ff 00 00 00` 是 `0x000000FF` 红色，`0c 01 18 00` 是宽 12、线型 1、
+间距 24。）
+
+验证：`tools/check_page_border.ps1` 对 Word 样本与我们写出的
+`samples/written-page-border.doc` 输出**逐字相同**：
+
+```text
+distanceFromTop=24 distanceFromLeft=24
+  edge -1 style=1 width=12 color=255
+  edge -2 style=1 width=12 color=255
+  edge -3 style=1 width=12 color=255
+  edge -4 style=1 width=12 color=255
+```
+
+单测：`write::tests::a_page_border_lands_in_the_section_properties`、
+`lib::tests::reads_a_page_border_from_the_sample`。

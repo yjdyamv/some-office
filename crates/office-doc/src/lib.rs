@@ -140,6 +140,29 @@ pub struct PageSetup {
     pub bottom: Option<i16>,
     /// Newspaper-style columns, or `None` for a single column.
     pub columns: Option<Columns>,
+    /// The box drawn around the page, or `None` for no page border.
+    pub border: Option<PageBorder>,
+}
+
+/// The four edges of a page border (`sprmSPgbBrc*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageBorder {
+    pub top: Option<Border>,
+    pub left: Option<Border>,
+    pub bottom: Option<Border>,
+    pub right: Option<Border>,
+}
+
+impl PageBorder {
+    /// The same border on all four edges — Word's "box".
+    pub fn boxed(border: Border) -> Self {
+        PageBorder {
+            top: Some(border),
+            left: Some(border),
+            bottom: Some(border),
+            right: Some(border),
+        }
+    }
 }
 
 /// The section's column layout (`sprmSCcolumns`, `sprmSDxaColumns`,
@@ -177,6 +200,7 @@ impl PageSetup {
             top: None,
             bottom: None,
             columns: None,
+            border: None,
         }
     }
 
@@ -190,6 +214,7 @@ impl PageSetup {
             top: None,
             bottom: None,
             columns: None,
+            border: None,
         }
     }
 
@@ -198,6 +223,12 @@ impl PageSetup {
         self.right = right;
         self.top = Some(top);
         self.bottom = Some(bottom);
+        self
+    }
+
+    /// Draw a border around the page.
+    pub fn border(mut self, border: PageBorder) -> Self {
+        self.border = Some(border);
         self
     }
 
@@ -701,10 +732,13 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
         top: None,
         bottom: None,
         columns: None,
+        border: None,
     };
     let mut count = 1u8;
     let mut spacing = 0i16;
     let mut line_between = false;
+    let mut border: (Option<Border>, Option<Border>, Option<Border>, Option<Border>) =
+        (None, None, None, None);
     let mut seen = false;
     let mut at = 0;
     while at + 2 <= body.len() {
@@ -736,6 +770,12 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
             0xB022 => page.right = word() as i16,
             0x9023 => page.top = Some(word() as i16),
             0x9024 => page.bottom = Some(word() as i16),
+            // `sprmSPgbBrcTop` 0xD234 .. `sprmSPgbBrcRight` 0xD237, one per
+            // edge, as an eight-byte `Brc` (the Word 6/95 twins are 0x702B..).
+            0xD234 => border.0 = crate::fmt::read_brc(operand),
+            0xD235 => border.1 = crate::fmt::read_brc(operand),
+            0xD236 => border.2 = crate::fmt::read_brc(operand),
+            0xD237 => border.3 = crate::fmt::read_brc(operand),
             // `sprmSCcolumns`: the count is stored one less than it is.
             0x500B => count = word().saturating_add(1) as u8,
             0x900C => spacing = word() as i16,
@@ -746,6 +786,9 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
     }
     if count > 1 {
         page.columns = Some(Columns { count, spacing, line_between });
+    }
+    if border.0.is_some() || border.1.is_some() || border.2.is_some() || border.3.is_some() {
+        page.border = Some(PageBorder { top: border.0, left: border.1, bottom: border.2, right: border.3 });
     }
     seen.then_some(page)
 }
@@ -1901,6 +1944,22 @@ mod tests {
         assert_eq!(ends[1].props.cell_merge.len(), 3);
         assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x60, "top of A2:A3");
         assert_eq!(ends[2].props.cell_merge[0] & 0x60, 0x20, "the cell under it");
+    }
+
+    #[test]
+    fn reads_a_page_border_from_the_sample() {
+        // `samples/ms/page-border.doc`: a red 1.5-point box, 24 points from the
+        // page edge, written as `sprmSPgbBrc*` 0xD234..0xD237.
+        let doc = open("../../samples/ms/page-border.doc").expect("open");
+        let page = doc.page.expect("page setup");
+        let border = page.border.expect("page border");
+        for edge in [border.top, border.left, border.bottom, border.right] {
+            let edge = edge.expect("edge");
+            assert_eq!(edge.kind, 1);
+            assert_eq!(edge.width, 12);
+            assert_eq!(edge.space, 24);
+            assert_eq!(edge.colour, Some((0xFF, 0, 0)));
+        }
     }
 
     #[test]
