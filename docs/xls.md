@@ -2194,9 +2194,11 @@ assert_eq!(sheet.comments[0].text, "first remark");
 
 ### 33.1 模板从哪来
 
-`crates/officedump/examples/mkcharttpl.rs` 从 `tools/chart-donor.xls`（Excel
-2016 造：sheet `Data`、A1 `Month`、B1 `Sales`、A2:B7 六行数据、一张嵌入图表）
-里切出六份模板，存进 `crates/office-xls/templates/`：
+`crates/officedump/examples/mkcharttpl.rs` 从 `tools/donor-<kind>.xls`（Excel
+2016 用 COM 造，每种图一份：sheet `Data`、A1 `Month`、B1 `Sales`、A2:B7 六行
+数据、一张嵌入图表）里切出六份模板，存进 `crates/office-xls/templates/`。
+donor 本身不入库（每份二十多 KB，而且只是 Excel 的输出），要重建模板就用
+`AddChart2`/`ChartType` 造一批同名文件再跑这个 example：
 
 | 文件 | 内容 | 字节 |
 | --- | --- | --- |
