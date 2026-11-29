@@ -917,6 +917,21 @@ fn main() {
         println!("samples/written-grouped.xls ({} bytes)", xls.len());
     }
 
+    // Sheet view: no gridlines, no headings, no outline symbols, 125% zoom
+    // (docs/xls.md §31).
+    {
+        use office_xls::write::{write_with_layout, Layout};
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("VIEW-001".into()) }];
+        let layout = Layout::default()
+            .gridlines(false)
+            .headings(false)
+            .outline_symbols(false)
+            .zoom(125);
+        let xls = write_with_layout("View", &cells, &[], &layout);
+        std::fs::write("samples/written-view.xls", &xls).unwrap();
+        println!("samples/written-view.xls ({} bytes)", xls.len());
+    }
+
     // A protected sheet: A1 stays locked, A2 is marked unlocked.
     {
         let cells = vec![

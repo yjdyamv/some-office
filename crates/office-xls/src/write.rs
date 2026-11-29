@@ -20,7 +20,7 @@
 
 use crate::{
     AutoFilter, CachedValue, ErrorStyle, Font, COLINFO_COLLAPSED, COLINFO_LEVEL_SHIFT,
-    ROW_COLLAPSED,
+    ROW_COLLAPSED, WINDOW2_GRIDLINES, WINDOW2_HEADINGS, WINDOW2_OUTLINE, WINDOW2_ZOOM_AT,
     REC_AUTOFILTERINFO, REC_BOF,
     REC_BOOLERR, REC_BOUNDSHEET, REC_EXTERNSHEET, REC_NAME, REC_SUPBOOK,
     PrintArea, PrintSetup, PrintTitles, REC_BOTTOMMARGIN, REC_DV, REC_DVAL, REC_EOF, REC_FOOTER, REC_HEADER, REC_LEFTMARGIN,
@@ -130,6 +130,8 @@ const REC_MERGEDCELLS: u16 = 0x00E5;
 /// bits it sets when panes are frozen (`docs/xls.md` §15.4).
 const WINDOW2_FLAGS: u16 = 0x06B6;
 const WINDOW2_FROZEN: u16 = 0x0108;
+/// `Scl` — the zoom of the window, as a fraction.
+const REC_SCL: u16 = 0x00A0;
 /// `COLINFO.grbit`: the width was set by the user rather than by Excel.
 const COLINFO_USER_SET: u16 = 0x0002;
 /// `COLINFO.grbit`: the column is hidden.
@@ -404,6 +406,14 @@ pub struct Layout {
     pub outlined_rows: Vec<(u16, u8, bool)>,
     /// `(col, level, collapsed)` outline entries, level 1..=7.
     pub outlined_columns: Vec<(u16, u8, bool)>,
+    /// Show gridlines; Excel's default is on.
+    pub gridlines: Option<bool>,
+    /// Show row and column headings; Excel's default is on.
+    pub headings: Option<bool>,
+    /// Show the outline symbols in the margin; Excel's default is on.
+    pub outline_symbols: Option<bool>,
+    /// Window zoom in percent; Excel's default is 100.
+    pub zoom: Option<u16>,
 }
 
 impl Layout {
@@ -422,6 +432,30 @@ impl Layout {
     /// Set a row's height in points.
     pub fn row(mut self, row: u16, height: f64) -> Self {
         self.rows.push((row, height));
+        self
+    }
+
+    /// Show or hide the gridlines.
+    pub fn gridlines(mut self, show: bool) -> Self {
+        self.gridlines = Some(show);
+        self
+    }
+
+    /// Show or hide the row and column headings.
+    pub fn headings(mut self, show: bool) -> Self {
+        self.headings = Some(show);
+        self
+    }
+
+    /// Show or hide the outline symbols in the margin.
+    pub fn outline_symbols(mut self, show: bool) -> Self {
+        self.outline_symbols = Some(show);
+        self
+    }
+
+    /// Set the window zoom in percent, e.g. `.zoom(125)`.
+    pub fn zoom(mut self, percent: u16) -> Self {
+        self.zoom = Some(percent);
         self
     }
 
@@ -1516,14 +1550,35 @@ fn sheet_substream<'a>(
     // trailing counter Excel writes with them (measured, `docs/xls.md` §15.4).
     let frozen = sheet.layout.frozen.filter(|&(rows, cols)| rows > 0 || cols > 0);
     let mut w2 = Vec::new();
-    let flags = match frozen {
+    let mut flags = match frozen {
         Some(_) => WINDOW2_FLAGS | WINDOW2_FROZEN,
         None => WINDOW2_FLAGS,
     };
+    for (bit, setting) in [
+        (WINDOW2_GRIDLINES, sheet.layout.gridlines),
+        (WINDOW2_HEADINGS, sheet.layout.headings),
+        (WINDOW2_OUTLINE, sheet.layout.outline_symbols),
+    ] {
+        match setting {
+            Some(true) => flags |= bit,
+            Some(false) => flags &= !bit,
+            None => {}
+        }
+    }
     w2.extend_from_slice(&flags.to_le_bytes());
     w2.extend_from_slice(&[0u8; 12]);
+    if let Some(zoom) = sheet.layout.zoom {
+        w2[WINDOW2_ZOOM_AT..WINDOW2_ZOOM_AT + 2].copy_from_slice(&zoom.to_le_bytes());
+    }
     w2.extend_from_slice(&(u32::from(frozen.is_some()) * 2).to_le_bytes());
     rec(&mut out, REC_WINDOW2, &w2);
+    // `Scl` repeats the zoom as a fraction; Excel writes both.
+    if let Some(zoom) = sheet.layout.zoom {
+        let mut p = Vec::new();
+        p.extend_from_slice(&zoom.to_le_bytes());
+        p.extend_from_slice(&100u16.to_le_bytes());
+        rec(&mut out, REC_SCL, &p);
+    }
     // Protection: `PROTECT` alone locks the cells, `PASSWORD` (the hash of the
     // password) only follows when there is one.
     if let Some(password) = sheet.protection {
@@ -2170,6 +2225,25 @@ mod layout_tests {
         // it carries the default one, which is why the reader lists it.
         assert_eq!(f.rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
         assert_eq!(f.rows[0].1, miyrw(15.0));
+    }
+
+    #[test]
+    fn the_sheet_view_round_trips() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()) }];
+        let layout = Layout::default()
+            .gridlines(false)
+            .headings(false)
+            .outline_symbols(false)
+            .zoom(125);
+        let bytes = write_with_layout("View", &cells, &[], &layout);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let f = &wb.sheets[0].furniture;
+        assert!(!f.gridlines);
+        assert!(!f.headings);
+        assert!(!f.outline_symbols);
+        assert_eq!(f.zoom, 125);
+        // `Scl` repeats the zoom as a fraction.
+        assert!(bytes.windows(4).any(|w| w == [0xA0, 0x00, 0x04, 0x00]));
     }
 
     #[test]

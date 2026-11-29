@@ -2003,3 +2003,59 @@ assert_eq!(f.hidden_rows, vec![1, 2, 3]);
 
 单测：`write::layout_tests::outline_levels_round_trip`、
 `lib::tests::reads_the_outline_of_the_sample`（读 `samples/ms/grouped.xls`）。
+
+## 31. 工作表视图：网格线、行列标题、分级符号、缩放
+
+这些都是「窗口」的事，全部在 `WINDOW2`（记录号 **`0x023E`**，不是 `0x0023`）里：
+
+| 位 | 含义 |
+| --- | --- |
+| `0x0002` | 显示网格线 |
+| `0x0004` | 显示行号与列标 |
+| `0x0008` | 冻结窗格 |
+| `0x0080` | 显示分级符号（就是 §30 组合出来的 `+`/`-`） |
+| `0x0100` | 冻结时不再切分 |
+
+一张空白表的 `grbit` 是 `0x06B6` —— 三个「显示」位都是**默认开着**的，所以关掉
+某个视图元素等于把它对应的位**清掉**：
+
+```text
+$ cargo run -q -p officedump --example streamhex -- samples/ms/view-plain.xls | grep 023e
+023e  18  b6 06 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00
+$ ... samples/ms/view-nogrid.xls   → b4 06   （网格线）
+$ ... samples/ms/view-nohead.xls   → b2 06   （行列标题）
+$ ... samples/ms/view-nooutline.xls→ 36 06   （分级符号）
+```
+
+缩放不在 `grbit` 里：`WINDOW2` 的偏移 **12**（`wScaleNormal`）放百分比，同时在
+工作表里再写一条 `Scl`（`0x00A0`，`num` / `den` 两个 u16，125% 写 `05 00 04 00`）。
+两处都要写 —— Excel 自己两处都写，只写 `Scl` 时窗口仍是 100%。
+
+```rust
+use office_xls::write::{Layout, write_with_layout};
+
+let layout = Layout::default()
+    .gridlines(false)
+    .headings(false)
+    .outline_symbols(false)
+    .zoom(125);
+```
+
+真 Excel 读回：
+
+```text
+$ powershell -File tools/check_view.ps1
+app path: C:\Program Files\Microsoft Office\Root\Office16
+gridlines=False headings=False outline=False zoom=125
+```
+
+读侧挂在 `Sheet::furniture` 上（没写这两条的旧文件读回默认值 开/开/开/100）：
+
+```rust
+let f = &workbook.sheets[0].furniture;
+assert!(!f.gridlines && !f.headings && !f.outline_symbols);
+assert_eq!(f.zoom, 125);
+```
+
+单测：`write::layout_tests::the_sheet_view_round_trips`、
+`lib::tests::reads_the_sheet_view_of_the_sample`（读 `samples/ms/view-nogrid.xls`）。

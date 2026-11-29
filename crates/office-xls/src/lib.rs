@@ -109,6 +109,14 @@ pub const ROW_HIDDEN: u16 = 0x0020;
 /// `ROW.grbit`: the row is the collapsed summary of the outline above it.
 pub const ROW_COLLAPSED: u16 = 0x0010;
 
+/// `WINDOW2.grbit`: gridlines, headings and outline symbols (`docs/xls.md` §31).
+pub const WINDOW2_GRIDLINES: u16 = 0x0002;
+pub const WINDOW2_HEADINGS: u16 = 0x0004;
+pub const WINDOW2_OUTLINE: u16 = 0x0080;
+
+/// `WINDOW2` puts the zoom level here when it is not 100%.
+pub const WINDOW2_ZOOM_AT: usize = 12;
+
 /// `COLINFO.grbit`: the outline level lives in bits 8..=10.
 pub const COLINFO_LEVEL_SHIFT: u16 = 8;
 
@@ -1085,8 +1093,8 @@ pub struct Validation {
 }
 
 /// What a sheet looks like beyond its cells: MS-XLS `MERGEDCELLS`, `COLINFO`,
-/// `ROW` and `PANE` (`docs/xls.md` §15.4).
-#[derive(Clone, Debug, Default, PartialEq)]
+/// `ROW`, `PANE` and `WINDOW2` (`docs/xls.md` §15.4、§31).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Furniture {
     /// Merged ranges as `(first_row, last_row, first_col, last_col)`.
     pub merged: Vec<(u16, u16, u16, u16)>,
@@ -1104,6 +1112,35 @@ pub struct Furniture {
     pub outlined_rows: Vec<(u16, u8, bool)>,
     /// `(column, level, collapsed)` outline entries.
     pub outlined_columns: Vec<(u16, u8, bool)>,
+    /// Gridlines are shown (Excel's default).
+    pub gridlines: bool,
+    /// Row and column headings are shown (Excel's default).
+    pub headings: bool,
+    /// The outline symbols are shown in the margin (Excel's default).
+    pub outline_symbols: bool,
+    /// Window zoom in percent.
+    pub zoom: u16,
+}
+
+impl Default for Furniture {
+    fn default() -> Self {
+        Furniture {
+            merged: Vec::new(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            frozen: None,
+            hidden_columns: Vec::new(),
+            hidden_rows: Vec::new(),
+            outlined_rows: Vec::new(),
+            outlined_columns: Vec::new(),
+            // `WINDOW2` is written for every sheet, and these are the values a
+            // plain sheet carries.
+            gridlines: true,
+            headings: true,
+            outline_symbols: true,
+            zoom: 100,
+        }
+    }
 }
 
 impl Sheet {
@@ -2705,9 +2742,20 @@ fn parse_sheet_cells(
                     furniture.outlined_rows.push((row, level, collapsed));
                 }
             }
-            // `WINDOW2` decides whether a `PANE` record means "frozen".
+            // `WINDOW2` decides whether a `PANE` record means "frozen", and
+            // carries the sheet's view settings (`docs/xls.md` §31).
             REC_WINDOW2 if r.data.len() >= 2 => {
-                frozen_flags = u16::from_le_bytes([r.data[0], r.data[1]]) & 0x0008 != 0;
+                let grbit = u16::from_le_bytes([r.data[0], r.data[1]]);
+                frozen_flags = grbit & 0x0008 != 0;
+                furniture.gridlines = grbit & WINDOW2_GRIDLINES != 0;
+                furniture.headings = grbit & WINDOW2_HEADINGS != 0;
+                furniture.outline_symbols = grbit & WINDOW2_OUTLINE != 0;
+                if let Some(pair) = r.data.get(WINDOW2_ZOOM_AT..WINDOW2_ZOOM_AT + 2) {
+                    let zoom = u16::from_le_bytes([pair[0], pair[1]]);
+                    if zoom > 0 {
+                        furniture.zoom = zoom;
+                    }
+                }
             }
             // `PANE`: xSplit, ySplit, rwTop, colLeft, pnnAct.
             REC_PANE if r.data.len() >= 4 => {
@@ -3443,6 +3491,21 @@ mod tests {
             parse_with_password(&bytes, "wrong-password"),
             Err(Error::WrongPassword)
         ));
+    }
+
+    #[test]
+    fn reads_the_sheet_view_of_the_sample() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/view-nogrid.xls");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let wb = parse(&bytes).expect("parse");
+        let f = &wb.sheets[0].furniture;
+        assert!(!f.gridlines);
+        assert!(f.headings);
+        assert!(f.outline_symbols);
+        assert_eq!(f.zoom, 100);
     }
 
     #[test]
