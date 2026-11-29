@@ -2364,28 +2364,43 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 单测：`lib::tests::reads_a_chart_cell_links_from_the_excel_sample`、
 `write::style_tests::a_chart_round_trips_its_cell_ranges`。
 
-### 33.10 图例与数据标签：只读「有没有」
+### 33.10 图例与数据标签
 
-拿同一个 donor 出两张只差这两项的图（`HasLegend` / `SeriesCollection(1).HasDataLabels`），
-记录集合相减只剩两条：
+读侧只给「有没有」两个布尔（`Chart.legend` / `Chart.data_labels`）——同一 donor
+出两张只差 `HasLegend` / `SeriesCollection(1).HasDataLabels` 的图，记录集合
+相减只剩两条：
 
 | 记录 | 出现条件 |
 |---|---|
 | `0x1015` `Legend` | `HasLegend = $true` |
 | `0x100C` `DataLabels` | 系列带数据标签 |
 
-所以读侧只是「有没有」两个布尔（`Chart.legend` / `Chart.data_labels`），不是
-图例位置或标签格式。
+写侧画图例：`ChartSpec::legend()`。图例不能凭空插进无图例的模板——它是
 
-写侧**不画图例**：`0x1015` 不是一条自足的记录，它后面跟着一段 `1033`/`1034`
-包起来的文本对象，而这段的收尾 End 与绘图区（`1033` 开、`1034` 收）交错。只
-往模板里插一条 `0x1015`，Excel 会打开、`HasLegend` 也回 `True`，但
-`LegendEntries()` 是**空的**（图例是个空框）——比没有更糟，所以不做。真要写图
-例，正确的路子是拿带图例的 donor 重切模板，并把「哪条 `100D` 是图表标题」从
-「第 2 条文本」改成按文本框位置认（带图例时文本顺序变成 5 条，标题不再是第 2
-条）。
+```
+1015 | 1033 | 104F | 1025 | 1033 | 104F | 1026 | 1051(8) | 1034 | 1032 00 00 02 00
+```
 
-单测：`chart::tests::legend_and_data_labels_are_presence_flags`。
+而它的收尾 `1034` 与绘图区（`1033` 开、`1034` 收）交错，切不出平衡的块；只插
+一条 `0x1015` 时 Excel 接受、`HasLegend` 也回 `True`，但一个条目也没有（空
+框）。所以**按图表类型各切一份带图例的模板**：
+`crates/office-xls/templates/chart-<kind>-legend.bin`，由
+`examples/mklegendtpl.rs` 从一个「六种图各一张、都 `HasLegend = $true`、标题
+`LEGEND-<KIND>`」的 donor（`tools/legend-charts.xls`，不入库）切出来，剥掉
+2007 扩展记录，并把 donor 里最后一张图之后的「工作表收尾记录」接在每份模板
+后面（一张图的工作簿也要有这段）。
+
+带图例时**文本对象仍是两条**，顺序不变：系列名（无文本框）在前、图表标题
+（有 `104F` 文本框）在后——图例里的条目文字直接取系列名，不是第三条 `100D`。
+所以写入器「第 1 条系列名、第 2 条标题」的打补丁规则不用改。
+
+真 Excel 2016 读回 `samples/written-chart.xls` 第二张图：
+`haslegend=True legendentries=1 axis=[0..70/10]`，与 Excel 自己写的 donor
+（`count=1`）一致；`LegendEntry.Name` 在两边都读回空串（Excel 不在那里求值），
+所以条目名是借系列名文本验证的。
+
+单测：`chart::tests::legend_and_data_labels_are_presence_flags`、
+`write::style_tests::a_chart_can_draw_a_legend`。
 
 ### 33.11 坐标轴刻度：五个数加五个自动位
 

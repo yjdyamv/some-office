@@ -1050,7 +1050,8 @@ line two").author("amy"),
                 .axis(0.0, 100.0, 20.0),
             ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (8, 6))
                 .title("WRITER-SECOND")
-                .series("Sales"),
+                .series("Sales")
+                .legend(),
         ];
         let sheet = SheetData::new("Chart", &cells).with_charts(&charts);
         let xls = office_xls::write::write_workbook(&[sheet]);

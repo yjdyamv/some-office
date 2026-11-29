@@ -2253,6 +2253,8 @@ pub struct ChartSpec<'a> {
     /// The value axis' minimum, maximum and major unit; `None` lets Excel
     /// pick the scale.
     pub axis: Option<(f64, f64, f64)>,
+    /// Whether to draw a legend (the series names in a box).
+    pub legend: bool,
     /// The zero-based cell the frame's top-left corner sits on.
     pub at: (u16, u16),
     /// How many columns and rows the frame spans.
@@ -2269,6 +2271,7 @@ impl<'a> ChartSpec<'a> {
             values,
             categories: None,
             axis: None,
+            legend: false,
             at,
             span: (8, 16),
         }
@@ -2299,6 +2302,12 @@ impl<'a> ChartSpec<'a> {
         self
     }
 
+    /// Draw a legend, which shows the series name.
+    pub fn legend(mut self) -> Self {
+        self.legend = true;
+        self
+    }
+
     /// Resize the frame to `columns` columns by `rows` rows.
     pub fn span(mut self, columns: u16, rows: u16) -> Self {
         self.span = (columns, rows);
@@ -2309,16 +2318,20 @@ impl<'a> ChartSpec<'a> {
 /// The chart substreams to append after a sheet, one per chart.
 /// The chart template for a kind. `Scatter` and `Other` have no template of
 /// their own and fall back to a line chart.
-fn chart_template(kind: ChartKind) -> &'static [u8] {
-    match kind {
-        ChartKind::Column => include_bytes!("../templates/chart-column.bin"),
-        ChartKind::Bar => include_bytes!("../templates/chart-bar.bin"),
-        ChartKind::Pie => include_bytes!("../templates/chart-pie.bin"),
-        ChartKind::Area => include_bytes!("../templates/chart-area.bin"),
-        ChartKind::Doughnut => include_bytes!("../templates/chart-doughnut.bin"),
-        ChartKind::Line | ChartKind::Scatter | ChartKind::Other => {
-            include_bytes!("../templates/chart-line.bin")
-        }
+fn chart_template(kind: ChartKind, legend: bool) -> &'static [u8] {
+    match (kind, legend) {
+        (ChartKind::Column, false) => include_bytes!("../templates/chart-column.bin"),
+        (ChartKind::Bar, false) => include_bytes!("../templates/chart-bar.bin"),
+        (ChartKind::Pie, false) => include_bytes!("../templates/chart-pie.bin"),
+        (ChartKind::Area, false) => include_bytes!("../templates/chart-area.bin"),
+        (ChartKind::Doughnut, false) => include_bytes!("../templates/chart-doughnut.bin"),
+        (_, false) => include_bytes!("../templates/chart-line.bin"),
+        (ChartKind::Column, true) => include_bytes!("../templates/chart-column-legend.bin"),
+        (ChartKind::Bar, true) => include_bytes!("../templates/chart-bar-legend.bin"),
+        (ChartKind::Pie, true) => include_bytes!("../templates/chart-pie-legend.bin"),
+        (ChartKind::Area, true) => include_bytes!("../templates/chart-area-legend.bin"),
+        (ChartKind::Doughnut, true) => include_bytes!("../templates/chart-doughnut-legend.bin"),
+        (_, true) => include_bytes!("../templates/chart-line-legend.bin"),
     }
 }
 
@@ -2348,7 +2361,7 @@ fn chart_link(id: u8, range: (u16, u16, u16, u16)) -> Vec<u8> {
 /// template carries after the substream's `EOF` — the records a charted sheet
 /// ends with.
 fn patched_chart(spec: &ChartSpec<'_>) -> (Vec<u8>, Option<Vec<u8>>) {
-    let template = chart_template(spec.kind);
+    let template = chart_template(spec.kind, spec.legend);
     let count = spec.values.1.saturating_sub(spec.values.0) + 1;
     let mut out = Vec::with_capacity(template.len() + 16);
     let mut at = 0usize;
@@ -3502,6 +3515,26 @@ here");
             .expect("a ValueAxis record");
         let flags = u16::from_le_bytes([rec.data[40], rec.data[41]]);
         assert_eq!(flags, 0x0118);
+    }
+
+    #[test]
+    fn a_chart_can_draw_a_legend() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let charts = [ChartSpec::new(ChartKind::Pie, (1, 6, 1, 1), (2, 0))
+            .series("Sales")
+            .title("WITH-LEGEND")
+            .legend()];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert!(chart.legend, "the legend record is there");
+        assert!(!chart.data_labels);
+        // The legend shows the series name; the title is still the framed text.
+        assert_eq!(chart.series, ["Sales"]);
+        assert_eq!(chart.title.as_deref(), Some("WITH-LEGEND"));
+
+        let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
+        assert!(crate::records(&stream).iter().any(|r| r.kind == crate::chart::REC_LEGEND));
     }
 
     #[test]

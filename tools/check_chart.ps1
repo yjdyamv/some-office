@@ -23,10 +23,12 @@ try {
         $co = $ws.ChartObjects().Item($i)
         $ch = $co.Chart
         $entries = ""
+        $count = 0
         if ($ch.HasLegend) {
             try {
                 $names = @()
                 foreach ($e in $ch.Legend.LegendEntries()) { $names += $e.Name }
+                $count = $ch.Legend.LegendEntries().Count
                 $entries = ($names -join ",")
             } catch { $entries = "<none>" }
         }
@@ -35,7 +37,7 @@ try {
             $ax = $ch.Axes(2)
             $scale = "axis=[" + $ax.MinimumScale + ".." + $ax.MaximumScale + "/" + $ax.MajorUnit + "]"
         } catch { $scale = "axis=<none>" }
-        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " entries=[" + $entries + "] " + $scale)
+        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " legendentries=" + $count + " [" + $entries + "] " + $scale)
         if ($ch.HasTitle) { Write-Host ("  title=[" + $ch.ChartTitle.Text + "]") }
         $sc = $ch.SeriesCollection()
         Write-Host ("  series=" + $sc.Count)
