@@ -2059,3 +2059,128 @@ assert_eq!(f.zoom, 125);
 
 单测：`write::layout_tests::the_sheet_view_round_trips`、
 `lib::tests::reads_the_sheet_view_of_the_sample`（读 `samples/ms/view-nogrid.xls`）。
+
+## 32. 批注（`NOTE` + `OBJ` + `TXO` + Escher 的批注框）
+
+单元格批注藏在三个互不相邻的地方：`NOTE` 记录把单元格和对象号绑起来，
+`TXO` 加两条 `CONTINUE` 存文字，真正画出来的那个框在 `MSODRAWING` 的
+Escher 树里。写侧 `SheetData::with_comments(&[CommentSpec])`，读侧
+`Sheet::comments`。
+
+```rust
+use office_xls::write::{write_workbook, Cell, CellValue, CommentSpec, SheetData};
+
+let cells = [
+    Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("remark target".into()) },
+    Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second target".into()) },
+];
+let notes = [
+    CommentSpec::new(0, 0, "first remark").author("bob"),
+    CommentSpec::new(1, 0, "second remark\nline two").author("amy"),
+];
+let sheet = SheetData::new("Notes", &cells).with_comments(&notes);
+std::fs::write("notes.xls", write_workbook(&[sheet])).unwrap();
+```
+
+### 32.1 记录顺序
+
+工作表子流里，批注全部排在单元格之后、`WINDOW2` 之前：
+
+```text
+00EC  MSODRAWING     整棵绘图的前半（DgContainer + 根 sp + 第一个框）
+005D  OBJ            第一个框的对象头
+00EC  MSODRAWING     第一个框的 F00D（空 ClientTextbox）
+01B6  TXO            文字块的坐标与长度
+003C  CONTINUE       文字（首字节 0x00 表示单字节，0x01 表示 UTF-16）
+003C  CONTINUE       字体 run 串
+00EC  MSODRAWING     第二个框
+005D  OBJ
+00EC  MSODRAWING     F00D
+01B6  TXO
+003C  CONTINUE
+003C  CONTINUE
+001C  NOTE           所有批注的绑定，排在最后
+001C  NOTE
+```
+
+`NOTE` 15 字节（作者 `bob`）：`rw 00 00 | col 00 00 | grbit 00 00 | idObj 01 00 |
+cchAuthor 03 00 | 00 | 62 6f 62 | 00`。`idObj` 必须等于对应 `OBJ` 里的 `id`，
+两者对不上 Excel 直接判文件损坏。
+
+### 32.2 那个必须照抄的「F00D 拆出去」
+
+**这是整件事唯一的难点。** Excel 的容器长度把每个框算成 **158 字节**
+（含结尾 8 字节的 `F00D`），但装它的 `MSODRAWING` 记录只写 **150 字节**
+—— 那 8 字节的 `F00D` 被单独写成一条 `MSODRAWING`，紧跟在框的 `OBJ`
+后面。于是：
+
+```text
+F002 len 388 = 16 (F008) + 8 (F003 头) + 364
+F003 len 364 = 48 (根 sp) + 158 + 158
+F004 len 150 = 142 字节的实际内容 + 8（拆出去的 F00D）
+```
+
+框记录里实际只放了 142 字节，长度字段却写 150。**只按实际字节数写长度，
+Excel 一律报「文件内容有一些问题」**；把 `F00D` 补回框里（长度也自洽）
+同样被拒 —— 必须一模一样地「长度多算 8、字节少写 8、F00D 独立成记录」。
+
+Escher 树的形状（两个批注）：
+
+```text
+F002 DgContainer
+  F008 (FDG: shapes=3, spidMax=0x402)
+  F003 SpgrContainer
+    F004 根 sp   (F009 16 字节零 + F00A spid 0x400, flags 5)
+    F004 框 #1   (F00A spid 0x401 flags 0x0A00 + F00B 84 字节属性 + F010 锚点 + F011)
+    F004 框 #2   (F00A spid 0x402 flags 0x0A00 + F00B + F010 + F011)
+```
+
+`F010` 锚点 18 字节，九个 `u16`：`flags=3`、`colL=col+1`、`dxL=120`、
+`rwT=row`、`dyT=16`、`colR=col+2`、`dxR=952`、`rwB=row+4`、`dyB=101`。
+`F00B` 的 84 字节属性表照抄 Excel：前 8 字节 `80 00 ?? ?? ?? ?? 8B 00`，中间那四个
+字节在 Excel 自己的文件里逐形状不同（随机 id），写常量也被接受。
+
+工作簿级的 `MSODRAWINGGROUP`（`00EB`，在 globals 里、`SST` 之前）只有**一个簇**：
+
+```text
+F000
+  F006 FDGG: spidMax=0x400+shapes, 2, shapes, 1, 1, shapes
+  F00B (18 字节组属性)
+  F11E (16 字节, ver 0 **inst 4**)
+```
+
+`F11E` 的 instance 必须是 4，写成 0 会被拒。`cSpidCur` 恒为 2（Excel 的固定值）。
+
+### 32.3 `TXO` 与字体 run
+
+`TXO` 18 字节：`grbit 0x0212 | rot 0 | 6 字节零 | cchText | cbRuns | 4 字节零`。
+文字用单字节还是 UTF-16 由 `CONTINUE` 的首字节决定（`0x00` / `0x01`），
+非 ASCII 文本自动转成 UTF-16。
+
+字体 run 两条、每条 8 字节：`ich 00 00 | 16 00 | fd 7f | 00 00` 与
+`cch 00 00 | 17 00 | 00 00 | 00 00`。第二、四个字段在 Excel 自己的文件里
+**同一条批注的两条 run 都不一致**（有的 `0x7FFD`、有的 0），属于未初始化
+内容，读侧必须忽略，写侧照抄第一条带 `0x7FFD` 即可。
+
+### 32.4 真 Excel 读回
+
+```text
+$ powershell -File tools/check_note_xls.ps1 -Path samples/written-notes.xls
+app path: C:\Program Files\Microsoft Office\Root\Office16
+comment @ A1: author=[bob] text=[first remark] shape=93.42857x53.57143
+comment @ A2: author=[amy] text=[second remark|line two] shape=93.42857x53.57143
+comments=2 shapes=2
+```
+
+（`text` 里的 `|` 是脚本把换行符换掉的显示。）
+
+读侧：
+
+```rust
+let sheet = &workbook.sheets[0];
+assert_eq!(sheet.comments[0].author, "bob");
+assert_eq!(sheet.comments[0].text, "first remark");
+```
+
+单测：`write::tests::{comments_round_trip, a_sheet_without_comments_has_no_note_records}`、
+`lib::tests::reads_comments_from_the_excel_sample`（读 `samples/ms/xlsnote.xls`）。

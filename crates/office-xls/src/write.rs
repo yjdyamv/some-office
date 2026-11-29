@@ -151,6 +151,19 @@ const CLSID_HYPERLINK: [u8; 16] = [
 const CLSID_URL_MONIKER: [u8; 16] = [
     0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B,
 ];
+/// `MSODRAWINGGROUP`: the workbook-wide half of the drawing a comment box lives
+/// in (`docs/xls.md` §32).
+const REC_MSODRAWINGGROUP: u16 = 0x00EB;
+/// `MSODRAWING`: the sheet half of the same drawing.
+const REC_MSODRAWING: u16 = 0x00EC;
+/// `OBJ`: one drawing object's properties.
+const REC_OBJ_WRITE: u16 = 0x005D;
+/// `TXO`: the text of a comment.
+const REC_TXO_WRITE: u16 = 0x01B6;
+/// `CONTINUE`: the text itself, then its formatting runs.
+const REC_CONTINUE: u16 = 0x003C;
+/// `NOTE`: one cell comment, its author and the object that draws it.
+const REC_NOTE: u16 = 0x001C;
 /// `Dv`: one data validation rule (`docs/xls.md` section 22).
 const REC_DV_WRITE: u16 = REC_DV;
 /// `DVal`: the header of the `Dv` list, and the number of rules.
@@ -589,6 +602,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         protection: None,
         print: None,
         conditional: &[],
+        comments: &[],
     }])
 }
 
@@ -970,6 +984,8 @@ pub struct SheetData<'a> {
     pub protection: Option<&'a str>,
     /// Conditional formatting rules (`docs/xls.md` §29).
     pub conditional: &'a [ConditionalSpec<'a>],
+    /// Cell comments (`docs/xls.md` §32).
+    pub comments: &'a [CommentSpec<'a>],
 }
 
 impl<'a> SheetData<'a> {
@@ -988,6 +1004,7 @@ impl<'a> SheetData<'a> {
             protection: None,
             print: None,
             conditional: &[],
+            comments: &[],
         }
     }
 
@@ -1023,6 +1040,12 @@ impl<'a> SheetData<'a> {
     /// Add conditional formatting rules to this sheet.
     pub fn with_conditional(mut self, conditional: &'a [ConditionalSpec<'a>]) -> Self {
         self.conditional = conditional;
+        self
+    }
+
+    /// Add cell comments to this sheet.
+    pub fn with_comments(mut self, comments: &'a [CommentSpec<'a>]) -> Self {
+        self.comments = comments;
         self
     }
 
@@ -1233,6 +1256,12 @@ pub fn write_workbook_with<'a>(
         write_palette(&mut head, &palette);
     }
     write_xfs(&mut head, &formats, &combos, &pairs, &palette);
+    // Every comment box lives in one workbook-wide drawing; Excel writes the
+    // group just before the string table, so we do too.
+    let comment_count: usize = sheets.iter().map(|s| s.comments.len()).sum();
+    if comment_count > 0 {
+        write_drawing_group(&mut head, comment_count);
+    }
     if !texts.is_empty() {
         rec(&mut head, REC_SST, &sst);
     }
@@ -1545,6 +1574,11 @@ fn sheet_substream<'a>(
                 }
             }
         }
+    }
+    // Comments come after the cells, with one `OBJ`/`TXO` pair and one
+    // `NOTE` per note (`docs/xls.md` §32).
+    if !sheet.comments.is_empty() {
+        write_comments(&mut out, sheet.comments);
     }
     // WINDOW2: flags then geometry; frozen panes add two flag bits and the
     // trailing counter Excel writes with them (measured, `docs/xls.md` §15.4).
@@ -1879,6 +1913,268 @@ fn write_hlink(out: &mut Vec<u8>, link: &Link<'_>) {
     }
     p.extend_from_slice(&HLINK_TAIL);
     rec(out, REC_HLINK, &p);
+}
+
+// --- comments --------------------------------------------------------------
+
+/// One cell comment. Excel keeps its three halves apart: a `NOTE` record, a
+/// `TXO` plus two `CONTINUE` holding the text, and a drawing object the sheet
+/// and the workbook's drawing group share (`docs/xls.md` §32).
+#[derive(Clone, Copy, Debug)]
+pub struct CommentSpec<'a> {
+    /// The zero-based row of the cell the note is attached to.
+    pub row: u16,
+    /// The zero-based column of that cell.
+    pub col: u16,
+    /// The name Excel shows in the box's title.
+    pub author: &'a str,
+    /// The note itself; `\n` starts a new line.
+    pub text: &'a str,
+}
+
+impl<'a> CommentSpec<'a> {
+    /// A note on `(row, col)` with no author named.
+    pub fn new(row: u16, col: u16, text: &'a str) -> Self {
+        CommentSpec {
+            row,
+            col,
+            author: "",
+            text,
+        }
+    }
+
+    /// Name the author, which is what Excel shows above the note.
+    pub fn author(mut self, author: &'a str) -> Self {
+        self.author = author;
+        self
+    }
+}
+
+/// The 84-byte property list every comment box carries. Measured from an Excel
+/// file; the four bytes at offset 2 differ per shape in Excel's own output (a
+/// random-looking id) and a constant is accepted (`docs/xls.md` §32.2).
+const COMMENT_FOPT: [u8; 84] = [
+    0x80, 0x00, 0xB0, 0xFC, 0xA7, 0x60, 0x8B, 0x00, 0x02, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x08, 0x00,
+    0x08, 0x00, 0x58, 0x01, 0x00, 0x00, 0x00, 0x00, 0x81, 0x01, 0x50, 0x00, 0x00, 0x08, 0x83, 0x01,
+    0x50, 0x00, 0x00, 0x08, 0x85, 0x01, 0xF4, 0x00, 0x00, 0x10, 0xBF, 0x01, 0x10, 0x00, 0x10, 0x00,
+    0xC0, 0x01, 0x51, 0x00, 0x00, 0x08, 0xC3, 0x01, 0xF4, 0x00, 0x00, 0x10, 0x01, 0x02, 0x51, 0x00,
+    0x00, 0x08, 0x03, 0x02, 0xF4, 0x00, 0x00, 0x10, 0x3F, 0x02, 0x01, 0x00, 0x03, 0x00, 0xBF, 0x03,
+    0x02, 0x00, 0x02, 0x00,
+];
+
+/// The workbook-wide group's property list and the four properties that follow
+/// it. Identical in every Excel file with comments we have measured.
+const GROUP_FOPT: [u8; 18] = [
+    0xBF, 0x00, 0x08, 0x00, 0x08, 0x00, 0x81, 0x01, 0x41, 0x00, 0x00, 0x08, 0xC0, 0x01, 0x40, 0x00,
+    0x00, 0x08,
+];
+const GROUP_PROPS: [u8; 16] = [
+    0x0D, 0x00, 0x00, 0x08, 0x0C, 0x00, 0x00, 0x08, 0x17, 0x00, 0x00, 0x08, 0xF7, 0x00, 0x00, 0x10,
+];
+/// The `ft` = `0x000D` payload of an `OBJ` that draws a comment box.
+const COMMENT_CLSID: [u8; 16] = [
+    0x7E, 0x49, 0x64, 0x33, 0x44, 0xF9, 0x33, 0x41, 0x98, 0x42, 0x03, 0xB5, 0x36, 0xEB, 0x59, 0x28,
+];
+
+/// An `OBJ` for a comment box: the common object header and the `ft` block
+/// Excel gives every note (`docs/xls.md` §32).
+fn comment_obj(id: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0015u16.to_le_bytes()); // ftCmo
+    body.extend_from_slice(&18u16.to_le_bytes());
+    body.extend_from_slice(&0x0019u16.to_le_bytes()); // otComment
+    body.extend_from_slice(&id.to_le_bytes());
+    body.extend_from_slice(&0x4011u16.to_le_bytes()); // locked | printable | autofill
+    body.extend_from_slice(&[0u8; 12]);
+    body.extend_from_slice(&0x000Du16.to_le_bytes()); // ft
+    body.extend_from_slice(&22u16.to_le_bytes());
+    body.extend_from_slice(&COMMENT_CLSID);
+    body.extend_from_slice(&0x0010_0000u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes()); // ft end
+    body.extend_from_slice(&0u16.to_le_bytes()); // and its empty body
+    let mut out = Vec::new();
+    rec(&mut out, REC_OBJ_WRITE, &body);
+    out
+}
+
+/// A comment's `TXO` plus the two `CONTINUE` records holding its text and the
+/// font runs that cover it.
+fn comment_text(text: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let wide = !text.is_ascii();
+    let chars = if wide {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    };
+    let mut first = Vec::new();
+    first.push(u8::from(wide));
+    if wide {
+        for unit in text.encode_utf16() {
+            first.extend_from_slice(&unit.to_le_bytes());
+        }
+    } else {
+        first.extend_from_slice(text.as_bytes());
+    }
+    let mut runs = Vec::new();
+    for (ich, ifnt, font) in [(0u16, 0x16u16, 0x7FFDu16), (chars as u16, 0x17u16, 0u16)] {
+        runs.extend_from_slice(&ich.to_le_bytes());
+        runs.extend_from_slice(&ifnt.to_le_bytes());
+        runs.extend_from_slice(&font.to_le_bytes());
+        runs.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let mut txo = Vec::new();
+    txo.extend_from_slice(&0x0212u16.to_le_bytes()); // grbit
+    txo.extend_from_slice(&0u16.to_le_bytes()); // rot
+    txo.extend_from_slice(&[0u8; 6]);
+    txo.extend_from_slice(&(chars as u16).to_le_bytes()); // cchText
+    txo.extend_from_slice(&(runs.len() as u16).to_le_bytes()); // cbRuns
+    txo.extend_from_slice(&[0u8; 4]);
+    (txo, first, runs)
+}
+
+/// The `NOTE` that ties a cell to its box.
+fn comment_note(spec: &CommentSpec<'_>, id: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&spec.row.to_le_bytes());
+    body.extend_from_slice(&spec.col.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes()); // grbit
+    body.extend_from_slice(&id.to_le_bytes());
+    body.extend_from_slice(&(spec.author.len() as u16).to_le_bytes());
+    body.push(0); // not wide
+    body.extend_from_slice(spec.author.as_bytes());
+    body.push(0);
+    let mut out = Vec::new();
+    rec(&mut out, REC_NOTE, &body);
+    out
+}
+
+/// One Escher record: a `ver|instance` word, the type, a 32-bit length, then the
+/// body.
+fn escher(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, body: &[u8]) {
+    out.extend_from_slice(&(((inst & 0x0FFF) << 4) | u16::from(ver & 0x0F)).to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+/// The `SpgrContainer`'s first child: the empty group shape that owns the
+/// cluster's id range.
+fn comment_root_sp() -> Vec<u8> {
+    let mut body = Vec::new();
+    escher(&mut body, 0xF009, 1, 0, &[0u8; 16]);
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&0x400u32.to_le_bytes());
+    sp.extend_from_slice(&5u32.to_le_bytes()); // fPatriarch | fBackground
+    escher(&mut body, 0xF00A, 2, 0, &sp);
+    let mut out = Vec::new();
+    escher(&mut out, 0xF004, 0x0F, 0, &body);
+    out
+}
+
+/// One comment's box: a `SpContainer` with its id, the property list Excel
+/// gives every note, and an anchor one column to the right and five rows down.
+fn escher_head(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, len: usize) {
+    out.extend_from_slice(&(((inst & 0x0FFF) << 4) | u16::from(ver & 0x0F)).to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+}
+
+fn comment_box(spid: u32, row: u16, col: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&spid.to_le_bytes());
+    sp.extend_from_slice(&0x0A00u32.to_le_bytes()); // fHaveAnchor | fHaveSpt
+    escher(&mut body, 0xF00A, 2, 0x0CA, &sp); // instance 0x0CA = msoComment
+    escher(&mut body, 0xF00B, 3, 0x0E, &COMMENT_FOPT);
+    let mut anchor = Vec::new();
+    anchor.extend_from_slice(&3u16.to_le_bytes()); // move and size with cells
+    for v in [col + 1, 120, row, 16, col + 2, 952, row + 4, 101] {
+        anchor.extend_from_slice(&v.to_le_bytes());
+    }
+    escher(&mut body, 0xF010, 0, 0, &anchor);
+    escher(&mut body, 0xF011, 0, 0, &[]);
+    // The box's `F00D` travels in its own record, but every container above it
+    // counts the box as if the `F00D` were still here.
+    let mut out = Vec::new();
+    escher_head(&mut out, 0xF004, 0x0F, 0, body.len() + 8);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn comment_textbox() -> Vec<u8> {
+    let mut out = Vec::new();
+    escher(&mut out, 0xF00D, 0, 0, &[]);
+    out
+}
+
+/// The sheet's drawing, one chunk per comment. Excel's containers count every
+/// box at its full length, `F00D` included, but each record stops one `F00D`
+/// short: that record follows the box's `OBJ`. Readers stitch the drawing back
+/// together from every `MSODRAWING` they meet, so the chunks have to interleave
+/// with the objects exactly as Excel writes them.
+fn comment_drawing(comments: &[CommentSpec<'_>]) -> Vec<Vec<u8>> {
+    let mut boxes = Vec::new();
+    for (i, spec) in comments.iter().enumerate() {
+        boxes.push(comment_box(0x401 + i as u32, spec.row, spec.col));
+    }
+    let mut fdg = Vec::new();
+    fdg.extend_from_slice(&(boxes.len() as u32 + 1).to_le_bytes());
+    fdg.extend_from_slice(&(0x400 + boxes.len() as u32).to_le_bytes());
+    let mut f008 = Vec::new();
+    escher(&mut f008, 0xF008, 0, 1, &fdg);
+    let root = comment_root_sp();
+    let spgr_len = root.len() + boxes.iter().map(|b| b.len() + 8).sum::<usize>();
+    let dg_len = f008.len() + 8 + spgr_len;
+    let mut chunks = Vec::new();
+    let mut first = Vec::new();
+    escher_head(&mut first, 0xF002, 15, 0, dg_len);
+    first.extend_from_slice(&f008);
+    escher_head(&mut first, 0xF003, 15, 0, spgr_len);
+    first.extend_from_slice(&root);
+    first.extend_from_slice(&boxes[0]);
+    chunks.push(first);
+    for rest in boxes.iter().skip(1) {
+        chunks.push(rest.clone());
+    }
+    chunks
+}
+
+fn write_drawing_group(out: &mut Vec<u8>, comments: usize) {
+    let shapes = comments as u32 + 1;
+    let mut fdgg = Vec::new();
+    fdgg.extend_from_slice(&(0x400 + shapes).to_le_bytes()); // spidMax
+    fdgg.extend_from_slice(&2u32.to_le_bytes()); // cSpidCur: Excel always writes 2
+    fdgg.extend_from_slice(&shapes.to_le_bytes()); // ids issued
+    fdgg.extend_from_slice(&1u32.to_le_bytes()); // one cluster
+    fdgg.extend_from_slice(&1u32.to_le_bytes()); // its id
+    fdgg.extend_from_slice(&shapes.to_le_bytes()); // ids used in it
+    let mut body = Vec::new();
+    escher(&mut body, 0xF006, 0, 0, &fdgg);
+    escher(&mut body, 0xF00B, 3, 3, &GROUP_FOPT);
+    escher(&mut body, 0xF11E, 0, 4, &GROUP_PROPS);
+    let mut payload = Vec::new();
+    escher(&mut payload, 0xF000, 0x0F, 0, &body);
+    rec(out, REC_MSODRAWINGGROUP, &payload);
+}
+
+/// The sheet's half of the drawing, the per-comment `OBJ`/`TXO` pair, and the
+/// `NOTE` records.
+fn write_comments(out: &mut Vec<u8>, comments: &[CommentSpec<'_>]) {
+    let chunks = comment_drawing(comments);
+    for (i, spec) in comments.iter().enumerate() {
+        let id = i as u16 + 1;
+        rec(out, REC_MSODRAWING, &chunks[i]);
+        out.extend_from_slice(&comment_obj(id));
+        rec(out, REC_MSODRAWING, &comment_textbox());
+        let (txo, text, runs) = comment_text(spec.text);
+        rec(out, REC_TXO_WRITE, &txo);
+        rec(out, REC_CONTINUE, &text);
+        rec(out, REC_CONTINUE, &runs);
+    }
+    for (i, spec) in comments.iter().enumerate() {
+        out.extend_from_slice(&comment_note(spec, i as u16 + 1));
+    }
 }
 
 /// `Dv`: the option word, four strings, two bounds and one range.
@@ -2618,6 +2914,41 @@ mod style_tests {
         assert_eq!(found[1].first, (2, 0));
         assert_eq!(found[1].formula1, "1");
         assert_eq!(found[1].formula2, "10");
+    }
+
+    #[test]
+    fn comments_round_trip() {
+        let cells = [
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("first".into()) },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second".into()) },
+        ];
+        let notes = [
+            CommentSpec::new(0, 0, "look at this").author("bob"),
+            CommentSpec::new(1, 0, "two lines
+here").author("amy"),
+        ];
+        let sheet = SheetData::new("Notes", &cells).with_comments(&notes);
+        let bytes = write_workbook(&[sheet]);
+        let wb = crate::parse(&bytes).unwrap();
+        let got = &wb.sheets[0].comments;
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].row, 0);
+        assert_eq!(got[0].col, 0);
+        assert_eq!(got[0].author, "bob");
+        assert_eq!(got[0].text, "look at this");
+        assert_eq!(got[1].row, 1);
+        assert_eq!(got[1].author, "amy");
+        assert_eq!(got[1].text, "two lines
+here");
+    }
+
+    #[test]
+    fn a_sheet_without_comments_has_no_note_records() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let sheet = SheetData::new("Plain", &cells);
+        let bytes = write_workbook(&[sheet]);
+        let wb = crate::parse(&bytes).unwrap();
+        assert!(wb.sheets[0].comments.is_empty());
     }
 
     #[test]

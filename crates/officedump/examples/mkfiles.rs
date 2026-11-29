@@ -993,6 +993,25 @@ fn main() {
         println!("samples/written-cf.xls ({} bytes)", xls.len());
     }
 
+    // A sheet with two cell comments, each with its own author (docs/xls.md §32).
+    {
+        use office_xls::write::{CommentSpec, SheetData};
+        let cells = [
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("remark target".into()) },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second target".into()) },
+            Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(42.0) },
+        ];
+        let notes = [
+            CommentSpec::new(0, 0, "first remark").author("bob"),
+            CommentSpec::new(1, 0, "second remark
+line two").author("amy"),
+        ];
+        let sheet = SheetData::new("Notes", &cells).with_comments(&notes);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-notes.xls", &xls).unwrap();
+        println!("samples/written-notes.xls ({} bytes)", xls.len());
+    }
+
     // Several sheets in one workbook, each with its own cells, formats and
     // furniture (docs/xls.md §17).
     let first = [

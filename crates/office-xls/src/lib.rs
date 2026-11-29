@@ -3697,6 +3697,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_comments_from_the_excel_sample() {
+        // `samples/ms/xlsnote.xls`: Excel 2016, two notes with two lines of text
+        // in the second (docs/xls.md §32).
+        let Some(wb) = sample_file("ms/xlsnote.xls") else { return };
+        let sheet = &wb.sheets[0];
+        assert_eq!(sheet.comments.len(), 2, "{:?}", sheet.comments);
+        assert_eq!(sheet.comments[0].row, 0);
+        assert_eq!(sheet.comments[0].col, 0);
+        assert_eq!(sheet.comments[0].author, "bob");
+        assert_eq!(sheet.comments[0].text, "first remark");
+        assert_eq!(sheet.comments[1].row, 1);
+        assert_eq!(sheet.comments[1].text, "second remark
+line two");
+    }
+
+    #[test]
     fn reads_the_autofilter_range_from_the_sample() {
         // `samples/ms/autofilter.xls` was written by Excel 2016: an AutoFilter
         // over A1:C5, with the `kind` column filtered to "red".
