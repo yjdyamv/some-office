@@ -413,6 +413,20 @@ fn main() {
         println!("samples/written-charspace.doc ({} bytes)", doc.len());
     }
 
+    // A two-column section with a rule between the columns.
+    {
+        use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
+        use office_doc::{Columns, PageSetup};
+        let body = vec![
+            Paragraph::text("COLUMN-001 the first column of text runs down the page and then"),
+            Paragraph::text("COLUMN-002 the second column continues where the first one stopped."),
+        ];
+        let page = PageSetup::a4().columns(Columns::new(2, 360).line_between());
+        let doc = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+        std::fs::write("samples/written-columns.doc", &doc).unwrap();
+        println!("samples/written-columns.doc ({} bytes)", doc.len());
+    }
+
     // Paragraph shading and borders.
     {
         use office_doc::fmt::{Border, Borders, ParaProps, Shading};

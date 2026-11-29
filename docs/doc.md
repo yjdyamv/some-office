@@ -2220,3 +2220,54 @@ para 3 shading=0xFF000000/0xFF000000
 ```
 
 单测：`write::tests::shading_and_borders_round_trip`。
+
+### 14.24 分栏（`sprmSCcolumns` / `sprmSDxaColumns` / `sprmSLBetween`）
+
+```rust
+use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
+use office_doc::{Columns, PageSetup};
+
+let page = PageSetup::a4().columns(Columns::new(2, 360).line_between());
+let bytes = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+```
+
+分栏是**节**属性，所以它和纸张、页边距一起活在 `SEPX` 里，`PageSetup` 上
+的 `columns` 字段就是它。只有「等宽栏」被支持（Word 的不等宽栏要一串
+`sprmSDxaColWidth`，我们还没写）。
+
+#### 14.24.1 三个 sprm
+
+| sprm | 编号 | 操作数 |
+|---|---|---|
+| `sprmSCcolumns` | `0x500B` | `u16`，等于**栏数 − 1**（`0` 是单栏） |
+| `sprmSDxaColumns` | `0x900C` | `XAS_nonNeg`：栏间距，缇 |
+| `sprmSLBetween` | `0x3019` | `Bool8`：栏间画竖线 |
+
+Word 自己写的 `samples/ms/columns.doc`（两栏、间距 0.25 英寸、有分隔线）实
+测，`sepxdump` 的输出：
+
+```text
+sprm 0x500b len=2 bytes=0100 value=1        sprmSCcolumns：2 栏
+sprm 0x900c len=2 bytes=6801 value=360      sprmSDxaColumns：360 缇
+sprm 0x3019 len=1 bytes=01 value=1          sprmSLBetween：有分隔线
+```
+
+两个坑：`sprmSCcolumns` 存的是**栏数减一**（写 2 会得到三栏），而 Word 把
+这三个 sprm **追加在**纸张与页边距之后（不是按编号升序），我们照它的顺序写。
+
+#### 14.24.2 验证
+
+`tools/check_columns.ps1`（真 Word 2016）对 Word 样本与我们写出的
+`samples/written-columns.doc` 给出**逐字相同**的输出：
+
+```text
+app path: C:\Program Files\Microsoft Office\Root\Office16
+count=2 spacing=18 lineBetween=-1
+  column 1 width=198.65
+  column 2 width=198.65
+```
+
+（`198.65` 磅 = A4 宽 595.3 减去两边各 90 磅页边距、再分两栏、减栏间距。）
+
+单测：`write::tests::columns_land_in_the_section_properties`、
+`lib::tests::reads_columns_from_the_sample`。

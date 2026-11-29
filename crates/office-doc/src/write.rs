@@ -545,6 +545,7 @@ const DEFAULT_PAGE: PageSetup = PageSetup {
     right: 1800,
     top: None,
     bottom: None,
+    columns: None,
 };
 
 /// The property body of one `SEPX`: the page size and margins that Word reads
@@ -572,6 +573,13 @@ fn sepx_body(page: PageSetup, title_page: bool) -> Vec<u8> {
     }
     if let Some(bottom) = page.bottom {
         push_sprm(&mut sepx, 0x9024, &bottom.to_le_bytes()); // sprmSDyaBottom
+    }
+    if let Some(columns) = page.columns.filter(|c| c.count > 1) {
+        // Word appends the column sprms after the paper ones. `sprmSCcolumns`
+        // stores the count one less than it is.
+        push_sprm(&mut sepx, 0x500B, &u16::from(columns.count - 1).to_le_bytes());
+        push_sprm(&mut sepx, 0x900C, &columns.spacing.to_le_bytes()); // sprmSDxaColumns
+        push_sprm(&mut sepx, 0x3019, &[u8::from(columns.line_between)]); // sprmSLBetween
     }
     sepx
 }
@@ -2858,7 +2866,15 @@ mod tests {
         let doc = crate::parse(&plain).unwrap();
         assert_eq!(
             doc.page,
-            Some(PageSetup { width: 12240, height: 15840, left: 1800, right: 1800, top: None, bottom: None })
+            Some(PageSetup {
+                width: 12240,
+                height: 15840,
+                left: 1800,
+                right: 1800,
+                top: None,
+                bottom: None,
+                columns: None,
+            })
         );
     }
 
@@ -3186,6 +3202,21 @@ mod tests {
         assert_eq!(found, want);
         // The exact rule really is the negative half of `dyaLine`.
         assert_eq!(LineSpacing::Exactly(360).lspd(), (0u16.wrapping_sub(360), 0));
+    }
+
+    #[test]
+    fn columns_land_in_the_section_properties() {
+        let body = [Paragraph::text("column text")];
+        let page = PageSetup::a4().columns(crate::Columns::new(3, 360).line_between());
+        let bytes = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+        let doc = crate::parse(&bytes).expect("parse back");
+        let columns = doc.sections[0].columns.expect("columns");
+        assert_eq!(columns.count, 3);
+        assert_eq!(columns.spacing, 360);
+        assert!(columns.line_between);
+        // A single-column section writes nothing at all.
+        let plain = crate::parse(&write_document(&body)).expect("parse back");
+        assert!(plain.sections[0].columns.is_none());
     }
 
     #[test]

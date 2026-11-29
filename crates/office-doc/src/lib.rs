@@ -137,17 +137,59 @@ pub struct PageSetup {
     pub top: Option<i16>,
     /// Bottom margin, or `None` to leave Word's default (1440 twips).
     pub bottom: Option<i16>,
+    /// Newspaper-style columns, or `None` for a single column.
+    pub columns: Option<Columns>,
+}
+
+/// The section's column layout (`sprmSCcolumns`, `sprmSDxaColumns`,
+/// `sprmSLBetween`). Only evenly spaced columns are supported: Word's
+/// `sprmSDxaColWidth` per-column widths are not written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Columns {
+    /// How many columns; 1 means a single column and is never written.
+    pub count: u8,
+    /// The space between two columns, in twips.
+    pub spacing: i16,
+    /// `sprmSLBetween`: draw a vertical line in the gap.
+    pub line_between: bool,
+}
+
+impl Columns {
+    pub fn new(count: u8, spacing: i16) -> Self {
+        Columns { count, spacing, line_between: false }
+    }
+
+    pub fn line_between(mut self) -> Self {
+        self.line_between = true;
+        self
+    }
 }
 
 impl PageSetup {
     /// A4 portrait with 1800-twip (1.25") left and right margins.
     pub fn a4() -> Self {
-        PageSetup { width: 11906, height: 16838, left: 1800, right: 1800, top: None, bottom: None }
+        PageSetup {
+            width: 11906,
+            height: 16838,
+            left: 1800,
+            right: 1800,
+            top: None,
+            bottom: None,
+            columns: None,
+        }
     }
 
     /// US Letter portrait with 1800-twip left and right margins.
     pub fn letter() -> Self {
-        PageSetup { width: 12240, height: 15840, left: 1800, right: 1800, top: None, bottom: None }
+        PageSetup {
+            width: 12240,
+            height: 15840,
+            left: 1800,
+            right: 1800,
+            top: None,
+            bottom: None,
+            columns: None,
+        }
     }
 
     pub fn margins(mut self, left: i16, right: i16, top: i16, bottom: i16) -> Self {
@@ -155,6 +197,12 @@ impl PageSetup {
         self.right = right;
         self.top = Some(top);
         self.bottom = Some(bottom);
+        self
+    }
+
+    /// Lay the section out in newspaper columns.
+    pub fn columns(mut self, columns: Columns) -> Self {
+        self.columns = Some(columns);
         self
     }
 
@@ -644,7 +692,18 @@ fn section_pages(wd: &[u8], table: &[u8], fc: u32, lcb: u32) -> Vec<PageSetup> {
 /// Word writes far more sprms than these (`sprmSFpc`, `sprmSBkc`, printer
 /// defaults, ...); the five below are the ones `PageSetup` reports.
 fn sepx_page(body: &[u8]) -> Option<PageSetup> {
-    let mut page = PageSetup { width: 0, height: 0, left: 0, right: 0, top: None, bottom: None };
+    let mut page = PageSetup {
+        width: 0,
+        height: 0,
+        left: 0,
+        right: 0,
+        top: None,
+        bottom: None,
+        columns: None,
+    };
+    let mut count = 1u8;
+    let mut spacing = 0i16;
+    let mut line_between = false;
     let mut seen = false;
     let mut at = 0;
     while at + 2 <= body.len() {
@@ -676,9 +735,16 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
             0xB022 => page.right = word() as i16,
             0x9023 => page.top = Some(word() as i16),
             0x9024 => page.bottom = Some(word() as i16),
+            // `sprmSCcolumns`: the count is stored one less than it is.
+            0x500B => count = word().saturating_add(1) as u8,
+            0x900C => spacing = word() as i16,
+            0x3019 => line_between = operand.first().is_some_and(|b| *b != 0),
             _ => {}
         }
         at = start + size;
+    }
+    if count > 1 {
+        page.columns = Some(Columns { count, spacing, line_between });
     }
     seen.then_some(page)
 }
@@ -1791,6 +1857,18 @@ mod tests {
         };
         assert_eq!(text(6, 12), "target");
         assert_eq!(text(31, 36), "line.");
+    }
+
+    #[test]
+    fn reads_columns_from_the_sample() {
+        // `sprmSCcolumns` 0x500B stores the count one less than it is,
+        // `sprmSDxaColumns` 0x900C the gap and `sprmSLBetween` 0x3019 the
+        // vertical rule.
+        let doc = open("../../samples/ms/columns.doc").expect("open");
+        let columns = doc.sections[0].columns.expect("two columns");
+        assert_eq!(columns.count, 2);
+        assert_eq!(columns.spacing, 360);
+        assert!(columns.line_between);
     }
 
     #[test]
