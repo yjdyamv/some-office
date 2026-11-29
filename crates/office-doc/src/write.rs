@@ -439,7 +439,12 @@ pub struct StyleSpec<'a> {
     /// The style this one inherits from, as an index into the same array; the
     /// caller-written properties win over the inherited ones.
     pub based_on: Option<u16>,
-    /// Paragraph properties the style carries (`sprmP*`).
+    /// A character style (`stk` 2) instead of a paragraph style (`stk` 1).
+    /// A run joins one through [`CharProps::style_id`]; a character style has
+    /// no paragraph properties and never becomes a paragraph's default.
+    pub character: bool,
+    /// Paragraph properties the style carries (`sprmP*`). Unused, and not
+    /// written, for a character style.
     pub para: ParaProps,
     /// Character properties the style carries (`sprmC*`).
     pub char_props: CharProps,
@@ -451,6 +456,20 @@ impl<'a> StyleSpec<'a> {
         StyleSpec {
             name,
             based_on: None,
+            character: false,
+            para: ParaProps::default(),
+            char_props: CharProps::default(),
+        }
+    }
+
+    /// A character style: runs join it through [`CharProps::style_id`], and it
+    /// carries only character properties. Word lists it under "Character
+    /// styles" and appends " Char" to built-in names it mirrors.
+    pub fn character(name: &'a str) -> Self {
+        StyleSpec {
+            name,
+            based_on: None,
+            character: true,
             para: ParaProps::default(),
             char_props: CharProps::default(),
         }
@@ -2025,22 +2044,29 @@ fn stsh_bytes(styles: &[StyleSpec<'_>]) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_le_bytes());
     for (offset, style) in styles.iter().enumerate() {
         let istd = FIRST_FREE_ISTD as usize + offset;
+        // A paragraph style is `stk` 1 with two blocks (its own `istd` and the
+        // paragraph sprms, then the character sprms) and inherits `Normal`
+        // unless told otherwise. A character style is `stk` 2 with one block
+        // of character sprms and no parent: Word's own `Emphasis2` has
+        // `base` 0x0FFF, `cupx` 1 and `next` pointing at itself.
+        let stk = if style.character { 2 } else { 1 };
+        let base = match (style.character, style.based_on) {
+            (true, None) => 0x0FFF,
+            (_, Some(base)) => base,
+            (false, None) => 0,
+        };
         let built = StdBase {
             name: style.name,
             sti: 0x0FFE,
-            stk: 1,
-            base: style.based_on.unwrap_or(0),
+            stk,
+            base,
             next: istd as u16,
-            cupx: 2,
+            cupx: if style.character { 1 } else { 2 },
             grfstd: 0x000C,
         };
-        push_std(
-            &mut out,
-            &built,
-            &para_grpprl(&style.para),
-            &char_grpprl(&style.char_props),
-            istd,
-        );
+        let para = if style.character { &[][..] } else { &para_grpprl(&style.para)[..] };
+        let chars = char_grpprl(&style.char_props);
+        push_std(&mut out, &built, para, &chars, istd);
     }
     out
 }
@@ -3030,6 +3056,42 @@ mod tests {
             at += 2 + cb;
         }
         assert_eq!(at, sheet.len(), "the records fill the sheet exactly");
+    }
+
+    #[test]
+    fn a_character_style_carries_only_character_properties() {
+        let emphasis = StyleSpec::character("Emphasis2").char_props(CharProps {
+            bold: Some(true),
+            italic: Some(true),
+            size_half_points: Some(26),
+            ..CharProps::default()
+        });
+        let styles = [emphasis];
+        let paragraphs = [Paragraph::styled(
+            vec![
+                Run::new("plain "),
+                Run::styled("style", CharProps { style_id: Some(15), ..CharProps::default() }),
+                Run::new(" plain"),
+            ],
+            ParaProps::default(),
+        )];
+        let docs = Documents::new(&[], &[]).styles(&styles);
+        let bytes = write_document_and(&paragraphs, &docs);
+        let doc = crate::parse(&bytes).expect("parse back");
+        assert_eq!(doc.styles.len(), 16, "15 built-in slots plus one style");
+        assert_eq!(doc.styles[15].name.as_deref(), Some("Emphasis2"));
+        // The style's own properties, and none of the paragraph ones.
+        assert_eq!(doc.styles[15].char.bold, Some(true));
+        assert_eq!(doc.styles[15].char.italic, Some(true));
+        assert_eq!(doc.styles[15].char.size_half_points, Some(26));
+        assert_eq!(doc.styles[15].para, ParaProps::default());
+        // And the run names it.
+        let run = doc
+            .char_runs
+            .iter()
+            .find(|run| run.props.style_id == Some(15))
+            .expect("the run that joins the style");
+        assert_eq!(run.fc_start, 2060, "the run starts after the six characters of \"plain \"");
     }
 
     #[test]

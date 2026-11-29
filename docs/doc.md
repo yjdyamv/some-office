@@ -1853,3 +1853,52 @@ paras=2
 属性，`every_style_record_is_an_even_number_of_bytes` 钉住偶数长度，
 `a_document_without_styles_still_has_words_own_sheet` 钉住「没有样式时仍然
 有 Word 的 15 条内建样式」。
+
+#### 14.19.4 字符样式
+
+`StyleSpec::character(name)` 写一条 `stk = 2` 的样式：只有字符属性（`sprmC*`），
+没有段落属性，段落不会继承它。运行（run）通过 `CharProps::style_id` 加入：
+
+```rust
+use office_doc::fmt::CharProps;
+use office_doc::write::{write_document_and, Documents, Paragraph, Run, StyleSpec};
+
+let emphasis = StyleSpec::character("Emphasis2").char_props(CharProps {
+    bold: Some(true), italic: Some(true), size_half_points: Some(26), ..Default::default()
+});
+let body = vec![Paragraph::styled(
+    vec![
+        Run::new("the word "),
+        Run::styled("style", CharProps { style_id: Some(15), ..Default::default() }),
+        Run::new(" is bold italic 13."),
+    ],
+    Default::default(),
+)];
+let bytes = write_document_and(&body, &Documents::new(&[], &[]).styles(&[emphasis]));
+```
+
+与段落样式的差别（`samples/ms/charstyle.doc` 里 Word 自己写的 `Emphasis2`
+逐字段对照，它在 `istd` 35）：
+
+| 字段 | 段落样式 | 字符样式 |
+|---|---|---|
+| `stk` | 1 | 2 |
+| `cupx` | 2（`istd` + 段落 sprms，然后字符 sprms） | 1（只有字符 sprms） |
+| `base` | 默认 0（Normal），或 `based_on` | 0x0FFF（无父） |
+| `next` | 自己 | 自己 |
+| `grfstd` | 0x040C | 0x040C |
+
+字符样式的 `grupe` 只有一块，内容就是字符 sprms（Word 的 `Emphasis2` 是 10
+字节：`sprmCFBold`、`sprmCFItalic` 与 13 磅的 `sprmCHps`），**不写**段落样式
+那种开头的 `istd` 前缀。
+
+真 Word 2016 读 `samples/written-charstyle.doc`（`tools/check_charstyle.ps1`）：
+
+```text
+paras=1
+run text=[style] style=[Emphasis2] bold=-1 italic=-1 size=13
+```
+
+`style=` 是 Word 对那段文字给出的字符样式名。单测
+`write::tests::a_character_style_carries_only_character_properties` 钉住
+「样式只带字符属性、段落属性全默认，且 run 的 `style_id` 指到它」。

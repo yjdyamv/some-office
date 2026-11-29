@@ -342,6 +342,31 @@ fn main() {
         println!("samples/written-styles.doc ({} bytes)", doc.len());
     }
 
+    // A character style: only character properties, joined by a run.
+    {
+        use office_doc::fmt::CharProps;
+        use office_doc::write::{write_document_and, Documents, Paragraph, Run, StyleSpec};
+        let emphasis = StyleSpec::character("Emphasis2").char_props(CharProps {
+            bold: Some(true),
+            italic: Some(true),
+            size_half_points: Some(26),
+            ..CharProps::default()
+        });
+        let styles = [emphasis];
+        let body = vec![Paragraph::styled(
+            vec![
+                Run::new("CHARSTYLE-001 the word "),
+                Run::styled("style", CharProps { style_id: Some(15), ..CharProps::default() }),
+                Run::new(" is bold italic 13."),
+            ],
+            Default::default(),
+        )];
+        let documents = Documents::new(&[], &[]).styles(&styles);
+        let doc = write_document_and(&body, &documents);
+        std::fs::write("samples/written-charstyle.doc", &doc).unwrap();
+        println!("samples/written-charstyle.doc ({} bytes)", doc.len());
+    }
+
     // A document carrying File > Properties metadata in both property sets.
     {
         use office_doc::write::{write_document_and, Documents, Paragraph};
