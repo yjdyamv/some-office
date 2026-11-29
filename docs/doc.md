@@ -2135,3 +2135,88 @@ tabs=10
 
 单测：`write::tests::tab_stops_round_trip`、
 `write::tests::a_long_grpprl_keeps_its_tail`（钉住 `PapxInFkp.cb` 那个 bug）。
+
+### 14.23 段落底纹与边框（`sprmPShd` / `sprmPBrc*`）
+
+```rust
+use office_doc::fmt::{Border, Borders, ParaProps, Shading};
+use office_doc::write::{write_document, Paragraph};
+
+let body = [
+    Paragraph {                                    // 黄色底纹
+        props: ParaProps {
+            shading: Some(Shading::fill((255, 255, 0))),
+            ..Default::default()
+        },
+        ..Paragraph::text("yellow shaded paragraph")
+    },
+    Paragraph {                                    // 红色单线四方框
+        props: ParaProps {
+            borders: Borders::boxed(Border::single(8, (255, 0, 0))),
+            dxa_left: Some(360),
+            dxa_right: Some(360),
+            ..Default::default()
+        },
+        ..Paragraph::text("red bordered paragraph")
+    },
+];
+let bytes = write_document(&body);
+```
+
+#### 14.23.1 五个 sprm
+
+| sprm | 编号 | 操作数 |
+|---|---|---|
+| `sprmPShd` | `0xC64D` | `Shd`：`cvFore`(4) + `cvBack`(4) + `ipat`(2) |
+| `sprmPBrcTop` | `0xC64E` | `Brc`（8 字节） |
+| `sprmPBrcLeft` | `0xC64F` | 同上 |
+| `sprmPBrcBottom` | `0xC650` | 同上 |
+| `sprmPBrcRight` | `0xC651` | 同上 |
+| `sprmPBrcBetween` | `0xC652` | 同上 |
+| `sprmPBrcBar` | `0xC653` | 同上 |
+
+`Colour` 是 `0x00BBGGRR`（红在最低字节），`0` 表示「自动」。`ipat == 0`
+是实心填充，这时只有 `cvBack` 起作用。`Brc` 的五个字段是
+`cv`(4) + `dptLineWidth`(1，单位是 1/8 磅) + `brcType`(1：0 无、1 单线、
+3 双线、6 点线、7 虚线) + `dptSpace`(1，边框与文字的距离，磅) + 标志位(1)。
+
+**这七个 sprm 的 `spra` 都是 6**，所以每一个后面都跟一字节自己的长度
+（`0xC64D` 跟 `10`，`0xC64E` 等跟 `8`），和 `sprmTDefTable` 一样。漏掉这一
+字节读者就会把第一个字节当成长度——我们第一次就是这样写的，读回来底纹是
+`pattern=11520`、边框只剩一个 `width=1` 的黑框。
+
+Word 自己的 `samples/ms/frames.doc`（第 2 段黄底纹、第 3 段红框）实测：
+
+```text
+para sprm 0x442d len=2  [e6, 00]                       Shd80（旧式）
+para sprm 0xc64d len=10 [ff,00,00,00, ff,ff,00,00, 00,00]   cvFore=红 cvBack=黄 ipat=0
+para sprm 0x6424 len=4  [08, 01, 06, 00]               BrcTop80：宽 8、单线、ico 6=红
+para sprm 0xc64e len=8  [ff,00,00,00, 08,01,00,00]     BrcTop：cv=红、宽 8、单线、间距 0
+```
+
+#### 14.23.2 旧式双子记录
+
+Office 97 的每个文件同时写两份：现代记录（`0xC64D`..）和 Word 6/95 的旧记
+录（`0x442D` `Shd80`、`0x6424`..`0x6429` `Brc80`）。旧记录只能写调色板索引
+`ico`（1 黑、2 蓝、3 青、4 绿、5 品红、6 红、7 黄、8 白），所以我们的写入器
+在两个方向上都做了映射（`fmt::colour_ico` / `ico_colour`）。**旧编号从
+`0x6424` 起**（`0x6424` 上、`0x6425` 左、`0x6426` 下、`0x6427` 右、
+`0x6428` between、`0x6429` bar），不是「现代编号减 `0x20`」那种整齐关系。
+
+#### 14.23.3 验证
+
+`tools/check_frames.ps1`（真 Word 2016，打印 `Shading` 两个颜色与四边
+`LineStyle`/`LineWidth`/`Color`）：
+
+```text
+app path: C:\Program Files\Microsoft Office\Root\Office16
+para 1 shading=0xFF000000/0xFF000000
+para 2 shading=0x00FFFF/0x00FFFF
+para 3 shading=0xFF000000/0xFF000000
+  top style=1 width=8 colour=0x0000FF
+  left style=1 width=8 colour=0x0000FF
+  bottom style=1 width=8 colour=0x0000FF
+  right style=1 width=8 colour=0x0000FF
+```
+
+单测：`write::tests::shading_and_borders_round_trip`。

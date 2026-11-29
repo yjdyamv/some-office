@@ -413,6 +413,34 @@ fn main() {
         println!("samples/written-charspace.doc ({} bytes)", doc.len());
     }
 
+    // Paragraph shading and borders.
+    {
+        use office_doc::fmt::{Border, Borders, ParaProps, Shading};
+        use office_doc::write::{Paragraph, write_document};
+        let body = vec![
+            Paragraph::text("plain paragraph"),
+            Paragraph {
+                props: ParaProps {
+                    shading: Some(Shading::fill((255, 255, 0))),
+                    ..ParaProps::default()
+                },
+                ..Paragraph::text("yellow shaded paragraph")
+            },
+            Paragraph {
+                props: ParaProps {
+                    borders: Borders::boxed(Border::single(8, (255, 0, 0))),
+                    dxa_left: Some(360),
+                    dxa_right: Some(360),
+                    ..ParaProps::default()
+                },
+                ..Paragraph::text("red bordered paragraph")
+            },
+        ];
+        let doc = write_document(&body);
+        std::fs::write("samples/written-frames.doc", &doc).unwrap();
+        println!("samples/written-frames.doc ({} bytes)", doc.len());
+    }
+
     // Custom tab stops, one per alignment, with a leader on one of them.
     {
         use office_doc::fmt::{ParaProps, TabAlignment, TabLeader, TabStop};

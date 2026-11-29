@@ -231,6 +231,132 @@ impl LineSpacing {
 }
 
 /// Paragraph properties (`PAPX`).
+/// `Shd`: a paragraph's or cell's fill. `ipat` picks the pattern (0 is a solid
+/// fill, so `background` is what shows) and the two colours are `0x00BBGGRR`,
+/// the byte order every Office 97 colour has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shading {
+    /// `ipat`: 0 solid, otherwise a 5%..90% pattern from the `Shd` table.
+    pub pattern: u16,
+    /// The colour the pattern is drawn in; `None` is "automatic".
+    pub foreground: Option<(u8, u8, u8)>,
+    pub background: Option<(u8, u8, u8)>,
+}
+
+impl Shading {
+    /// A solid fill of one colour — the usual "paragraph shading" button.
+    pub fn fill(rgb: (u8, u8, u8)) -> Self {
+        Shading {
+            pattern: 0,
+            foreground: Some(rgb),
+            background: Some(rgb),
+        }
+    }
+
+    pub fn colour(self) -> Option<(u8, u8, u8)> {
+        self.background.or(self.foreground)
+    }
+}
+
+/// `Brc`: one side of a paragraph or table border.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Border {
+    /// `brcType`: 0 none, 1 single, 3 double, 6 dotted, 7 dashed, 8 dot-dash.
+    pub kind: u8,
+    /// `dptLineWidth`, in eighths of a point (`8` is a 1 pt line).
+    pub width: u8,
+    /// `dptSpace`, the gap between the border and the text, in points.
+    pub space: u8,
+    pub colour: Option<(u8, u8, u8)>,
+}
+
+impl Border {
+    /// A single line `eighths` eighths of a point thick.
+    pub fn single(eighths: u8, rgb: (u8, u8, u8)) -> Self {
+        Border {
+            kind: 1,
+            width: eighths,
+            space: 1,
+            colour: Some(rgb),
+        }
+    }
+
+    pub fn double(eighths: u8, rgb: (u8, u8, u8)) -> Self {
+        Border {
+            kind: 3,
+            width: eighths,
+            space: 1,
+            colour: Some(rgb),
+        }
+    }
+}
+
+/// The six sides a paragraph can have (`sprmPBrc*`). `between` draws a line
+/// between two paragraphs that share the same borders, `bar` a vertical bar in
+/// the margin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Borders {
+    pub top: Option<Border>,
+    pub left: Option<Border>,
+    pub bottom: Option<Border>,
+    pub right: Option<Border>,
+    pub between: Option<Border>,
+    pub bar: Option<Border>,
+}
+
+impl Borders {
+    /// The same border on all four sides.
+    pub fn boxed(border: Border) -> Self {
+        Borders {
+            top: Some(border),
+            left: Some(border),
+            bottom: Some(border),
+            right: Some(border),
+            between: None,
+            bar: None,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.top.is_none()
+            && self.left.is_none()
+            && self.bottom.is_none()
+            && self.right.is_none()
+            && self.between.is_none()
+            && self.bar.is_none()
+    }
+}
+
+/// The Office 97 palette, as `ico` indices used by `Shd80` and `Brc80`.
+const ICO_COLOURS: [(u8, u8, u8); 8] = [
+    (0, 0, 0),
+    (0, 0, 255),
+    (0, 255, 255),
+    (0, 255, 0),
+    (255, 0, 255),
+    (255, 0, 0),
+    (255, 255, 0),
+    (255, 255, 255),
+];
+
+/// `ico` 1..=8 to RGB: black, blue, cyan, green, magenta, red, yellow, white.
+fn ico_colour(ico: u8) -> Option<(u8, u8, u8)> {
+    match ico {
+        1..=8 => Some(ICO_COLOURS[ico as usize - 1]),
+        _ => None,
+    }
+}
+
+/// The reverse map, for writing the Word 6/95 `Shd80` / `Brc80` twin records.
+pub fn colour_ico(rgb: (u8, u8, u8)) -> u8 {
+    ICO_COLOURS
+        .iter()
+        .position(|c| *c == rgb)
+        .map(|i| i as u8 + 1)
+        .unwrap_or(0)
+}
+
+/// Paragraph properties (`PAPX`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParaProps {
     /// Index into the style sheet (`sprmPIstd` / the PAPX header).
@@ -261,6 +387,10 @@ pub struct ParaProps {
     /// `sprmPChgTabs`: the custom tab stops, in ascending order. An empty
     /// list means "the default grid only".
     pub tabs: Vec<TabStop>,
+    /// `sprmPShd` (`0xC64D`) — the paragraph's fill.
+    pub shading: Option<Shading>,
+    /// `sprmPBrcTop`/`Left`/`Bottom`/`Right` (`0xC64E`..`0xC651`).
+    pub borders: Borders,
 }
 
 impl ParaProps {
@@ -284,8 +414,12 @@ impl ParaProps {
             ilvl,
             ilfo,
             outline_level,
-            line_spacing
+            line_spacing,
+            shading
         );
+        if !other.borders.is_empty() {
+            self.borders = other.borders;
+        }
         if !other.tabs.is_empty() {
             self.tabs.clone_from(&other.tabs);
         }
@@ -307,6 +441,48 @@ pub struct ParaRun {
     pub fc_start: u32,
     pub fc_end: u32,
     pub props: ParaProps,
+}
+
+/// A `Colour` operand: `0x00BBGGRR`, or `None` for automatic.
+fn colour_at(data: &[u8], at: usize) -> Option<(u8, u8, u8)> {
+    let word = u32_at(data, at)?;
+    if word == 0 {
+        return None;
+    }
+    Some((word as u8, (word >> 8) as u8, (word >> 16) as u8))
+}
+
+/// `Shd80`: `ipat` in bits 0..6, `icoFore` in 6..11, `icoBack` in 11..16.
+fn shd80(word: u16) -> (u16, u8, u8) {
+    (word & 0x3F, ((word >> 6) & 0x1F) as u8, ((word >> 11) & 0x1F) as u8)
+}
+
+/// `Brc`: `cv`(4) + `dptLineWidth`(1) + `brcType`(1) + `dptSpace`(1) + flags(1).
+fn read_brc(data: &[u8]) -> Option<Border> {
+    let kind = *data.get(5)?;
+    if kind == 0 {
+        return None;
+    }
+    Some(Border {
+        kind,
+        width: data[4],
+        space: data[6] & 0x1F,
+        colour: colour_at(data, 0),
+    })
+}
+
+/// `Brc80`: `dptLineWidth`(1) + `brcType`(1) + `ico`(1) + `dptSpace`(1).
+fn read_brc80(data: &[u8]) -> Option<Border> {
+    let kind = *data.get(1)?;
+    if kind == 0 {
+        return None;
+    }
+    Some(Border {
+        kind,
+        width: data[0],
+        space: data[3] & 0x1F,
+        colour: ico_colour(data[2]),
+    })
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -507,6 +683,42 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
             0x260A => props.ilvl = v.first().copied(),
             0x460B => props.ilfo = Some(n2(v)),
             0x2640 => props.outline_level = v.first().copied(),
+            0xC64D => {
+                if v.len() >= 10 {
+                    props.shading = Some(Shading {
+                        foreground: colour_at(v, 0),
+                        background: colour_at(v, 4),
+                        pattern: u16_at(v, 8).unwrap_or(0),
+                    });
+                }
+            }
+            // The Word 6/95 twin, which every Office 97 file also carries. It
+            // only names palette indices, so it is a fallback for a file that
+            // has no modern record.
+            0x442D => {
+                if props.shading.is_none() {
+                    let (pattern, fore, back) = shd80(n2(v));
+                    props.shading = Some(Shading {
+                        pattern,
+                        foreground: ico_colour(fore),
+                        background: ico_colour(back),
+                    });
+                }
+            }
+            0xC64E => props.borders.top = read_brc(v),
+            0xC64F => props.borders.left = read_brc(v),
+            0xC650 => props.borders.bottom = read_brc(v),
+            0xC651 => props.borders.right = read_brc(v),
+            0xC652 => props.borders.between = read_brc(v),
+            0xC653 => props.borders.bar = read_brc(v),
+            // The 80 twins start at 0x6424, one past what a naive "modern
+            // minus 0x20" guess gives.
+            0x6424 => props.borders.top = props.borders.top.or_else(|| read_brc80(v)),
+            0x6425 => props.borders.left = props.borders.left.or_else(|| read_brc80(v)),
+            0x6426 => props.borders.bottom = props.borders.bottom.or_else(|| read_brc80(v)),
+            0x6427 => props.borders.right = props.borders.right.or_else(|| read_brc80(v)),
+            0x6428 => props.borders.between = props.borders.between.or_else(|| read_brc80(v)),
+            0x6429 => props.borders.bar = props.borders.bar.or_else(|| read_brc80(v)),
             0x6412 => {
                 if v.len() >= 4 {
                     props.line_spacing = Some(LineSpacing::from_lspd(n2(v), n2(&v[2..])));

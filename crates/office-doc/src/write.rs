@@ -12,7 +12,7 @@
 //! emits one CHPX page, one PAPX page, a one-style `STSH` and a one-section
 //! `PlcfSed`.
 
-use crate::fmt::{CharProps, ParaProps, TabStop};
+use crate::fmt::{Border, CharProps, ParaProps, TabStop, colour_ico};
 
 /// A single picture, stored in the `Data` stream and referenced from a `CHPX`
 /// through `sprmCPicLocation`.
@@ -2303,6 +2303,36 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
         operand[2..].copy_from_slice(&multiple.to_le_bytes());
         push_sprm(&mut out, 0x6412, &operand);
     }
+    if let Some(shading) = props.shading {
+        // `sprmPShd`: two `Colour`s and the pattern.
+        let mut op = [0u8; 10];
+        op[..4].copy_from_slice(&bgr(shading.foreground));
+        op[4..8].copy_from_slice(&bgr(shading.background));
+        op[8..].copy_from_slice(&shading.pattern.to_le_bytes());
+        // `spra` 6: these sprms carry their operand length in a byte of their
+        // own, exactly like `sprmTDefTable`.
+        push_sprm(&mut out, 0xC64D, &[10]);
+        out.extend_from_slice(&op);
+        // Every Office 97 file also carries the Word 6/95 twin, which can only
+        // name palette indices. Word accepts a file with just the modern
+        // record, but readers that predate it need this one.
+        let word = (shading.pattern & 0x3F)
+            | (u16::from(colour_ico(shading.foreground.unwrap_or((0, 0, 0)))) << 6)
+            | (u16::from(colour_ico(shading.background.unwrap_or((0, 0, 0)))) << 11);
+        push_sprm(&mut out, 0x442D, &word.to_le_bytes());
+    }
+    for (sprm, twin, border) in [
+        (0xC64E, 0x6424, props.borders.top),
+        (0xC64F, 0x6425, props.borders.left),
+        (0xC650, 0x6426, props.borders.bottom),
+        (0xC651, 0x6427, props.borders.right),
+        (0xC652, 0x6428, props.borders.between),
+        (0xC653, 0x6429, props.borders.bar),
+    ] {
+        if let Some(border) = border {
+            push_border(&mut out, sprm, twin, border);
+        }
+    }
     if props.col_widths.len() >= 2 {
         // spra 6: the operand is preceded by its own byte length.
         let op = tdef_table(&props.col_widths);
@@ -2317,6 +2347,28 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+/// A `Colour` operand: `0x00BBGGRR`, zero meaning automatic.
+fn bgr(rgb: Option<(u8, u8, u8)>) -> [u8; 4] {
+    match rgb {
+        Some((r, g, b)) => [r, g, b, 0],
+        None => [0; 4],
+    }
+}
+
+/// `Brc`: `cv`(4) + `dptLineWidth`(1) + `brcType`(1) + `dptSpace`(1) + flags(1),
+/// plus the Word 6/95 `Brc80` twin that names an `ico` palette index instead.
+fn push_border(out: &mut Vec<u8>, sprm: u16, twin: u16, border: Border) {
+    let mut op = [0u8; 8];
+    op[..4].copy_from_slice(&bgr(border.colour));
+    op[4] = border.width;
+    op[5] = border.kind;
+    op[6] = border.space & 0x1F;
+    push_sprm(out, sprm, &[8]);
+    out.extend_from_slice(&op);
+    let ico = colour_ico(border.colour.unwrap_or((0, 0, 0)));
+    push_sprm(out, twin, &[border.width, border.kind, ico, border.space & 0x3F]);
 }
 
 /// `TDefTableOperand`: a zero lead byte, `itcMac`, then `itcMac + 1` cell
@@ -3134,6 +3186,38 @@ mod tests {
         assert_eq!(found, want);
         // The exact rule really is the negative half of `dyaLine`.
         assert_eq!(LineSpacing::Exactly(360).lspd(), (0u16.wrapping_sub(360), 0));
+    }
+
+    #[test]
+    fn shading_and_borders_round_trip() {
+        use crate::fmt::{Border, Borders, Shading};
+        let yellow = (255u8, 255u8, 0u8);
+        let red = (255u8, 0u8, 0u8);
+        let body = [
+            Paragraph::text("plain"),
+            Paragraph {
+                props: ParaProps { shading: Some(Shading::fill(yellow)), ..Default::default() },
+                ..Paragraph::text("shaded")
+            },
+            Paragraph {
+                props: ParaProps { borders: Borders::boxed(Border::single(8, red)), ..Default::default() },
+                ..Paragraph::text("bordered")
+            },
+        ];
+        let doc = crate::parse(&write_document(&body)).expect("parse back");
+        let paras = doc.paragraphs_rich();
+        assert!(paras[0].props.shading.is_none());
+        let shading = paras[1].props.shading.expect("shaded");
+        assert_eq!(shading.colour(), Some(yellow));
+        assert_eq!(shading.pattern, 0);
+        let borders = paras[2].props.borders;
+        for side in [borders.top, borders.left, borders.bottom, borders.right] {
+            let side = side.expect("a side");
+            assert_eq!(side.kind, 1);
+            assert_eq!(side.width, 8);
+            assert_eq!(side.colour, Some(red));
+        }
+        assert!(paras[0].props.borders.is_empty());
     }
 
     #[test]
