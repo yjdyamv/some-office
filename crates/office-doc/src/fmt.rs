@@ -67,6 +67,60 @@ impl CharProps {
     }
 }
 
+/// `sprmPDyaLine`: how far apart the lines of a paragraph sit.
+///
+/// Word packs a value and a rule into one `LSPD` (MS-DOC 2.9.126): a negative
+/// `dyaLine` means "exactly this many twips", a non-negative one is either a
+/// multiple of 240 twips' worth of lines (`fMultLinespace` 1) or "at least
+/// this many twips" (`fMultLinespace` 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineSpacing {
+    /// `dyaLine`/240 line heights: 240 single, 360 one and a half, 480 double.
+    Multiple(u16),
+    /// At least this many twips.
+    AtLeast(u16),
+    /// Exactly this many twips, stored as a negative `dyaLine`.
+    Exactly(u16),
+}
+
+impl LineSpacing {
+    /// Single spacing (`240`/240).
+    pub fn single() -> Self {
+        LineSpacing::Multiple(240)
+    }
+
+    /// One and a half lines (`360`/240).
+    pub fn one_and_a_half() -> Self {
+        LineSpacing::Multiple(360)
+    }
+
+    /// Double spacing (`480`/240).
+    pub fn double() -> Self {
+        LineSpacing::Multiple(480)
+    }
+
+    /// The two little-endian halves of the `LSPD`: `(dyaLine, fMultLinespace)`.
+    pub fn lspd(self) -> (u16, u16) {
+        match self {
+            LineSpacing::Multiple(value) => (value, 1),
+            LineSpacing::AtLeast(twips) => (twips, 0),
+            // The exact rule lives in the negative half of `dyaLine`.
+            LineSpacing::Exactly(twips) => (0u16.wrapping_sub(twips), 0),
+        }
+    }
+
+    /// Read an `LSPD` back into the rule Word meant.
+    pub fn from_lspd(dya_line: u16, multiple: u16) -> Self {
+        if (0x8440..=0xFFFF).contains(&dya_line) {
+            LineSpacing::Exactly(0u16.wrapping_sub(dya_line))
+        } else if multiple == 1 {
+            LineSpacing::Multiple(dya_line)
+        } else {
+            LineSpacing::AtLeast(dya_line)
+        }
+    }
+}
+
 /// Paragraph properties (`PAPX`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParaProps {
@@ -93,6 +147,8 @@ pub struct ParaProps {
     pub ilfo: Option<u16>,
     /// `sprmPOutLvl`: outline level.
     pub outline_level: Option<u8>,
+    /// `sprmPDyaLine`: line spacing, a multiple of a line or a fixed height.
+    pub line_spacing: Option<LineSpacing>,
 }
 
 impl ParaProps {
@@ -115,7 +171,8 @@ impl ParaProps {
             ttp,
             ilvl,
             ilfo,
-            outline_level
+            outline_level,
+            line_spacing
         );
     }
 }
@@ -289,6 +346,11 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
             0x260A => props.ilvl = v.first().copied(),
             0x460B => props.ilfo = Some(n2(v)),
             0x2640 => props.outline_level = v.first().copied(),
+            0x6412 => {
+                if v.len() >= 4 {
+                    props.line_spacing = Some(LineSpacing::from_lspd(n2(v), n2(&v[2..])));
+                }
+            }
             0x4600 => props.style_id = Some(n2(v)),
             _ => {}
         }

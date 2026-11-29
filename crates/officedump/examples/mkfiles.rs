@@ -367,6 +367,29 @@ fn main() {
         println!("samples/written-charstyle.doc ({} bytes)", doc.len());
     }
 
+    // Line spacing: a multiple of a line, then a fixed height.
+    {
+        use office_doc::fmt::{LineSpacing, ParaProps};
+        use office_doc::write::{write_document, Paragraph};
+        let spacing = [
+            LineSpacing::single(),
+            LineSpacing::one_and_a_half(),
+            LineSpacing::double(),
+            LineSpacing::Exactly(360),
+        ];
+        let body: Vec<Paragraph> = spacing
+            .iter()
+            .enumerate()
+            .map(|(i, spacing)| Paragraph {
+                props: ParaProps { line_spacing: Some(*spacing), ..ParaProps::default() },
+                ..Paragraph::text(format!("LINES-00{} spaced line.", i + 1))
+            })
+            .collect();
+        let doc = write_document(&body);
+        std::fs::write("samples/written-linespacing.doc", &doc).unwrap();
+        println!("samples/written-linespacing.doc ({} bytes)", doc.len());
+    }
+
     // A document carrying File > Properties metadata in both property sets.
     {
         use office_doc::write::{write_document_and, Documents, Paragraph};

@@ -1794,6 +1794,35 @@ mod tests {
     }
 
     #[test]
+    fn reads_line_spacing_from_the_sample() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms");
+        let path = format!("{dir}/linespacing.doc");
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let d = open(&path).expect("parse the line spacing sample");
+        // The FKP carries one run past the last paragraph mark, which holds
+        // no properties of its own.
+        let found: Vec<Option<fmt::LineSpacing>> = d
+            .para_runs
+            .iter()
+            .take(4)
+            .map(|run| run.props.line_spacing)
+            .collect();
+        // Word's four rules, cross-checked with `tools/check_linespacing.ps1`
+        // (single, one and a half, double, exactly 18 pt = 360 twips).
+        assert_eq!(
+            found,
+            vec![
+                Some(fmt::LineSpacing::single()),
+                Some(fmt::LineSpacing::one_and_a_half()),
+                Some(fmt::LineSpacing::double()),
+                Some(fmt::LineSpacing::Exactly(360)),
+            ]
+        );
+    }
+
+    #[test]
     fn reads_the_metadata_word_writes() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms");
         let path = format!("{dir}/header.doc");

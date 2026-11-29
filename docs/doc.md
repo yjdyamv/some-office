@@ -1902,3 +1902,82 @@ run text=[style] style=[Emphasis2] bold=-1 italic=-1 size=13
 `style=` 是 Word 对那段文字给出的字符样式名。单测
 `write::tests::a_character_style_carries_only_character_properties` 钉住
 「样式只带字符属性、段落属性全默认，且 run 的 `style_id` 指到它」。
+
+### 14.20 写行距（`sprmPDyaLine`）
+
+`ParaProps::line_spacing` 是 `Option<LineSpacing>`：
+
+```rust
+use office_doc::fmt::{LineSpacing, ParaProps};
+use office_doc::write::{write_document, Paragraph};
+
+let body: Vec<Paragraph> = [
+    LineSpacing::single(),
+    LineSpacing::one_and_a_half(),
+    LineSpacing::double(),
+    LineSpacing::Exactly(360), // 18 磅
+]
+.iter()
+.map(|spacing| Paragraph {
+    props: ParaProps { line_spacing: Some(*spacing), ..Default::default() },
+    ..Paragraph::text("spaced line.")
+})
+.collect();
+let bytes = write_document(&body);
+```
+
+#### 14.20.1 `LSPD` 的两种规则塞在一个 `dyaLine` 里
+
+`sprmPDyaLine`（0x6412）的 4 字节操作数是 MS-DOC 2.9.126 的 `LSPD`：
+`dyaLine`（2 字节）+ `fMultLinespace`（2 字节）。规则由 `dyaLine` 的**取值范围**
+决定，不是由 `fMultLinespace` 单独决定：
+
+| `dyaLine` | `fMultLinespace` | 含义 |
+|---|---|---|
+| 0x0000..0x7BC0 | 1 | 行数倍数 = `dyaLine`/240（240 单倍、360 一倍半、480 两倍） |
+| 0x0000..0x7BC0 | 0 | **至少** `dyaLine` 缇（与单倍行距取大） |
+| 0x8440..0xFFFF | 0 | **固定** `0x10000 - dyaLine` 缇（即负数取绝对值） |
+
+最后一行是 Word 的编码技巧：**「固定值」写成负的 `dyaLine`**。`samples/ms/linespacing.doc`
+里「固定值 18 磅」那段的字节是 `12 64 98 FE 00 00`——`0xFE98` = -360，即 360 缇。
+所以 `LineSpacing::Exactly(360).lspd()` 返回 `(0xFFF... 0xFE98, 0)`：
+
+```rust
+LineSpacing::Multiple(v) => (v, 1),
+LineSpacing::AtLeast(t)   => (t, 0),
+LineSpacing::Exactly(t)   => (0u16.wrapping_sub(t), 0),
+```
+
+读回来时先看范围再看 `fMultLinespace`，顺序反过来会把「固定值」读成负数倍数。
+
+#### 14.20.2 一个容易漏的继承点
+
+`ParaProps::merge` 用 `macro_rules! take!` 逐个字段覆盖，**新增字段要记得加进
+那个列表**。漏掉 `line_spacing` 时症状很隐蔽：四段行距各不相同，读回来却全是
+同一个值——样式表里 `Normal` 的 278（Word 的 1.15 倍默认行距）压过了 PAPX 的
+直接格式，因为 `paragraphs_rich` 的合并顺序是「样式在下、直接格式在上」。
+
+#### 14.20.3 验证
+
+`cargo run -q -p officedump --example linesp` 读 Word 自己的样本：
+
+```text
+para 0: spacing=Some(Multiple(240))  text=[Single spacing line.]
+para 1: spacing=Some(Multiple(360))  text=[One and a half.]
+para 2: spacing=Some(Multiple(480))  text=[Double spacing.]
+para 3: spacing=Some(Exactly(360))   text=[Exactly eighteen points.]
+```
+
+真 Word 2016 读 `samples/written-linespacing.doc`（`tools/check_linespacing.ps1`，
+`rule` 是 `WdLineSpacing`：0 单倍、1 一倍半、2 两倍、4 固定值）：
+
+```text
+paras=4
+  para 1 rule=0 spacing=12
+  para 2 rule=1 spacing=18
+  para 3 rule=2 spacing=24
+  para 4 rule=4 spacing=18
+```
+
+单测：`write::tests::line_spacing_round_trips`（五种规则往返，含
+`Exactly(360).lspd()` 的负数编码）、`lib::tests::reads_line_spacing_from_the_sample`。

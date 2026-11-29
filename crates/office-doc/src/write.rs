@@ -2261,6 +2261,13 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     if let Some(v) = props.outline_level {
         push_sprm(&mut out, 0x2640, &[v]);
     }
+    if let Some(spacing) = props.line_spacing {
+        let (line, multiple) = spacing.lspd();
+        let mut operand = [0u8; 4];
+        operand[..2].copy_from_slice(&line.to_le_bytes());
+        operand[2..].copy_from_slice(&multiple.to_le_bytes());
+        push_sprm(&mut out, 0x6412, &operand);
+    }
     if props.col_widths.len() >= 2 {
         // spra 6: the operand is preceded by its own byte length.
         let op = tdef_table(&props.col_widths);
@@ -3056,6 +3063,36 @@ mod tests {
             at += 2 + cb;
         }
         assert_eq!(at, sheet.len(), "the records fill the sheet exactly");
+    }
+
+    #[test]
+    fn line_spacing_round_trips() {
+        use crate::fmt::LineSpacing;
+        let spacing = [
+            LineSpacing::single(),
+            LineSpacing::one_and_a_half(),
+            LineSpacing::double(),
+            LineSpacing::Exactly(360),
+            LineSpacing::AtLeast(400),
+        ];
+        let body: Vec<Paragraph> = spacing
+            .iter()
+            .map(|spacing| Paragraph {
+                props: ParaProps { line_spacing: Some(*spacing), ..ParaProps::default() },
+                ..Paragraph::text("spaced")
+            })
+            .collect();
+        let bytes = write_document(&body);
+        let doc = crate::parse(&bytes).expect("parse back");
+        let found: Vec<Option<LineSpacing>> = doc
+            .para_runs
+            .iter()
+            .map(|run| run.props.line_spacing)
+            .collect();
+        let want: Vec<Option<LineSpacing>> = spacing.iter().copied().map(Some).collect();
+        assert_eq!(found, want);
+        // The exact rule really is the negative half of `dyaLine`.
+        assert_eq!(LineSpacing::Exactly(360).lspd(), (0u16.wrapping_sub(360), 0));
     }
 
     #[test]
