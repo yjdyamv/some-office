@@ -78,6 +78,7 @@ commands:
   stories  .doc: split the text stream into main / footnote / header stories
   styles   .doc: print the style sheet (istd -> style name)
   fields   .doc: every field (instruction and cached result) in the main text
+  tables   .doc: every table in the main story, cell by cell
   raw    dump the record/byte layout header of the main stream
   anomalies  ppt: text boxes whose style/special-info counts disagree with their text
 
@@ -103,6 +104,7 @@ fn run(
         "stories" => stories(&cfb, &bytes, password),
         "styles" => styles(&cfb, &bytes, password),
         "fields" => fields(&cfb, &bytes, password),
+        "tables" => tables(&cfb, &bytes, password),
         "raw" => raw(&cfb),
         "anomalies" => anomalies(&cfb),
         other => Err(format!("unknown command {other:?}\n\n{USAGE}").into()),
@@ -720,6 +722,36 @@ fn fields(
     let doc = open_doc(bytes, password)?;
     for field in doc.fields() {
         println!("{:<28} {:?}", field.code, field.result);
+    }
+    Ok(())
+}
+
+/// Print every table in the main story: its geometry, then one line per row.
+fn tables(
+    cfb: &Cfb,
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if detect(cfb) != Format::Doc {
+        return Err("only .doc keeps table cells as paragraphs".into());
+    }
+    let doc = open_doc(bytes, password)?;
+    for (t, table) in doc.tables().iter().enumerate() {
+        let widths: Vec<i16> = table.columns.windows(2).map(|p| p[1] - p[0]).collect();
+        println!(
+            "table {}: {} columns, {} rows, widths {:?} twips",
+            t + 1,
+            table.column_count(),
+            table.rows.len(),
+            widths
+        );
+        for (r, row) in table.rows.iter().enumerate() {
+            let cells: Vec<String> = row.cells.iter().map(|c| format!("{:?}", c.text())).collect();
+            match row.height {
+                Some(h) => println!("  row {} ({} twips): {}", r + 1, h, cells.join(" | ")),
+                None => println!("  row {}: {}", r + 1, cells.join(" | ")),
+            }
+        }
     }
     Ok(())
 }

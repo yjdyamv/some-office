@@ -1830,6 +1830,84 @@ impl Doc {
         def.levels.get(level as usize).cloned()
     }
 
+    /// Every table in the main story, in document order.
+    ///
+    /// A table is a run of paragraphs that carry `sprmPFInTable`; the cell mark
+    /// (`U+0007`) ends both a paragraph and a cell, so each of those paragraphs
+    /// is one cell. The paragraph whose properties carry `sprmPFTtp` ends a row
+    /// and holds the row's definition (`TDefTable`, its height, its merges), so
+    /// it is consumed as the terminator rather than kept as a cell.
+    pub fn tables(&self) -> Vec<fmt::Table> {
+        let paragraphs = self.paragraphs_rich();
+        // The mark that ends each paragraph tells a cell apart from a mere
+        // paragraph break: a table cell ends with the cell mark (`U+0007`), so
+        // two paragraphs inside one cell are joined instead of split.
+        let mut marks = self.paragraph_marks();
+        marks.truncate(paragraphs.len());
+        let mut tables = Vec::new();
+        let mut i = 0usize;
+        while i < paragraphs.len() {
+            if paragraphs[i].props.in_table != Some(true) {
+                i += 1;
+                continue;
+            }
+            let mut table = fmt::Table { columns: Vec::new(), rows: Vec::new() };
+            while i < paragraphs.len() && paragraphs[i].props.in_table == Some(true) {
+                let mut row =
+                    fmt::TableRow { height: None, cell_merge: Vec::new(), cells: Vec::new() };
+                let mut cell: Vec<fmt::Paragraph> = Vec::new();
+                while i < paragraphs.len() && paragraphs[i].props.in_table == Some(true) {
+                    let paragraph = &paragraphs[i];
+                    let ends_cell = marks.get(i) == Some(&CELL_MARK);
+                    if paragraph.props.ttp == Some(true) {
+                        // The row terminator: it holds the table definition and
+                        // is not a cell of its own.
+                        if table.columns.is_empty() && !paragraph.props.col_widths.is_empty() {
+                            table.columns = paragraph.props.col_widths.clone();
+                        }
+                        row.height = paragraph.props.row_height;
+                        row.cell_merge = paragraph.props.cell_merge.clone();
+                        i += 1;
+                        break;
+                    }
+                    cell.push(paragraph.clone());
+                    i += 1;
+                    if ends_cell {
+                        row.cells.push(fmt::TableCell { paragraphs: std::mem::take(&mut cell) });
+                    }
+                }
+                if !cell.is_empty() {
+                    row.cells.push(fmt::TableCell { paragraphs: cell });
+                }
+                table.rows.push(row);
+            }
+            tables.push(table);
+        }
+        tables
+    }
+
+    /// The character that ends each paragraph `paragraphs_rich` emits, in the
+    /// same order: the paragraph mark (`PARA_MARK`) for a plain paragraph, the
+    /// cell mark (`CELL_MARK`, `U+0007`) for a table cell, and the paragraph's
+    /// own last character for an unterminated final paragraph.
+    fn paragraph_marks(&self) -> Vec<char> {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut marks = Vec::new();
+        let mut start = 0usize;
+        for (i, ch) in chars.iter().enumerate() {
+            if start > i {
+                continue;
+            }
+            let last = i + 1 == chars.len();
+            if *ch != PARA_MARK && *ch != CELL_MARK && !last {
+                continue;
+            }
+            marks.push(*ch);
+            start = i + 1;
+        }
+        marks
+    }
+
     /// Paragraphs with their formatting, in document order.
     ///
     /// Character runs are clipped to each paragraph and expressed as character
@@ -2140,6 +2218,62 @@ mod tests {
         assert_eq!(shading.len(), 2);
         assert_eq!(shading[0].background, Some((0xFF, 0xFF, 0)));
         assert_eq!(shading[1].background, None);
+    }
+
+    #[test]
+    fn tables_split_cells_at_the_cell_mark_not_at_every_paragraph() {
+        // `samples/ms/table-merge.doc` as Word 2016 reads it: row 1 is
+        // `[11\r12] [13]` (A1:B1 merged across, two paragraphs in one cell),
+        // row 2 is `[21\r31] [22] [23]`, row 3 is `[] [32] [33]`.
+        let doc = open("../../samples/ms/table-merge.doc").expect("open");
+        let tables = doc.tables();
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.column_count(), 2, "`TDefTable` counts the columns");
+        assert_eq!(table.columns, vec![0, 5537, 8306]);
+        assert_eq!(
+            table.text_rows(),
+            vec![
+                vec!["11\n12".to_string(), "13".to_string()],
+                vec!["21\n31".to_string(), "22".to_string(), "23".to_string()],
+                vec![String::new(), "32".to_string(), "33".to_string()],
+            ]
+        );
+        // The row-end paragraph holds the geometry, not a cell.
+        assert!(table.rows[0].cells.iter().all(|c| c.text() != "\u{7}"));
+        assert_eq!(table.rows[1].cell_merge, vec![0x0660, 0x0600, 0x0600]);
+    }
+
+    #[test]
+    fn a_written_table_reads_back_row_by_row() {
+        let doc = open("../../samples/written-table.doc").expect("open");
+        let tables = doc.tables();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].column_count(), 3);
+        assert_eq!(
+            tables[0].text_rows(),
+            vec![
+                vec!["H1".to_string(), "H2".to_string(), "H3".to_string()],
+                vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            ]
+        );
+        // The table sits between two ordinary paragraphs, which must not leak
+        // into it and must not be swallowed by it.
+        assert!(doc.tables()[0].rows.iter().all(|r| r.height.is_none()));
+    }
+
+    #[test]
+    fn a_row_height_carries_its_rule_in_the_sign() {
+        // Word writes 40 points "exactly" as `-800` and 25 points "at least"
+        // as `500`, both through `sprmTDyaRowHeight`; real Word reads the
+        // sample back as height=40 rule=2 (exactly) and height=25 rule=1.
+        let doc = open("../../samples/written-table-height.doc").expect("open");
+        let table = &doc.tables()[0];
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows[0].height, None, "auto");
+        assert_eq!(table.rows[1].height, Some(-800), "exactly 40 points");
+        assert_eq!(table.rows[2].height, Some(500), "at least 25 points");
     }
 
     #[test]

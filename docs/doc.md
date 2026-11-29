@@ -2523,7 +2523,79 @@ rows=2 columns=3 cells=5
 `write::tests::a_horizontal_merge_drops_a_boundary`、
 `lib::tests::reads_merges_from_the_sample`。
 
+#### 14.26.4 把表格读回结构：`Doc::tables()`
+
+写入器要能写表格，读取器就得能把表格还原成行列。`Doc::tables()` 返回
+`Vec<Table>`，每个 `Table` 有 `columns`（`TDefTable` 的单元格边界，缇）、
+`rows`，每行有 `height`、`cell_merge` 和 `cells`；`TableCell` 装的是
+`Vec<fmt::Paragraph>`（不是纯文本），所以单元格内的粗体、底纹、多段落都不丢：
+
+```rust
+let tables = doc.tables();
+assert_eq!(tables[0].column_count(), 3);
+assert_eq!(tables[0].text_rows(), vec![
+    vec!["H1".to_string(), "H2".to_string(), "H3".to_string()],
+    vec!["a".to_string(), "b".to_string(), "c".to_string()],
+]);
+```
+
+判据全部来自标点，而不是猜测：
+
+| 现象 | 含义 |
+|---|---|
+| `sprmPFInTable`（`0x2416`）为真 | 这一段在表格里 |
+| 段落以**单元格标记**（`U+0007`）结尾 | 一格到此结束 |
+| 段落以**段落标记**（`\r`）结尾 | 格内换段，**不是**新的一格 |
+| `sprmPFTtp`（`0x2417`）为真 | 这一段是行终止符，不是单元格 |
+
+第二、三行是这次实现的全部难点。早期版本「一个段落 = 一个单元格」，在
+我们自己写的 `samples/written-table.doc` 上完全正确（每格一段），但在真 Word
+写的 `samples/ms/table-merge.doc` 上就错：Word 2016 读这份文件是
+
+```text
+row 1: [11\r12] [13]
+row 2: [21\r31] [22] [23]
+row 3: [merged] [32] [33]
+```
+
+`11` 和 `12` 是同**一格**里的两段（A1:B1 横向合并，格内换行），源文本是
+`11<0D>12<07>`：`\r` 换段、`U+0007` 收格。按 `U+0007` 切才对得上。
+
+`Doc::paragraphs_rich()` 已经把段落切在两种标记上，并且**不保留标记本身**，
+所以 `tables()` 用私有辅助 `Doc::paragraph_marks()` 再扫一遍 `self.text`，
+拿到与段落一一对应的终止字符（`\r` / `U+0007`）。两份序列按下标对齐，
+`paragraphs_rich()` 丢掉的末尾空段落用 `truncate` 掐掉。
+
+`column_count()` 优先用 `TDefTable` 的 `itcMac`：横向合并那一行只有 2 个
+单元格，但表还是 3 列，`columns.len() - 1` 才是列数。
+
+#### 14.26.5 行高：符号就是规则
+
+`sprmTDyaRowHeight`（`0x9407`，2 字节有符号）的**正负**决定 Word 的
+`Row.HeightRule`：
+
+| 值 | Word 的属性 | 含义 |
+|---|---|---|
+| `-800` | `Height=40` `HeightRule=2` | 正好 40 磅（`wdRowHeightExactly`） |
+| `500` | `Height=25` `HeightRule=1` | 至少 25 磅（`wdRowHeightAtLeast`） |
+| 缺省 / `0` | `Height=9999999` `HeightRule=0` | 随文字高度 |
+
+这张表是让 Word 自己写出来的（第二行「正好 40 磅」、第三行「至少 25 磅」），
+`officedump tables` 读回 `row 2 (-800 twips)` / `row 3 (500 twips)`。写侧对称：
+`Table::row_height(row, twips)`（正数=至少、负数=正好），`tools/check_row_height.ps1`
+（真 Word 2016）对 `samples/written-table-height.doc` 读回
+`row 2 height=40 rule=2`、`row 3 height=25 rule=1`。
+
+命令行：`officedump tables <file.doc>` 打印每张表的列数、行数、列宽和每行的
+单元格文本（`\n` 表示格内换段）。
+
+单测：`lib::tests::tables_split_cells_at_the_cell_mark_not_at_every_paragraph`、
+`lib::tests::a_written_table_reads_back_row_by_row`、
+`lib::tests::a_row_height_carries_its_rule_in_the_sign`、
+`write::tests::a_row_height_round_trips_through_the_sign`。
+
 ### 14.27 页边框
+
 
 ```rust
 use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};

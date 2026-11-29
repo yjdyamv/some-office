@@ -2440,6 +2440,11 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     if let Some(v) = props.ttp {
         push_sprm(&mut out, 0x2417, &[v as u8]);
     }
+    if let Some(h) = props.row_height {
+        // `sprmTDyaRowHeight`: the sign carries the rule, positive "at least",
+        // negative "exactly".
+        push_sprm(&mut out, 0x9407, &h.to_le_bytes());
+    }
     if let Some(v) = props.ilvl {
         push_sprm(&mut out, 0x260A, &[v]);
     }
@@ -2642,6 +2647,10 @@ pub struct Table {
     pub merges: Vec<(usize, usize, usize)>,
     /// Horizontal merges: `(row, column, columns spanned)`, from the left cell.
     pub spans: Vec<(usize, usize, usize)>,
+    /// Row heights, indexed by row: positive means "at least this many twips",
+    /// negative means "exactly" (`sprmTDyaRowHeight`, `0x9407`). A missing
+    /// entry means "as tall as the text".
+    pub heights: Vec<Option<i16>>,
 }
 
 impl Table {
@@ -2658,6 +2667,7 @@ impl Table {
             shading: Vec::new(),
             merges: Vec::new(),
             spans: Vec::new(),
+            heights: Vec::new(),
         }
     }
 
@@ -2706,6 +2716,17 @@ impl Table {
         self
     }
 
+    /// Give row `row` a height: positive twips mean "at least this tall",
+    /// negative mean "exactly this tall" (Word writes 40 points "exactly" as
+    /// `-800`). Zero means "as tall as the text".
+    pub fn row_height(mut self, row: usize, twips: i16) -> Self {
+        while self.heights.len() <= row {
+            self.heights.push(None);
+        }
+        self.heights[row] = (twips != 0).then_some(twips);
+        self
+    }
+
     /// Fill one cell with a colour (or a pattern, when `shading.pattern` says so).
     pub fn cell_shading(mut self, row: usize, column: usize, shading: Shading) -> Self {
         while self.shading.len() <= row {
@@ -2737,6 +2758,7 @@ impl Table {
             let mut end = Paragraph::row_end(&centres);
             end.props.table_borders = self.borders;
             end.props.cell_merge = self.merge_words(r, &columns);
+            end.props.row_height = self.heights.get(r).copied().flatten();
             if let Some(line) = self.shading.get(r) {
                 if line.iter().any(Option::is_some) {
                     end.props.cell_shading = columns
@@ -3700,6 +3722,28 @@ mod tests {
         assert_eq!(ends[0].props.cell_merge[0] & 0x60, 0x60, "top of the merge");
         assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x20, "continues it");
         assert_eq!(ends[0].props.cell_merge[1] & 0x60, 0, "the other column is plain");
+    }
+
+    #[test]
+    fn a_row_height_round_trips_through_the_sign() {
+        let table = Table::new(&[&["A", "B"], &["C", "D"], &["E", "F"]])
+            .row_height(1, -800)
+            .row_height(2, 500);
+        let bytes = write_table_document("above", &table, "below");
+        let doc = crate::parse(&bytes).expect("parse back");
+        let tables = doc.tables();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].rows[0].height, None, "auto");
+        assert_eq!(tables[0].rows[1].height, Some(-800), "exactly 40 points");
+        assert_eq!(tables[0].rows[2].height, Some(500), "at least 25 points");
+        assert_eq!(
+            tables[0].text_rows(),
+            vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["C".to_string(), "D".to_string()],
+                vec!["E".to_string(), "F".to_string()],
+            ]
+        );
     }
 
     #[test]

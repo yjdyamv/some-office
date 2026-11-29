@@ -438,6 +438,11 @@ pub struct ParaProps {
     /// `sprmTDefTable` (`0xD608`): the row's cell boundaries in twips, one
     /// more entry than there are cells.
     pub col_widths: Vec<i16>,
+    /// `sprmTDyaRowHeight` (`0x9407`): the height the row asks for, in twips.
+    /// Positive means "at least this tall", negative means "exactly this tall"
+    /// (`-800` is Word's 40 points, "exactly"); zero and `None` mean "as tall
+    /// as the text".
+    pub row_height: Option<i16>,
     /// `sprmPIlvl`: list level.
     pub ilvl: Option<u8>,
     /// `sprmPIlfo`: list format override index.
@@ -487,6 +492,7 @@ impl ParaProps {
             dya_after,
             in_table,
             ttp,
+            row_height,
             ilvl,
             ilfo,
             outline_level,
@@ -812,6 +818,10 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
                 props.col_widths = centres;
                 props.cell_merge = rgf;
             }
+            0x9407 => {
+                let h = n2(v) as i16;
+                props.row_height = (h != 0).then_some(h);
+            }
             0x260A => props.ilvl = v.first().copied(),
             0x460B => props.ilfo = Some(n2(v)),
             0x2640 => props.outline_level = v.first().copied(),
@@ -1099,6 +1109,74 @@ pub fn style_upx(body: &[u8]) -> Vec<&[u8]> {
         pos += 1;
     }
     out
+}
+
+/// One cell of a table: the paragraphs between two cell marks.
+///
+/// Word keeps a table as ordinary paragraphs that carry `sprmPFInTable`; the
+/// paragraph mark itself is the cell mark (`U+0007`), so a cell whose text runs
+/// over several paragraphs ends at the paragraph whose text carries that mark.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableCell {
+    pub paragraphs: Vec<Paragraph>,
+}
+
+impl TableCell {
+    /// The cell's text: its paragraphs joined with `\n`, without the
+    /// paragraph and cell marks.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for (i, paragraph) in self.paragraphs.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(paragraph.text.trim_end_matches(['\r', '\u{7}']));
+        }
+        out
+    }
+}
+
+/// One row of a table. The paragraph that carries `sprmPFTtp` closes the row
+/// and holds the row's definition (`TDefTable`, its height, its merges), so it
+/// is not a cell of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRow {
+    /// `sprmTDyaRowHeight`: the height the row asks for, in twips. Positive
+    /// means "at least", negative means "exactly" (`-800` is 40 points,
+    /// "exactly"), `None` means "as tall as its text".
+    pub height: Option<i16>,
+    /// Each cell's `TCGRF` word, in column order, as the row-end paragraph
+    /// carries it: the merge flags live here.
+    pub cell_merge: Vec<u16>,
+    pub cells: Vec<TableCell>,
+}
+
+/// A table in the main story.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Table {
+    /// Cell boundaries in twips (`sprmTDefTable`), one more entry than there
+    /// are columns. Empty when Word wrote no `TDefTable` for the table.
+    pub columns: Vec<i16>,
+    pub rows: Vec<TableRow>,
+}
+
+impl Table {
+    /// The cells as plain text, one vector per row.
+    pub fn text_rows(&self) -> Vec<Vec<String>> {
+        self.rows
+            .iter()
+            .map(|row| row.cells.iter().map(TableCell::text).collect())
+            .collect()
+    }
+
+    /// The number of columns: `TDefTable` counts them even when a row merges
+    /// cells across, so it wins over the widest row.
+    pub fn column_count(&self) -> usize {
+        if self.columns.len() > 1 {
+            return self.columns.len() - 1;
+        }
+        self.rows.iter().map(|row| row.cells.len()).max().unwrap_or(0)
+    }
 }
 
 /// A paragraph as the document author wrote it: its text plus the character

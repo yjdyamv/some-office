@@ -576,6 +576,19 @@ fn main() {
         println!("samples/written-table-merge.doc ({} bytes)", doc.len());
     }
 
+    // A table whose rows ask for heights: row 2 exactly 40 points (`-800`,
+    // Word's sign for "exactly"), row 3 at least 25 points (`500`).
+    {
+        use office_doc::write::{Table, write_table_document};
+        let table = Table::new(&[&["R1C1", "R1C2"], &["R2C1", "R2C2"], &["R3C1", "R3C2"]])
+            .borders(office_doc::TableBorders::all(office_doc::Border::single(4, (0, 0, 0xFF))))
+            .row_height(1, -800)
+            .row_height(2, 500);
+        let doc = write_table_document("TABLE-HEIGHT above", &table, "below");
+        std::fs::write("samples/written-table-height.doc", &doc).unwrap();
+        println!("samples/written-table-height.doc ({} bytes)", doc.len());
+    }
+
     // A two-column section with a rule between the columns.
     {
         use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
