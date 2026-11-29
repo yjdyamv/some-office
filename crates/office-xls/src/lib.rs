@@ -3709,12 +3709,13 @@ mod tests {
         assert_eq!(wb.charts[1].kind, Some(chart::ChartKind::Column));
         assert_eq!(wb.charts[1].title.as_deref(), Some("WRITER-SECOND"));
         assert_eq!(wb.charts[1].series, ["Sales"]);
-        // The writer plots `(1, 6, 1, 1)`; the sample gave no categories, and
-        // the template's 8-byte "number the points 1, 2, 3…" link says so.
+        // Both charts plot `B2:B7`; the first one names the categories, the
+        // second leaves the template's 8-byte "number the points 1, 2, 3…".
         let values = wb.charts[0].values.expect("values range");
         assert_eq!(values.a1(), "B2:B7");
         assert_eq!(values, wb.charts[1].values.expect("values range"));
-        assert_eq!(wb.charts[0].categories, None);
+        assert_eq!(wb.charts[0].categories.expect("category range").a1(), "A2:A7");
+        assert_eq!(wb.charts[1].categories, None);
     }
 
     /// Excel's own chart sample: the two `Ref8U` links decode to the ranges the
