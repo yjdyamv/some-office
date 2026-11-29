@@ -2363,3 +2363,26 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 
 单测：`lib::tests::reads_a_chart_cell_links_from_the_excel_sample`、
 `write::style_tests::a_chart_round_trips_its_cell_ranges`。
+
+### 33.10 图例与数据标签：只读「有没有」
+
+拿同一个 donor 出两张只差这两项的图（`HasLegend` / `SeriesCollection(1).HasDataLabels`），
+记录集合相减只剩两条：
+
+| 记录 | 出现条件 |
+|---|---|
+| `0x1015` `Legend` | `HasLegend = $true` |
+| `0x100C` `DataLabels` | 系列带数据标签 |
+
+所以读侧只是「有没有」两个布尔（`Chart.legend` / `Chart.data_labels`），不是
+图例位置或标签格式。
+
+写侧**不画图例**：`0x1015` 不是一条自足的记录，它后面跟着一段 `1033`/`1034`
+包起来的文本对象，而这段的收尾 End 与绘图区（`1033` 开、`1034` 收）交错。只
+往模板里插一条 `0x1015`，Excel 会打开、`HasLegend` 也回 `True`，但
+`LegendEntries()` 是**空的**（图例是个空框）——比没有更糟，所以不做。真要写图
+例，正确的路子是拿带图例的 donor 重切模板，并把「哪条 `100D` 是图表标题」从
+「第 2 条文本」改成按文本框位置认（带图例时文本顺序变成 5 条，标题不再是第 2
+条）。
+
+单测：`chart::tests::legend_and_data_labels_are_presence_flags`。

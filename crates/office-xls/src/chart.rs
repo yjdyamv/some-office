@@ -13,6 +13,8 @@
 //! | `Area` | `0x101A` | area chart |
 //! | `SeriesText` | `0x100D` | one text: chart title / axis title / series name |
 //! | title frame | `0x104F` | precedes the chart title's `SeriesText` |
+//! | `Legend` | `0x1015` | present ⇒ the chart shows a legend |
+//! | `DataLabels` | `0x100C` | present ⇒ the series show data labels |
 //! | text descriptor | `0x1051` | precedes every `SeriesText` |
 
 use crate::{Record, REC_EOF};
@@ -22,6 +24,11 @@ pub const REC_UNITS: u16 = 0x1001;
 pub const REC_CHART: u16 = 0x1002;
 pub const REC_SERIES: u16 = 0x1003;
 pub const REC_SERIES_TEXT: u16 = 0x100D;
+/// Shown only when the chart has a legend (measured: chart with `HasLegend =
+/// $true` carries it, the same chart with `$false` does not).
+pub const REC_LEGEND: u16 = 0x1015;
+/// Shown only when the series carry data labels.
+pub const REC_DATA_LABELS: u16 = 0x100C;
 pub const REC_BAR: u16 = 0x1017;
 pub const REC_LINE: u16 = 0x1018;
 pub const REC_PIE: u16 = 0x1019;
@@ -78,6 +85,10 @@ pub struct Chart {
     pub values: Option<CellRange>,
     /// The cells the category labels are read from (`0x1051` with id 2).
     pub categories: Option<CellRange>,
+    /// Whether the chart draws a legend (a `Legend` record, `0x1015`).
+    pub legend: bool,
+    /// Whether the series carry data labels (a `DataLabels` record, `0x100C`).
+    pub data_labels: bool,
     /// Offset of this chart's `BOF` record in the workbook stream.
     pub offset: u32,
 }
@@ -140,6 +151,12 @@ impl Chart {
         if let Some(r) = &self.categories {
             s.push_str(&format!(" cats={}", r.a1()));
         }
+        if self.legend {
+            s.push_str(" legend");
+        }
+        if self.data_labels {
+            s.push_str(" labels");
+        }
         if !self.axis_titles.is_empty() {
             s.push_str(&format!(" axes={:?}", self.axis_titles));
         }
@@ -201,6 +218,8 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
             REC_BEGIN => depth += 1,
             REC_END => depth = depth.saturating_sub(1),
             REC_TITLE_FRAME => framed = true,
+            REC_LEGEND => chart.legend = true,
+            REC_DATA_LABELS => chart.data_labels = true,
             // A link to cells: id 1 is the series values, id 2 the categories,
             // id 0 the series-name descriptor (which carries no range).
             REC_CHART_LINK => {
@@ -280,6 +299,37 @@ mod tests {
         assert_eq!(text(&[0, 0, 3, 0, b'a', b'b', b'c']).as_deref(), Some("abc"));
         // Truncated.
         assert!(text(&[0, 0, 9, 0, b'a']).is_none());
+    }
+
+    #[test]
+    fn legend_and_data_labels_are_presence_flags() {
+        // Measured on a donor whose two charts differ only in these two
+        // properties: `0x1015` appears with the legend, `0x100C` with labels.
+        fn recs<'a>(kinds: &[u16], links: &[&'a [u8]]) -> Vec<Record<'a>> {
+            let mut out: Vec<Record<'a>> = kinds
+                .iter()
+                .map(|&k| Record { offset: 0, kind: k, data: &[] })
+                .collect();
+            out.extend(links.iter().map(|&d| Record { offset: 0, kind: REC_CHART_LINK, data: d }));
+            out.push(Record { offset: 0, kind: REC_EOF, data: &[] });
+            out
+        }
+        // B2:B7 values, then the 8-byte "categories are 1, 2, 3…" link.
+        let values: &[u8] = &[1, 2, 0, 0, 0, 0, 0x0b, 0, 0x3b, 0, 0, 1, 0, 6, 0, 1, 0, 1, 0];
+        let auto: &[u8] = &[2, 0, 0, 0, 0, 0, 0, 0];
+
+        let links = [values, auto];
+        let bare = recs(&[], &links);
+        let chart = parse(&bare, 0);
+        assert!(!chart.legend && !chart.data_labels);
+        assert_eq!(chart.values.expect("values").a1(), "B2:B7");
+        assert_eq!(chart.categories, None);
+
+        let decorated = recs(&[REC_LEGEND, REC_DATA_LABELS], &links);
+        let chart = parse(&decorated, 0);
+        assert!(chart.legend && chart.data_labels);
+        assert!(chart.summary().contains("legend"));
+        assert!(chart.summary().contains("labels"));
     }
 
     #[test]

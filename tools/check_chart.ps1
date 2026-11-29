@@ -22,7 +22,15 @@ try {
     for ($i = 1; $i -le $n; $i++) {
         $co = $ws.ChartObjects().Item($i)
         $ch = $co.Chart
-        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle)
+        $entries = ""
+        if ($ch.HasLegend) {
+            try {
+                $names = @()
+                foreach ($e in $ch.Legend.LegendEntries()) { $names += $e.Name }
+                $entries = ($names -join ",")
+            } catch { $entries = "<none>" }
+        }
+        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " entries=[" + $entries + "]")
         if ($ch.HasTitle) { Write-Host ("  title=[" + $ch.ChartTitle.Text + "]") }
         $sc = $ch.SeriesCollection()
         Write-Host ("  series=" + $sc.Count)
