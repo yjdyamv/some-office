@@ -2126,6 +2126,16 @@ fn stsh_bytes(styles: &[StyleSpec<'_>]) -> Vec<u8> {
                 10 | 11 => 0x0D0C,
                 _ => 0x0D00,
             },
+            // Word's own values: `Normal` 6, `Heading 1` 4, the other headings
+            // 0, `Default Paragraph Font` 2, `Normal Table` 0, `No List` 2.
+            flags: match istd {
+                0 => 6,
+                1 => 4,
+                2..=9 => 0,
+                10 => 2,
+                11 => 0,
+                _ => 2,
+            },
         };
         // The nine heading styles carry their outline level, which is what a
         // `TOC` field collects (`\o` looks at the level, not the style name).
@@ -2159,6 +2169,8 @@ fn stsh_bytes(styles: &[StyleSpec<'_>]) -> Vec<u8> {
             next: istd as u16,
             cupx: if style.character { 1 } else { 2 },
             grfstd: 0x000C,
+            // Every style Word wrote in the sample files carries `0b0110`.
+            flags: 6,
         };
         let para = if style.character { &[][..] } else { &para_grpprl(&style.para)[..] };
         let chars = char_grpprl(&style.char_props);
@@ -2182,6 +2194,11 @@ struct StdBase<'a> {
     /// Number of property blocks (`grupe` entries).
     cupx: u8,
     grfstd: u16,
+    /// The four flags in the top nibble of `StdfBase`'s first word:
+    /// `fScratch`, `fInvalHeight`, `fHasUpe`, `fMassCopy`. Word sets them per
+    /// style -- `0b0110` for `Normal` (has a `UPX`, stale height), `0b0100` for
+    /// `Heading 1`, `0` for the other headings.
+    flags: u16,
 }
 
 /// Append one `STD` (a style definition) to a stylesheet.
@@ -2229,7 +2246,7 @@ fn push_std(out: &mut Vec<u8>, built: &StdBase<'_>, para: &[u8], chars: &[u8], i
     out.extend_from_slice(&(cb_std as u16).to_le_bytes());
     // `sti` is twelve bits; the top nibble holds Word's own flags (0b0110 for
     // `Normal` and for every style a user made), which it writes back as-is.
-    out.extend_from_slice(&(0x6000u16 | (built.sti & 0x0FFF)).to_le_bytes());
+    out.extend_from_slice(&((built.flags << 12) | (built.sti & 0x0FFF)).to_le_bytes());
     // `stk` sits in the low four bits, `istdBase` in the upper twelve. A style
     // may never be its own parent, which `istdBase` spells 0x0FFF for none.
     out.extend_from_slice(&(((built.base & 0x0FFF) << 4) | (built.stk & 0x0F)).to_le_bytes());

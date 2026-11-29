@@ -2,7 +2,7 @@
 #
 # A user-level CLSID override makes COM start WPS, which claims to be Word, so
 # the override is removed for the run and put back afterwards.
-param([string]$Path = "samples/tmp-styles.doc")
+param([string]$Path = "samples/written-styles.doc")
 $ErrorActionPreference = "Stop"
 $key = "HKCU:\Software\Classes\CLSID\{000209FF-0000-0000-C000-000000000046}\LocalServer32"
 $old = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue)."(default)"

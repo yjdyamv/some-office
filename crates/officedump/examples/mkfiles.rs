@@ -328,7 +328,7 @@ fn main() {
         let styles = [heading, body_style];
         let body = vec![
             Paragraph {
-                props: ParaProps { style_id: Some(1), ..ParaProps::default() },
+                props: ParaProps { style_id: Some(15), ..ParaProps::default() },
                 ..Paragraph::text("STYLE-HEADING-001")
             },
             Paragraph {
@@ -446,21 +446,14 @@ fn main() {
         println!("samples/written-pageflow.doc ({} bytes)", doc.len());
     }
 
-    // A table of contents field plus two paragraphs in a style with an outline
-    // level for Word to collect.
+    // A table of contents field plus two built-in Heading 1 paragraphs (istd 1)
+    // for Word to collect.
     {
         use office_doc::fmt::{CharProps, ParaProps};
-        use office_doc::write::{
-            Documents, Paragraph, Run, StyleSpec, table_of_contents, write_document_and,
-        };
-        let styles = [StyleSpec::new("Toc Heading").para(ParaProps {
-            outline_level: Some(0),
-            dya_before: Some(240),
-            ..ParaProps::default()
-        })];
+        use office_doc::write::{Paragraph, Run, table_of_contents, write_document};
         let heading = |text: &str| Paragraph {
             runs: vec![Run { text: text.into(), props: CharProps::default(), picture: None }],
-            props: ParaProps { style_id: Some(15), ..ParaProps::default() },
+            props: ParaProps { style_id: Some(1), ..ParaProps::default() },
             mark: '\r',
         };
         let mut body = table_of_contents(&[]);
@@ -468,7 +461,7 @@ fn main() {
         body.push(Paragraph::text("first chapter body"));
         body.push(heading("Chapter two"));
         body.push(Paragraph::text("second chapter body"));
-        let doc = write_document_and(&body, &Documents::new(&[], &[]).styles(&styles));
+        let doc = write_document(&body);
         std::fs::write("samples/written-toc.doc", &doc).unwrap();
         println!("samples/written-toc.doc ({} bytes)", doc.len());
     }

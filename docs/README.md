@@ -151,7 +151,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | `.xls` BIFF5 | ✅ 真 BIFF5 `0x0500`（微软写的 `samples/ms/excel95.xls`），`ptgRef` 的行字带相对标志、列只有 1 字节 |
 | 字符格式 | ✅ .doc CHPX：粗/斜/下划线/删除线/字号/颜色/上下标/字符间距/水平缩放/基线偏移/字距调整（doc.md §14.21） |
 | 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别/分页控制（与下段同页、段中不分页、段前分页）（doc.md §14.20、§14.22、§14.23、§14.29） |
-| 样式表 | ✅ .doc STSH：`istd` → 样式名（`正文`/`Normal`/`Table Grid`…），微软与 WPS 文件都通过 |
+| 样式表 | ✅ .doc STSH：`istd` → 样式名（`正文`/`Normal`/`Table Grid`…），微软与 WPS 文件都通过；写入器写 13 条内建槽（`StdfBase` 高 4 位按 Word 逐条取值，否则 Word 整条丢掉内建样式）+ 用户样式（段落/字符），真 Word 认名字与大纲级别（doc.md §14.19、§14.29.1） |
 | 样式级格式 | ✅ .doc `STD.grupe` 的 `UPX` sprm（`正文` 的对齐/字号、`Balloon Text` 的 8pt），与直接格式正确分层 |
 | 表格 | ✅ .doc：`0x07` 单元格标记 + `sprmPFInTable`/`sprmPFTtp` + `TDefTable` 列宽 + 表格边框（`sprmTTableBorders`）与单元格底纹（`sprmTDefTableShd`）+ 纵向合并（`TCGRF`）/横向合并（每行列边界），`html` 输出 `<table>`/`<colgroup>`（doc.md §14.25） |
 | 文本故事 | ✅ .doc：主文档 / 脚注 / 页眉页脚 / 批注 / 尾注 / 文本框 |
