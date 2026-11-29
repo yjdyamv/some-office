@@ -31,6 +31,8 @@ pub const REC_END: u16 = 0x1034;
 pub const REC_SCATTER: u16 = 0x103A;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
 pub const REC_TEXT_DESC: u16 = 0x1051;
+/// A `0x1051`-style link from a chart to the cell range it plots.
+pub const REC_CHART_LINK: u16 = REC_TEXT_DESC;
 /// `BOF.dt` of a chart substream.
 pub const BOF_DT_CHART: u16 = 0x0020;
 

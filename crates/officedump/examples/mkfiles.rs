@@ -1012,6 +1012,47 @@ line two").author("amy"),
         println!("samples/written-notes.xls ({} bytes)", xls.len());
     }
 
+    // A charted sheet: the chart is a substream of its own, and what the sheet
+    // holds is the frame plus the `Obj` that names it (docs/xls.md §33).
+    {
+        use office_xls::write::{ChartKind, ChartSpec, SheetData};
+        let mut cells: Vec<Cell> = [
+            (0u16, 0u16, "Month"),
+            (0, 1, "Sales"),
+            (1, 0, "Jan"),
+            (2, 0, "Feb"),
+            (3, 0, "Mar"),
+            (4, 0, "Apr"),
+            (5, 0, "May"),
+            (6, 0, "Jun"),
+        ]
+        .into_iter()
+        .map(|(row, col, text)| Cell {
+            row,
+            col,
+            xf: 0,
+            value: CellValue::Text(text.to_string()),
+        })
+        .collect();
+        for row in 1u16..=6 {
+            cells.push(Cell {
+                row,
+                col: 1,
+                xf: 0,
+                value: CellValue::Number(f64::from(row) * 10.0),
+            });
+        }
+        let charts = [
+            ChartSpec::new(ChartKind::Line, (1, 6, 1, 1), (8, 0))
+                .title("WRITER-CHART")
+                .series("Sales"),
+        ];
+        let sheet = SheetData::new("Chart", &cells).with_charts(&charts);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-chart.xls", &xls).unwrap();
+        println!("samples/written-chart.xls ({} bytes)", xls.len());
+    }
+
     // Several sheets in one workbook, each with its own cells, formats and
     // furniture (docs/xls.md §17).
     let first = [

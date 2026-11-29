@@ -34,6 +34,8 @@ pub use crate::{
     Align, Border, BorderStyle, BoxBorder, Cell, CellValue, ConditionOperator, Dxf, Fill, Pattern,
     RuleKind, VAlign,
 };
+pub use crate::chart::ChartKind;
+use crate::chart::{REC_CHART_LINK, REC_SERIES, REC_SERIES_TEXT};
 
 /// The corners of a range, in the order `ptgArea3d` stores them.
 trait Area {
@@ -154,6 +156,10 @@ const CLSID_URL_MONIKER: [u8; 16] = [
 /// `MSODRAWINGGROUP`: the workbook-wide half of the drawing a comment box lives
 /// in (`docs/xls.md` §32).
 const REC_MSODRAWINGGROUP: u16 = 0x00EB;
+
+/// How many `FONT` entries a chart's records may address; Excel's own chart
+/// workbooks carry this many (`docs/xls.md` §33).
+const CHART_FONT_SLOTS: usize = 24;
 /// `MSODRAWING`: the sheet half of the same drawing.
 const REC_MSODRAWING: u16 = 0x00EC;
 /// `OBJ`: one drawing object's properties.
@@ -603,6 +609,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         print: None,
         conditional: &[],
         comments: &[],
+        charts: &[],
     }])
 }
 
@@ -986,6 +993,8 @@ pub struct SheetData<'a> {
     pub conditional: &'a [ConditionalSpec<'a>],
     /// Cell comments (`docs/xls.md` §32).
     pub comments: &'a [CommentSpec<'a>],
+    /// Embedded charts (`docs/xls.md` §33).
+    pub charts: &'a [ChartSpec<'a>],
 }
 
 impl<'a> SheetData<'a> {
@@ -1005,6 +1014,7 @@ impl<'a> SheetData<'a> {
             print: None,
             conditional: &[],
             comments: &[],
+            charts: &[],
         }
     }
 
@@ -1046,6 +1056,13 @@ impl<'a> SheetData<'a> {
     /// Add cell comments to this sheet.
     pub fn with_comments(mut self, comments: &'a [CommentSpec<'a>]) -> Self {
         self.comments = comments;
+        self
+    }
+
+    /// Float charts over this sheet. Each one names the cell range it plots, so
+    /// the chart and the cells stay in step.
+    pub fn with_charts(mut self, charts: &'a [ChartSpec<'a>]) -> Self {
+        self.charts = charts;
         self
     }
 
@@ -1233,7 +1250,10 @@ pub fn write_workbook_with<'a>(
     // --- one substream per sheet --------------------------------------------
     let mut substreams = Vec::new();
     for (i, sheet) in sheets.iter().enumerate() {
-        substreams.push(sheet_substream(sheet, &texts, &maps[i], &palette));
+        let sub = sheet_substream(sheet, &texts, &maps[i], &palette);
+        // Chart substreams come after the sheet's own `EOF`; `BOUNDSHEET`
+        // still points at the sheet, and Excel finds the chart by its `BOF`.
+        substreams.push(sub);
     }
 
     // --- globals, whose BOUNDSHEET must point at the sheet substream --------
@@ -1245,6 +1265,7 @@ pub fn write_workbook_with<'a>(
     let mut head = Vec::new();
     crate::globals::write_globals(&mut head);
 
+    let has_charts = sheets.iter().any(|s| !s.charts.is_empty());
     for font in base_fonts().iter().chain(fonts.iter().flat_map(|f| [f, f])) {
         let icv = match font.colour {
             Some(c) => FIRST_PALETTE_INDEX + palette.iter().position(|p| *p == c).unwrap() as u16,
@@ -1252,15 +1273,28 @@ pub fn write_workbook_with<'a>(
         };
         write_custom_font(&mut head, font, icv);
     }
+    if has_charts {
+        // A chart's records carry font indices from the workbook the template
+        // came from. Excel refuses the file when the index has no `FONT` entry,
+        // so pad the table with copies of the first face (measured against a
+        // chart written by Excel itself).
+        let written = BASE_FONTS as usize + 2 * fonts.len();
+        for _ in written..CHART_FONT_SLOTS {
+            write_custom_font(&mut head, &base_fonts()[0], ICV_AUTOMATIC);
+        }
+    }
     if !palette.is_empty() {
         write_palette(&mut head, &palette);
     }
     write_xfs(&mut head, &formats, &combos, &pairs, &palette);
     // Every comment box lives in one workbook-wide drawing; Excel writes the
     // group just before the string table, so we do too.
-    let comment_count: usize = sheets.iter().map(|s| s.comments.len()).sum();
-    if comment_count > 0 {
-        write_drawing_group(&mut head, comment_count);
+    // Every comment box and every chart frame lives in one workbook-wide
+    // drawing, so there is one group for both.
+    let shape_count: usize =
+        sheets.iter().map(|s| s.comments.len() + s.charts.len()).sum();
+    if shape_count > 0 {
+        write_drawing_group(&mut head, shape_count);
     }
     if !texts.is_empty() {
         rec(&mut head, REC_SST, &sst);
@@ -1284,7 +1318,10 @@ pub fn write_workbook_with<'a>(
     // table, so the table has to exist even though every entry points at this
     // workbook. Without it Excel drops the name without a word: the file still
     // opens, the print area is just empty (`tools/check_print.ps1`).
-    if sheets.iter().any(|s| s.print_area.is_some() || s.filter.is_some()) {
+    // A chart's series point at cells through the same table, and without an
+    // entry Excel resolves them to nothing: the chart opens with every value
+    // zero (measured against a chart written by Excel itself).
+    if has_charts || sheets.iter().any(|s| s.print_area.is_some() || s.filter.is_some()) {
         // SupBook: one sheet, then 0x0401 = "this workbook".
         rec(&mut head, REC_SUPBOOK, &[0x01, 0x00, 0x01, 0x04]);
         // ExternSheet: one XTI, iSupBook 0, sheets 0..0.
@@ -1579,6 +1616,18 @@ fn sheet_substream<'a>(
     // `NOTE` per note (`docs/xls.md` §32).
     if !sheet.comments.is_empty() {
         write_comments(&mut out, sheet.comments);
+    }
+    // A chart sits in its own substream; what the sheet holds is the frame and
+    // the `Obj` that names it (`docs/xls.md` §33).
+    if !sheet.charts.is_empty() {
+        write_charts(&mut out, sheet.charts);
+    }
+    // A sheet that carries a chart has no `WINDOW2` and no `EOF` of its own:
+    // the chart's substream follows the `Obj` directly and its own `EOF` closes
+    // the pair. Anything in between makes Excel reject the file (measured,
+    // `docs/xls.md` §33).
+    if !sheet.charts.is_empty() {
+        return out;
     }
     // WINDOW2: flags then geometry; frozen panes add two flag bits and the
     // trailing counter Excel writes with them (measured, `docs/xls.md` §15.4).
@@ -2140,8 +2189,8 @@ fn comment_drawing(comments: &[CommentSpec<'_>]) -> Vec<Vec<u8>> {
     chunks
 }
 
-fn write_drawing_group(out: &mut Vec<u8>, comments: usize) {
-    let shapes = comments as u32 + 1;
+fn write_drawing_group(out: &mut Vec<u8>, shapes: usize) {
+    let shapes = shapes as u32 + 1;
     let mut fdgg = Vec::new();
     fdgg.extend_from_slice(&(0x400 + shapes).to_le_bytes()); // spidMax
     fdgg.extend_from_slice(&2u32.to_le_bytes()); // cSpidCur: Excel always writes 2
@@ -2175,6 +2224,307 @@ fn write_comments(out: &mut Vec<u8>, comments: &[CommentSpec<'_>]) {
     for (i, spec) in comments.iter().enumerate() {
         out.extend_from_slice(&comment_note(spec, i as u16 + 1));
     }
+}
+
+/// One embedded chart. Excel draws it from a *separate* substream (`BOF` with
+/// `dt = 0x20`) that the sheet points at only through a drawing frame, so a
+/// chart is written by patching a template Excel itself laid down
+/// (`docs/xls.md` §33).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChartSpec<'a> {
+    /// Which of the templates to draw.
+    pub kind: ChartKind,
+    /// The chart title; empty leaves the title off.
+    pub title: &'a str,
+    /// The name of the one series this writer draws.
+    pub series: &'a str,
+    /// The plotted cell range as `(first row, last row, first column, last column)`.
+    pub values: (u16, u16, u16, u16),
+    /// Category labels; `None` numbers the points 1, 2, 3…
+    pub categories: Option<(u16, u16, u16, u16)>,
+    /// The zero-based cell the frame's top-left corner sits on.
+    pub at: (u16, u16),
+    /// How many columns and rows the frame spans.
+    pub span: (u16, u16),
+}
+
+impl<'a> ChartSpec<'a> {
+    /// A chart of `values`, floating over the cell `(row, col)`.
+    pub fn new(kind: ChartKind, values: (u16, u16, u16, u16), at: (u16, u16)) -> Self {
+        ChartSpec {
+            kind,
+            title: "",
+            series: "",
+            values,
+            categories: None,
+            at,
+            span: (8, 16),
+        }
+    }
+
+    /// Give the chart a title.
+    pub fn title(mut self, title: &'a str) -> Self {
+        self.title = title;
+        self
+    }
+
+    /// Name the series, which is what the legend shows.
+    pub fn series(mut self, series: &'a str) -> Self {
+        self.series = series;
+        self
+    }
+
+    /// Label the points from `first..=last` of `col`.
+    pub fn categories(mut self, first: u16, last: u16, col: u16) -> Self {
+        self.categories = Some((first, last, col, col));
+        self
+    }
+
+    /// Resize the frame to `columns` columns by `rows` rows.
+    pub fn span(mut self, columns: u16, rows: u16) -> Self {
+        self.span = (columns, rows);
+        self
+    }
+}
+
+/// The chart substreams to append after a sheet, one per chart.
+/// The chart template for a kind. `Scatter` and `Other` have no template of
+/// their own and fall back to a line chart.
+fn chart_template(kind: ChartKind) -> &'static [u8] {
+    match kind {
+        ChartKind::Column => include_bytes!("../templates/chart-column.bin"),
+        ChartKind::Bar => include_bytes!("../templates/chart-bar.bin"),
+        ChartKind::Pie => include_bytes!("../templates/chart-pie.bin"),
+        ChartKind::Area => include_bytes!("../templates/chart-area.bin"),
+        ChartKind::Doughnut => include_bytes!("../templates/chart-doughnut.bin"),
+        ChartKind::Line | ChartKind::Scatter | ChartKind::Other => {
+            include_bytes!("../templates/chart-line.bin")
+        }
+    }
+}
+
+/// A `RecordTString`: two reserved bytes, the character count, the "UTF-16"
+/// flag, then the text.
+fn chart_text(text: &str) -> Vec<u8> {
+    let chars: Vec<u16> = text.encode_utf16().collect();
+    let mut out = vec![0, 0, chars.len() as u8, 0x01];
+    for ch in chars {
+        out.extend_from_slice(&ch.to_le_bytes());
+    }
+    out
+}
+
+/// A `0x1051` link record: the link kind, then the range it points at.
+fn chart_link(id: u8, range: (u16, u16, u16, u16)) -> Vec<u8> {
+    let mut out = vec![id, 0x02, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x3b, 0x00, 0x00];
+    out.extend_from_slice(&range.0.to_le_bytes());
+    out.extend_from_slice(&range.1.to_le_bytes());
+    out.extend_from_slice(&range.2.to_le_bytes());
+    out.extend_from_slice(&range.3.to_le_bytes());
+    out
+}
+
+/// Patch a chart template: the point count, the two cell links and the texts.
+fn patched_chart(spec: &ChartSpec<'_>) -> Vec<u8> {
+    let template = chart_template(spec.kind);
+    let count = spec.values.1.saturating_sub(spec.values.0) + 1;
+    let mut out = Vec::with_capacity(template.len() + 16);
+    let mut at = 0usize;
+    let mut texts = 0usize;
+    while at + 4 <= template.len() {
+        let kind = u16::from_le_bytes([template[at], template[at + 1]]);
+        let len = u16::from_le_bytes([template[at + 2], template[at + 3]]) as usize;
+        let end = (at + 4 + len).min(template.len());
+        let mut body = template[at + 4..end].to_vec();
+        match kind {
+            REC_SERIES => {
+                body[4..6].copy_from_slice(&count.to_le_bytes());
+                body[6..8].copy_from_slice(&count.to_le_bytes());
+            }
+            REC_CHART_LINK => match body.first().copied() {
+                Some(0x01) => body = chart_link(0x01, spec.values),
+                Some(0x02) => {
+                    if let Some(range) = spec.categories {
+                        body = chart_link(0x02, range);
+                    }
+                }
+                _ => {}
+            },
+            REC_SERIES_TEXT => {
+                // The series name comes first, the chart title second.
+                let text = if texts == 0 { spec.series } else { spec.title };
+                texts += 1;
+                body = chart_text(text);
+            }
+            _ => {}
+        }
+        rec(&mut out, kind, &body);
+        at += 4 + len;
+    }
+    out
+}
+
+/// A record sequence's spans: `(kind, body start, body length)`.
+fn escher_records(buf: &[u8]) -> Vec<(u16, usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= buf.len() {
+        let kind = u16::from_le_bytes([buf[at + 2], buf[at + 3]]);
+        let len =
+            u32::from_le_bytes([buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7]]) as usize;
+        if at + 8 + len > buf.len() {
+            break;
+        }
+        out.push((kind, at + 8, len));
+        at += 8 + len;
+    }
+    out
+}
+
+fn escher_find(buf: &[u8], kind: u16) -> Option<(usize, usize)> {
+    escher_records(buf).into_iter().find(|r| r.0 == kind).map(|(_, start, len)| (start, len))
+}
+
+/// The sheet's half of the drawing for one chart: the group shape plus one
+/// frame. Excel repeats this container before *each* chart substream, ids and
+/// all, instead of merging every frame into one container (measured on a
+/// workbook with two charts).
+fn chart_frame(spec: &ChartSpec<'_>, index: usize) -> Vec<u8> {
+    let mut body = include_bytes!("../templates/chart-frame.bin").to_vec();
+    // Each frame brings its own group shape, and every shape needs its own id:
+    // two charts sharing one id leave Excel showing a single object.
+    if let Some((start, _)) = escher_find(&body, 0xF008) {
+        body[start..start + 4].copy_from_slice(&2u32.to_le_bytes());
+        body[start + 4..start + 8]
+            .copy_from_slice(&(0x0401 + 2 * index as u32).to_le_bytes());
+    }
+    for (n, spid) in [(0u32, 0x0400 + 2 * index as u32), (1, 0x0401 + 2 * index as u32)] {
+        let mut at = 0usize;
+        let mut seen = 0;
+        while at + 8 <= body.len() {
+            let kind = u16::from_le_bytes([body[at + 2], body[at + 3]]);
+            let len =
+                u32::from_le_bytes([body[at + 4], body[at + 5], body[at + 6], body[at + 7]])
+                    as usize;
+            if kind == 0xF00A {
+                if seen == n {
+                    body[at + 8..at + 12].copy_from_slice(&spid.to_le_bytes());
+                    break;
+                }
+                seen += 1;
+            }
+            at += 8 + len;
+        }
+    }
+    move_anchor(&mut body, spec);
+    body
+}
+
+/// Escher nests the anchor inside `DgContainer`/`SpgrContainer`/`SpContainer`,
+/// so the walk has to recurse; only the outermost record is length-prefixed.
+fn move_anchor(records: &mut [u8], spec: &ChartSpec<'_>) -> bool {
+    let mut at = 0usize;
+    while at + 8 <= records.len() {
+        let kind = u16::from_le_bytes([records[at + 2], records[at + 3]]);
+        let len =
+            u32::from_le_bytes([records[at + 4], records[at + 5], records[at + 6], records[at + 7]])
+                as usize;
+        let start = at + 8;
+        let end = start + len;
+        if end > records.len() {
+            return false;
+        }
+        if kind == 0xF010 && len >= 18 {
+            for (slot, value) in [
+                (0, 0u16),                    // flags: move and size with cells
+                (1, spec.at.1),               // colL
+                (2, 0),                       // dxL
+                (3, spec.at.0),               // rwT
+                (4, 0),                       // dyT
+                (5, spec.at.1 + spec.span.0), // colR
+                (6, 0),                       // dxR
+                (7, spec.at.0 + spec.span.1), // rwB
+                (8, 0),                       // dyB
+            ] {
+                records[start + slot * 2..start + slot * 2 + 2]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+            return true;
+        }
+        // The containers that hold other records; leaves are skipped whole.
+        if matches!(kind, 0xF000 | 0xF001 | 0xF002 | 0xF003 | 0xF004 | 0xF005 | 0xF007 | 0xF008)
+            && move_anchor(&mut records[start..end], spec)
+        {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+/// The `Obj` that ties the frame to the chart substream: `ot = 5` is "chart".
+fn chart_obj(id: u16) -> Vec<u8> {
+    let mut body = include_bytes!("../templates/chart-obj.bin").to_vec();
+    if body.len() >= 8 {
+        body[6..8].copy_from_slice(&id.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    rec(&mut out, REC_OBJ_WRITE, &body);
+    out
+}
+
+/// One frame and the `Obj` that names it, then the chart's own substream: the
+/// sheet ends there, and the chart's `EOF` closes the pair.
+fn write_charts(out: &mut Vec<u8>, charts: &[ChartSpec<'_>]) {
+    for (i, spec) in charts.iter().enumerate() {
+        // Frames merge into one container, exactly as comments do; Excel keeps
+        // every shape of a sheet together.
+        if i == 0 {
+            rec(out, REC_MSODRAWING, &chart_frames(charts));
+        }
+        out.extend_from_slice(&chart_obj(i as u16 + 1));
+        out.extend_from_slice(&patched_chart(spec));
+    }
+}
+
+/// One `DgContainer` holding the group shape and one frame per chart.
+fn chart_frames(charts: &[ChartSpec<'_>]) -> Vec<u8> {
+    let template = include_bytes!("../templates/chart-frame.bin");
+    let (dg_start, dg_len) = escher_find(template, 0xF002).expect("container");
+    let container = &template[dg_start..dg_start + dg_len];
+    let (spgr_start, spgr_len) = escher_find(container, 0xF003).expect("group");
+    let group = &container[spgr_start..spgr_start + spgr_len];
+    let children: Vec<(usize, usize)> = escher_records(group)
+        .into_iter()
+        .filter(|r| r.0 == 0xF004)
+        .map(|(_, start, len)| (start, len))
+        .collect();
+    let root = &group[children[0].0..children[0].0 + children[0].1];
+    let mut shapes = Vec::new();
+    escher(&mut shapes, 0xF004, 0x0F, 0, root);
+    for (i, spec) in charts.iter().enumerate() {
+        let full = chart_frame(spec, i);
+        let (dg_body, dg_body_len) = escher_find(&full, 0xF002).expect("container");
+        let container = &full[dg_body..dg_body + dg_body_len];
+        let (start, len) = escher_find(container, 0xF003).expect("group");
+        let inner = &container[start..start + len];
+        let (frame_start, frame_len) = escher_records(inner)
+            .into_iter()
+            .filter(|r| r.0 == 0xF004)
+            .nth(1)
+            .map(|(_, s, l)| (s, l))
+            .expect("frame");
+        shapes.extend_from_slice(&inner[frame_start - 8..frame_start + frame_len]);
+    }
+    let mut fdg = Vec::new();
+    fdg.extend_from_slice(&((charts.len() as u32 + 1).to_le_bytes()));
+    fdg.extend_from_slice(&((0x0400 + 2 * charts.len() as u32).to_le_bytes()));
+    let mut body = Vec::new();
+    escher(&mut body, 0xF008, 0x00, 0x01, &fdg);
+    escher(&mut body, 0xF003, 0x0F, 0x00, &shapes);
+    let mut out = Vec::new();
+    escher(&mut out, 0xF002, 0x0F, 0x00, &body);
+    out
 }
 
 /// `Dv`: the option word, four strings, two bounds and one range.
@@ -3003,6 +3353,52 @@ here");
         assert!(!bytes.windows(2).any(|w| w == [0xB0, 0x01] || w == [0xB1, 0x01]));
         let wb = crate::parse(&bytes).expect("parse back");
         assert!(wb.sheets[0].conditional.is_empty());
+    }
+
+    #[test]
+    fn a_chart_brings_a_drawing_group_a_frame_and_its_substream() {
+        let cells = [
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Month".into()) },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("Jan".into()) },
+            Cell { row: 1, col: 1, xf: 0, value: CellValue::Number(10.0) },
+        ];
+        let charts = [ChartSpec::new(ChartKind::Line, (1, 1, 1, 1), (4, 0))
+            .title("CHART-TITLE")
+            .series("Sales")];
+        let bytes =
+            write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let stream = office_cfb::Cfb::parse(bytes.clone())
+            .expect("container")
+            .stream("Workbook")
+            .expect("workbook");
+        let has = |kind: u16| {
+            stream.windows(2).any(|w| w == kind.to_le_bytes())
+        };
+        assert!(has(0x00EB), "no drawing group");
+        assert!(has(0x00EC), "no frame");
+        assert!(has(0x005D), "no object");
+        // The chart's own substream is there, title and all.
+        let title: Vec<u8> =
+            "CHART-TITLE".encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
+        assert!(
+            stream.windows(title.len()).any(|w| w == title),
+            "no chart substream"
+        );
+        // The font table is padded so the chart's own indices resolve.
+        let fonts = stream
+            .windows(4)
+            .filter(|w| w[0] == 0x31 && w[1] == 0x00)
+            .count();
+        assert!(fonts >= 24, "only {fonts} fonts");
+        let wb = crate::parse(&bytes).expect("parse back");
+        assert_eq!(wb.sheets[0].cells.len(), 3);
+    }
+
+    #[test]
+    fn a_workbook_without_a_chart_has_no_drawing_group() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let bytes = write_workbook(&[SheetData::new("N", &cells)]);
+        assert!(!bytes.windows(2).any(|w| w == [0xEB, 0x00]));
     }
 
     #[test]

@@ -2184,3 +2184,105 @@ assert_eq!(sheet.comments[0].text, "first remark");
 
 单测：`write::tests::{comments_round_trip, a_sheet_without_comments_has_no_note_records}`、
 `lib::tests::reads_comments_from_the_excel_sample`（读 `samples/ms/xlsnote.xls`）。
+
+## 33. 图表：模板 + 打补丁
+
+图表不是「几条记录」能拼出来的：Excel 2016 写一份折线图会在子流里放近九千
+字节，其中一大半是带 XML 的 2007 扩展记录（`0x08A4`/`0x08A5`/`0x08A6` …），
+手写不现实。这里的做法是**先让 Excel 自己写一份，剥掉扩展记录存成模板，
+再按需打补丁**。
+
+### 33.1 模板从哪来
+
+`crates/officedump/examples/mkcharttpl.rs` 从 `tools/chart-donor.xls`（Excel
+2016 造：sheet `Data`、A1 `Month`、B1 `Sales`、A2:B7 六行数据、一张嵌入图表）
+里切出六份模板，存进 `crates/office-xls/templates/`：
+
+| 文件 | 内容 | 字节 |
+| --- | --- | --- |
+| `chart-line.bin` | 折线图子流（`BOF dt=0x0020` … `EOF`） | 1519 |
+| `chart-column.bin` | 柱形图 | 1789 |
+| `chart-bar.bin` | 条形图 | 1789 |
+| `chart-pie.bin` | 饼图 | 3595 |
+| `chart-area.bin` | 面积图 | 1805 |
+| `chart-doughnut.bin` | 圆环图 | 3595 |
+| `chart-frame.bin` | 工作表里的 `MSODRAWING` 图表框 | 192 |
+| `chart-obj.bin` | `Obj`（`ot=0x05` = 图表） | 26 |
+
+剥掉的记录：`0x0850, 0x0852, 0x0853, 0x0856, 0x089C, 0x089D, 0x089E, 0x08A4,
+0x08A5, 0x08A6, 0x08A7`。剥完 Excel 仍然完全接受（类型、标题、系列名、数据
+全都读得回来），只是文件小了 80%。
+
+### 33.2 打哪三处补丁
+
+模板里的引用和文字都是 donor 的，写入时要改三样：
+
+| 记录 | 位置 | 改成 |
+| --- | --- | --- |
+| `0x1003`（`Chart`） | `body[4..6]` 与 `body[6..8]` | 系列点数（两处都要） |
+| `0x1051`（`SIIndex`） | `body[0] == 0x01` 的尾部 `Ref8U` | 值范围 |
+| `0x1051` | `body[0] == 0x02` | 类别范围；不给类别时保留模板里 8 字节占位 |
+| `0x100D`（`SeriesText`） | 第 1 条 / 第 2 条 | 系列名 / 图表标题 |
+
+`Ref8U` 的字段序是 `rwFirst, rwLast, colFirst, colLast`（0 基），和 `.xls`
+里别处的 `Ref8U` 一致；文本是 `00 00 | cch | 01 | UTF-16`。
+
+### 33.3 工作表这半边
+
+Excel 的图表工作表**没有自己的 `WINDOW2` 与 `EOF`**：`Obj` 之后直接就是图表的
+`BOF dt=0x0020`，图表子流里那个 `EOF` 兼作两条子流的收尾。往中间插
+`0x023E`+`0x000A` 会让 Excel 报「Office 检测到文件内容有一些问题」。
+`Obj` 的 `ftCmo.id` 从 1 开始，一张图表一个。
+
+### 33.4 两个不在图表记录里的前提
+
+这两条是打补丁之外、但少一条 Excel 就不收（或收下后显示错）的：
+
+1. **`FONT` 表要够长。** 图表的记录里带着模板来源工作簿的字体索引，我们的
+   表只有四个基础字体，索引越界时 Excel 直接判文件损坏。有图表时把 `FONT`
+   补齐到 `CHART_FONT_SLOTS`（24）条，多出来的用第一张脸复制。
+2. **`SUPBOOK` + `EXTERNSHEET` 要有。** 系列的点通过 `ixti` 解析到工作表；
+   没有这张表，文件能打开、图表也在，但**每个点都是 0**（真 Excel 实测：
+   `values=[0,0,0,0,0,0]`）。这和打印区域的 `ptgArea3d` 是同一张表。
+
+### 33.5 用法
+
+```rust
+use office_xls::write::{ChartKind, ChartSpec, SheetData, write_workbook};
+
+let charts = [ChartSpec::new(ChartKind::Line, (1, 6, 1, 1), (8, 0))
+    .title("WRITER-CHART")
+    .series("Sales")];
+let sheet = SheetData::new("Data", &cells).with_charts(&charts);
+let bytes = write_workbook(&[sheet]);
+```
+
+`ChartSpec::new(kind, values, at)`：`values` 是 `(rwFirst, rwLast, colFirst,
+colLast)`，`at` 是图表框左上角所在的 `(行, 列)`；`.span(cols, rows)` 改大小
+（默认 8 列 × 16 行），`.categories(first, last, col)` 给类别轴。
+
+### 33.6 真 Excel 读回
+
+```text
+$ powershell -File tools/check_chart.ps1 -Path samples/written-chart.xls
+app path: C:\Program Files\Microsoft Office\Root\Office16
+sheets=1 chartsheets=0
+chartobjects=1
+chart 1: type=4 hastitle=True
+  title=[WRITER-CHART]
+  series=1
+  series 1: name=[Sales] values=[10,20,30,40,50,60]
+```
+
+六种类型都验过：`type=4`（折线）、`51`（柱形）、`57`（条形）、`5`（饼）、`1`
+（面积）、`-4120`（圆环），标题、系列名、数值全部正确。
+
+### 33.7 已知限制
+
+一张工作表**只放一张图表**。Excel 自己放两张时会把第二个框的容器拆成两条
+`MSODRAWING`，并且把「框 + `Obj`」写在第一张图表的子流之后；我们目前写成一个
+容器，第二张不会显示（Excel 不报错，只是只画第一张）。要支持多图得先弄清
+Excel 那种拆分方式。
+
+单测：`write::style_tests::{a_chart_brings_a_drawing_group_a_frame_and_its_substream,
+a_workbook_without_a_chart_has_no_drawing_group}`。
