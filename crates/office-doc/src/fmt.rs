@@ -436,6 +436,14 @@ pub struct ParaProps {
     /// `sprmPChgTabs`: the custom tab stops, in ascending order. An empty
     /// list means "the default grid only".
     pub tabs: Vec<TabStop>,
+    /// Keep all the lines of this paragraph on one page (`sprmPFKeep`,
+    /// `0x2405`).
+    pub keep_together: bool,
+    /// Keep this paragraph on the same page as the one after it
+    /// (`sprmPFKeepFollow`, `0x2406`).
+    pub keep_with_next: bool,
+    /// Start this paragraph on a new page (`sprmPFPageBreakBefore`).
+    pub page_break_before: bool,
     /// `sprmPShd` (`0xC64D`) — the paragraph's fill.
     pub shading: Option<Shading>,
     /// A table's borders, on the row-end paragraph that carries the `TAP`.
@@ -481,6 +489,15 @@ impl ParaProps {
         }
         if !other.tabs.is_empty() {
             self.tabs.clone_from(&other.tabs);
+        }
+        if other.keep_with_next {
+            self.keep_with_next = true;
+        }
+        if other.keep_together {
+            self.keep_together = true;
+        }
+        if other.page_break_before {
+            self.page_break_before = true;
         }
     }
 }
@@ -738,6 +755,14 @@ pub fn apply_char_sprms(props: &mut CharProps, grpprl: &[u8]) {
 /// Apply paragraph `sprm`s to `props`.
 pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
     walk_sprms(grpprl, |sprm, v| {
+        // The four page-flow switches. Word writes them only when they are not
+        // the default, so a missing one means "off".
+        match sprm {
+            0x2405 => props.keep_together = v.first().is_some_and(|b| *b != 0),
+            0x2406 => props.keep_with_next = v.first().is_some_and(|b| *b != 0),
+            0x2407 => props.page_break_before = v.first().is_some_and(|b| *b != 0),
+            _ => {}
+        }
         // Word sometimes declares a two-byte operand but ships one byte
         // (the `sprmPIlfo` in every list paragraph of samples/ms/lists.doc is
         // `0b 46 01`). Treating the short slice as zero keeps the reader going

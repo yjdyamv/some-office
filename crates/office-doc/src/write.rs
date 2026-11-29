@@ -266,6 +266,36 @@ pub fn numpages_field(cached: &str) -> String {
     field("NUMPAGES", cached)
 }
 
+/// A table of contents: the `TOC` field with `entries` as its cached result.
+///
+/// The field has to span paragraphs -- the switch sits in the first one and the
+/// closing `\u{15}` in the last -- so this returns the paragraphs to append.
+pub fn table_of_contents(entries: &[&str]) -> Vec<Paragraph> {
+    // `\o "1-3"` takes heading levels one to three, `\h` makes the entries into
+    // hyperlinks.
+    let switch = "TOC \\o \"1-3\" \\h";
+    let mut paragraphs = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let mut text = String::new();
+        if index == 0 {
+            text.push('\u{13}');
+            text.push(' ');
+            text.push_str(switch);
+            text.push(' ');
+            text.push('\u{14}');
+        }
+        text.push_str(entry);
+        if index + 1 == entries.len() {
+            text.push('\u{15}');
+        }
+        paragraphs.push(Paragraph::text(&text));
+    }
+    if paragraphs.is_empty() {
+        paragraphs.push(Paragraph::text("\u{13} TOC \u{14}\u{15}"));
+    }
+    paragraphs
+}
+
 /// A `HYPERLINK` field: `text` shows as a clickable link to `url` until Word
 /// refreshes it.
 ///
@@ -2097,7 +2127,13 @@ fn stsh_bytes(styles: &[StyleSpec<'_>]) -> Vec<u8> {
                 _ => 0x0D00,
             },
         };
-        push_std(&mut out, &built, &[], &[], istd);
+        // The nine heading styles carry their outline level, which is what a
+        // `TOC` field collects (`\o` looks at the level, not the style name).
+        let mut para = Vec::new();
+        if (1..=9).contains(&istd) {
+            push_sprm(&mut para, 0x2640, &[(istd - 1) as u8]); // sprmPOutLvl
+        }
+        push_std(&mut out, &built, &para, &[], istd);
     }
     // istd 13 and 14: Word writes nothing but the length there.
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -2340,6 +2376,17 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     }
     if let Some(v) = props.outline_level {
         push_sprm(&mut out, 0x2640, &[v]);
+    }
+    // The page-flow switches; Word only writes them when they are not the
+    // default, and a reader treats a missing one as off.
+    if props.keep_together {
+        push_sprm(&mut out, 0x2405, &[1]); // sprmPFKeep
+    }
+    if props.keep_with_next {
+        push_sprm(&mut out, 0x2406, &[1]); // sprmPFKeepFollow
+    }
+    if props.page_break_before {
+        push_sprm(&mut out, 0x2407, &[1]); // sprmPFPageBreakBefore
     }
     if !props.tabs.is_empty() {
         update_tabs(&mut out, &props.tabs);
@@ -3493,6 +3540,47 @@ mod tests {
         assert_eq!(end.props.cell_merge.len(), 2, "one cell fewer");
         assert_eq!(end.props.col_widths, vec![0, 2880, 4320]);
         assert_eq!(end.props.cell_merge[0], 0x0600, "no merge flag at all");
+    }
+
+    #[test]
+    fn the_page_flow_switches_round_trip() {
+        // `sprmPFKeepFollow` 0x2405, `sprmPFKeep` 0x2406,
+        // `sprmPFPageBreakBefore` 0x2407, `sprmPFWidowControl` 0x2461.
+        let flow = |props: ParaProps| {
+            vec![Paragraph {
+                runs: vec![Run {
+                    text: "kept".into(),
+                    props: CharProps::default(),
+                    picture: None,
+                }],
+                props,
+                mark: '\r',
+            }]
+        };
+        let kept = ParaProps {
+            keep_with_next: true,
+            keep_together: true,
+            page_break_before: true,
+            ..ParaProps::default()
+        };
+        let doc = crate::parse(&write_document(&flow(kept))).expect("parse back");
+        let props = doc.para_runs[0].props.clone();
+        assert!(props.keep_with_next && props.keep_together && props.page_break_before);
+        let plain = crate::parse(&write_document(&flow(ParaProps::default()))).expect("parse");
+        let props = plain.para_runs[0].props.clone();
+        assert!(!props.keep_with_next && !props.keep_together && !props.page_break_before);
+    }
+
+    #[test]
+    fn a_table_of_contents_is_a_field_with_cached_entries() {
+        let contents = table_of_contents(&["One", "Two"]);
+        assert_eq!(contents.len(), 2);
+        let doc = crate::parse(&write_document(&contents)).expect("parse");
+        assert!(doc.text.contains("TOC"));
+        assert!(doc.text.contains("1-3"));
+        assert!(doc.text.starts_with('\u{13}'), "{:?}", &doc.text[..1]);
+        assert!(doc.text.trim_end_matches(['\r', '\n']).ends_with('\u{15}'));
+        assert!(doc.text.contains("One\rTwo"));
     }
 
     #[test]

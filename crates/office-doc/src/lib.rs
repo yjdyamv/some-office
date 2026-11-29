@@ -2047,6 +2047,26 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_page_flow_switches_from_the_sample() {
+        // `samples/ms/pageflow.doc`: paragraph 2 keeps with the next one,
+        // paragraph 3 keeps its lines together, paragraph 4 breaks the page.
+        let doc = open("../../samples/ms/pageflow.doc").expect("open");
+        let flows: Vec<_> = doc
+            .para_runs
+            .iter()
+            .map(|run| {
+                (run.props.keep_with_next, run.props.keep_together, run.props.page_break_before)
+            })
+            .collect();
+        // Word keeps an extra empty paragraph after the five we filled in.
+        assert!(flows.len() >= 5, "{flows:?}");
+        assert_eq!(flows[0], (false, false, false));
+        assert_eq!(flows[1], (true, false, false));
+        assert_eq!(flows[2], (false, true, false));
+        assert_eq!(flows[3], (false, false, true));
+    }
+
+    #[test]
     fn reads_unequal_columns_from_the_sample() {
         // `samples/ms/cols-unequal.doc`: three columns of 110, 90 and 130
         // points with 18-point gaps, written as `sprmSDxaColWidth` per column

@@ -150,7 +150,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名；嵌入图表与图表工作表都能找到 |
 | `.xls` BIFF5 | ✅ 真 BIFF5 `0x0500`（微软写的 `samples/ms/excel95.xls`），`ptgRef` 的行字带相对标志、列只有 1 字节 |
 | 字符格式 | ✅ .doc CHPX：粗/斜/下划线/删除线/字号/颜色/上下标/字符间距/水平缩放/基线偏移/字距调整（doc.md §14.21） |
-| 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别（doc.md §14.20、§14.22、§14.23） |
+| 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别/分页控制（与下段同页、段中不分页、段前分页）（doc.md §14.20、§14.22、§14.23、§14.29） |
 | 样式表 | ✅ .doc STSH：`istd` → 样式名（`正文`/`Normal`/`Table Grid`…），微软与 WPS 文件都通过 |
 | 样式级格式 | ✅ .doc `STD.grupe` 的 `UPX` sprm（`正文` 的对齐/字号、`Balloon Text` 的 8pt），与直接格式正确分层 |
 | 表格 | ✅ .doc：`0x07` 单元格标记 + `sprmPFInTable`/`sprmPFTtp` + `TDefTable` 列宽 + 表格边框（`sprmTTableBorders`）与单元格底纹（`sprmTDefTableShd`）+ 纵向合并（`TCGRF`）/横向合并（每行列边界），`html` 输出 `<table>`/`<colgroup>`（doc.md §14.25） |
@@ -172,6 +172,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 字体 | ✅ 读：`Workbook::fonts` / `palette` / `font(xf)`；写：`XfSpec` 绑数字格式与字体，真 Excel 读回验证（xls.md §18） |
 | .xls 边框与对齐 | ✅ 读：`Xf` 的 `align`/`valign`/`wrap`/`indent`/`border`；写：`BoxBorder` + `BorderStyle`，真 Excel 读回验证（xls.md §19） |
 | .xls 单元格填充 | ✅ 读：`Xf::fill`（`Pattern` + 前景/背景色，含内建 56 色调色板）；写：`Fill::solid` / 图案填充，真 Excel 读回验证（xls.md §20） |
+| 目录 | ✅ .doc：`table_of_contents(&[&str])` 生成跨段落的 `TOC` 域（`\o "1-3" \h`），Word 打开后 `Fields.Update()` 即按大纲级别填入条目与页码（doc.md §14.30） |
 | 书签 | ✅ `.doc` 读：`Doc::bookmarks`（`Bookmark { name, start, end }`，`SttbfBkmk`/`PlcfBkf`/`PlcfBkl` 三个 FIB 对）；写：`Documents::bookmarks(&[BookmarkSpec])`，位置用「段落下标 + 段内字符下标」，不往正文加字符，真 Word 读回验证；文档内跳转用 `hyperlink_to(bookmark, text)`（doc.md §14.18、§14.18.1） |
 | 样式 | ✅ `.doc` 读：`Doc::styles`（`StyleDef { name, para, char }`，下标即 `istd`）；写：`Documents::styles(&[StyleSpec])`（段落样式 `StyleSpec::new`、字符样式 `StyleSpec::character`，run 用 `CharProps::style_id` 加入），调用方样式从 `istd` 15 起，前 15 槽写 Word 的内建样式，真 Word 读回样式名与属性（doc.md §14.19） |
 | .xls 批注与超链接 | ✅ 读：`Sheet::comments`（作者 + 正文，正文在 `OBJ`/`TXO` 里）与 `Sheet::hyperlinks`；写：`SheetData::with_links`（`HLINK`），真 Excel 读回验证（xls.md §21） |

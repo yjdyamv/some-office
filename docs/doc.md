@@ -2542,3 +2542,106 @@ section 2 start=4 columns=1
 
 单测：`write::tests::the_section_start_lands_in_the_section_properties`、
 `lib::tests::reads_the_section_start_from_the_samples`。
+
+### 14.29 段落的分页控制（`sprmPFKeep*` / `sprmPFPageBreakBefore`）
+
+段落对话框里「分页」那一栏的三个开关，都是 `spra` 1（`Bool8`）的 sprm，
+Word **只在不是默认值时**才写，所以读侧「没有这条 sprm」= 关：
+
+| sprm | id | 含义 |
+|---|---|---|
+| `sprmPFKeep` | `0x2405` | 段中不分页（`KeepTogether`） |
+| `sprmPFKeepFollow` | `0x2406` | 与下段同页（`KeepWithNext`） |
+| `sprmPFPageBreakBefore` | `0x2407` | 段前分页（`PageBreakBefore`） |
+
+实测（`samples/ms/pageflow.doc`，Word 2016 造：第 2 段与下段同页、第 3 段段中不分页、
+第 4 段段前分页）：PAPX 里依次出现 `05 24 01`、`06 24 01`、`07 24 01`，每条三字节。
+**这两个 sprm 的编号顺序容易记反**：`0x2405` 是 `Keep`（段中不分页）、`0x2406` 是
+`KeepFollow`（与下段同页）。第一版按猜的顺序写，真 Word 读回正好对调，才发现。
+
+```rust
+let body = vec![
+    Paragraph::text("FLOW-1 plain"),
+    Paragraph {
+        runs: vec![Run { text: "FLOW-2 keep with next".into(), props: CharProps::default(), picture: None }],
+        props: ParaProps { keep_with_next: true, ..ParaProps::default() },
+        mark: '\r',
+    },
+    Paragraph {
+        runs: vec![Run { text: "FLOW-3 keep together".into(), props: CharProps::default(), picture: None }],
+        props: ParaProps { keep_together: true, ..ParaProps::default() },
+        mark: '\r',
+    },
+];
+```
+
+真 Word 2016 读回（`tools/check_pageflow.ps1 samples/written-pageflow.doc`）：
+
+```text
+app path: C:\Program Files\Microsoft Office\Root\Office16
+paras=5
+  [FLOW-1 plain] keepNext=0 keepTogether=0 pageBreakBefore=0
+  [FLOW-2 keep with next] keepNext=-1 keepTogether=0 pageBreakBefore=0
+  [FLOW-3 keep together] keepNext=0 keepTogether=-1 pageBreakBefore=0
+  [FLOW-4 page break before] keepNext=0 keepTogether=0 pageBreakBefore=-1
+```
+
+**没有 `widow_control` 的原因**（试过、删掉了）：`sprmPFWidowControl` 是 `0x2461`，
+但 Word 2016 只会写 `0x2461 = 1`，把某一段的 `ParagraphFormat.WidowControl` 设成
+`False` 之后存盘，文件里**根本没有** `0x2461 = 0`（`samples/ms/pageflow.doc` 里四条
+`61 24 01` 全在样式区），再打开时那一段又回到「开」。也就是说 Word 不按段落保存这个
+开关的「关」状态，写出去也是白写，所以 API 不提供它。
+
+单测：`write::tests::the_page_flow_switches_round_trip`、
+`lib::tests::reads_the_page_flow_switches_from_the_sample`。
+
+### 14.30 目录（`TOC` 域）
+
+目录不是独立记录，就是**一个域**，而且这个域必须**跨段落**：开关在第一个段落里，
+收尾的 `0x15` 在最后一个段落里，中间每个条目各占一段。
+
+```text
+段 1: 0x13 ' TOC \o "1-3" \h ' 0x14 <第一个条目>
+段 2: <第二个条目>
+...
+段 n: <最后一个条目> 0x15
+```
+
+`\o "1-3"` 让 Word 收集大纲级别 1–3 的段落，`\h` 把条目做成可点的超链接。所以
+`table_of_contents()` 返回的是 `Vec<Paragraph>`，直接接在正文后面：
+
+```rust
+let styles = [StyleSpec::new("Toc Heading").para(ParaProps {
+    outline_level: Some(0),
+    ..ParaProps::default()
+})];
+let mut body = table_of_contents(&[]);          // 只要域，条目交给 Word 填
+body.push(Paragraph {
+    runs: vec![Run { text: "Chapter one".into(), props: CharProps::default(), picture: None }],
+    props: ParaProps { style_id: Some(15), ..ParaProps::default() },
+    mark: '\r',
+});
+let doc = write_document_and(&body, &Documents::new(&[], &[]).styles(&styles));
+```
+
+两个坑：
+
+1. **`\o` 看的是大纲级别，不是样式名。** 把段落套上名字叫 `Heading 1` 的自定义样式
+   并不够 —— 那条样式的 `grupe` 里必须有 `sprmPOutLvl`（`0x2640`，0 基的级别）。
+   写样式时顺手给九个内建标题槽各加一条 `sprmPOutLvl`，正是这个原因。
+2. **缓存结果不用自己写。** 我们给空条目（`table_of_contents(&[])`），Word 打开后
+   `doc.Fields.Update()`（或 `TablesOfContents.Item(1).Update()`）就按大纲级别填好
+   条目和页码；自己写死的「缓存条目」Word 会在更新时丢弃，反而看不出对错。
+
+真 Word 2016 读回（`tools/check_pageflow.ps1 samples/written-toc.doc`）：
+
+```text
+tablesOfContents=1
+  toc before update=[]
+  toc after update=[Chapter one -> 1|Chapter two -> 1|]
+  toc entries=3
+```
+
+（`->` 是把制表符换掉的结果：条目 + 制表位 + 页码。）
+
+单测：`write::tests::a_table_of_contents_is_a_field_with_cached_entries`。

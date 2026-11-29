@@ -328,7 +328,7 @@ fn main() {
         let styles = [heading, body_style];
         let body = vec![
             Paragraph {
-                props: ParaProps { style_id: Some(15), ..ParaProps::default() },
+                props: ParaProps { style_id: Some(1), ..ParaProps::default() },
                 ..Paragraph::text("STYLE-HEADING-001")
             },
             Paragraph {
@@ -423,6 +423,54 @@ fn main() {
         let doc = write_table_document("TABLE-FORMAT above", &table, "below");
         std::fs::write("samples/written-table-format.doc", &doc).unwrap();
         println!("samples/written-table-format.doc ({} bytes)", doc.len());
+    }
+
+    // Paragraphs that keep together, keep with the next one and break pages.
+    {
+        use office_doc::fmt::{CharProps, ParaProps};
+        use office_doc::write::{Paragraph, Run, write_document};
+        let para = |text: &str, props: ParaProps| Paragraph {
+            runs: vec![Run { text: text.into(), props: CharProps::default(), picture: None }],
+            props,
+            mark: '\r',
+        };
+        let body = vec![
+            para("FLOW-1 plain", ParaProps::default()),
+            para("FLOW-2 keep with next", ParaProps { keep_with_next: true, ..ParaProps::default() }),
+            para("FLOW-3 keep together", ParaProps { keep_together: true, ..ParaProps::default() }),
+            para("FLOW-4 page break before", ParaProps { page_break_before: true, ..ParaProps::default() }),
+            para("FLOW-5 plain again", ParaProps::default()),
+        ];
+        let doc = write_document(&body);
+        std::fs::write("samples/written-pageflow.doc", &doc).unwrap();
+        println!("samples/written-pageflow.doc ({} bytes)", doc.len());
+    }
+
+    // A table of contents field plus two paragraphs in a style with an outline
+    // level for Word to collect.
+    {
+        use office_doc::fmt::{CharProps, ParaProps};
+        use office_doc::write::{
+            Documents, Paragraph, Run, StyleSpec, table_of_contents, write_document_and,
+        };
+        let styles = [StyleSpec::new("Toc Heading").para(ParaProps {
+            outline_level: Some(0),
+            dya_before: Some(240),
+            ..ParaProps::default()
+        })];
+        let heading = |text: &str| Paragraph {
+            runs: vec![Run { text: text.into(), props: CharProps::default(), picture: None }],
+            props: ParaProps { style_id: Some(15), ..ParaProps::default() },
+            mark: '\r',
+        };
+        let mut body = table_of_contents(&[]);
+        body.push(heading("Chapter one"));
+        body.push(Paragraph::text("first chapter body"));
+        body.push(heading("Chapter two"));
+        body.push(Paragraph::text("second chapter body"));
+        let doc = write_document_and(&body, &Documents::new(&[], &[]).styles(&styles));
+        std::fs::write("samples/written-toc.doc", &doc).unwrap();
+        println!("samples/written-toc.doc ({} bytes)", doc.len());
     }
 
     // Three columns of unequal width.
