@@ -1886,6 +1886,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_merges_from_the_sample() {
+        // `samples/ms/table-merge.doc` merges A1:B1 across and A2:A3 down. A
+        // horizontal merge removes a cell from that row's `TDefTable` (two
+        // cells, three centres), a vertical one keeps the cell and sets
+        // `fVertMerge`/`fVertRestart` in its `TCGRF`.
+        let doc = open("../../samples/ms/table-merge.doc").expect("open");
+        let ends: Vec<_> = doc.para_runs.iter().filter(|r| r.props.ttp == Some(true)).collect();
+        assert_eq!(ends.len(), 3);
+        assert_eq!(ends[0].props.cell_merge.len(), 2, "A1:B1 merged across");
+        assert_eq!(ends[0].props.col_widths.len(), 3);
+        assert_eq!(ends[1].props.cell_merge.len(), 3);
+        assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x60, "top of A2:A3");
+        assert_eq!(ends[2].props.cell_merge[0] & 0x60, 0x20, "the cell under it");
+    }
+
+    #[test]
     fn reads_columns_from_the_sample() {
         // `sprmSCcolumns` 0x500B stores the count one less than it is,
         // `sprmSDxaColumns` 0x900C the gap and `sprmSLBetween` 0x3019 the

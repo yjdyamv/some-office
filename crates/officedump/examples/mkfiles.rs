@@ -425,6 +425,17 @@ fn main() {
         println!("samples/written-table-format.doc ({} bytes)", doc.len());
     }
 
+    // A table with one cell merged downwards.
+    {
+        use office_doc::write::{Table, write_table_document};
+        let table = Table::new(&[&["MERGED", "B1"], &["", "B2"], &["", "B3"]])
+            .borders(office_doc::TableBorders::all(office_doc::Border::single(4, (0, 0, 0xFF))))
+            .vertical_merge(0, 0, 3);
+        let doc = write_table_document("TABLE-MERGE above", &table, "below");
+        std::fs::write("samples/written-table-merge.doc", &doc).unwrap();
+        println!("samples/written-table-merge.doc ({} bytes)", doc.len());
+    }
+
     // A two-column section with a rule between the columns.
     {
         use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};

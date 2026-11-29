@@ -2358,7 +2358,7 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     }
     if props.col_widths.len() >= 2 {
         // spra 6: the operand is preceded by its own byte length.
-        let op = tdef_table(&props.col_widths);
+        let op = tdef_table(&props.col_widths, &props.cell_merge);
         out.extend_from_slice(&0xD608u16.to_le_bytes());
         out.push(op.len() as u8);
         out.extend_from_slice(&op);
@@ -2438,7 +2438,7 @@ fn brc80(border: Option<Border>) -> [u8; 4] {
 
 /// `TDefTableOperand`: a zero lead byte, `itcMac`, then `itcMac + 1` cell
 /// centres in twips followed by `itcMac` 20-byte `TC` entries.
-fn tdef_table(centres: &[i16]) -> Vec<u8> {
+fn tdef_table(centres: &[i16], merge: &[u16]) -> Vec<u8> {
     let itc = (centres.len() - 1).min(63) as u8;
     let mut out = Vec::with_capacity(2 + (itc as usize + 1) * 2 + itc as usize * 20);
     out.push(0); // undocumented lead byte, zero in every file we have seen
@@ -2446,9 +2446,23 @@ fn tdef_table(centres: &[i16]) -> Vec<u8> {
     for c in &centres[..itc as usize + 1] {
         out.extend_from_slice(&c.to_le_bytes());
     }
-    out.extend(std::iter::repeat(0u8).take(itc as usize * 20)); // plain cells
+    for i in 0..itc as usize {
+        // `TC80`: the `TCGRF` word, the cell width, then four `Brc80`.
+        let rgf = merge.get(i).copied().unwrap_or(TC_RGF_PLAIN);
+        out.extend_from_slice(&rgf.to_le_bytes());
+        let width = centres[i + 1] - centres[i];
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+    }
     out
 }
+
+/// The `TCGRF` word Word writes on an ordinary cell: two reserved bits set.
+const TC_RGF_PLAIN: u16 = 0x0600;
+/// `fVertMerge`: this cell continues the one above it.
+const TC_RGF_VERT_MERGE: u16 = 0x0020;
+/// `fVertRestart`: this cell is the top of a vertical merge.
+const TC_RGF_VERT_RESTART: u16 = 0x0040;
 
 /// A table to be written: the cells plus the column boundaries.
 ///
@@ -2465,6 +2479,8 @@ pub struct Table {
     pub borders: Option<TableBorders>,
     /// Per-cell shading, indexed by row then column.
     pub shading: Vec<Vec<Option<Shading>>>,
+    /// Vertical merges: `(row, column, rows spanned)`, from the top cell down.
+    pub merges: Vec<(usize, usize, usize)>,
 }
 
 impl Table {
@@ -2479,7 +2495,39 @@ impl Table {
             centres: (0..=columns).map(|i| (i as i16) * 1440).collect(),
             borders: None,
             shading: Vec::new(),
+            merges: Vec::new(),
         }
+    }
+
+    /// Merge `rows` cells downwards, starting at `(row, column)`.
+    ///
+    /// The cells below stay in the file — a vertically merged table still has
+    /// one paragraph per row — but they carry `fVertMerge` and hold no text.
+    pub fn vertical_merge(mut self, row: usize, column: usize, rows: usize) -> Self {
+        self.merges.push((row, column, rows.max(1)));
+        self
+    }
+
+    /// The `TCGRF` word for every cell of row `r`.
+    fn merge_words(&self, r: usize, columns: usize) -> Vec<u16> {
+        let mut words = vec![TC_RGF_PLAIN; columns];
+        for &(row, column, span) in &self.merges {
+            if column >= columns || span == 0 {
+                continue;
+            }
+            for k in 0..span {
+                let at = row + k;
+                if at != r || at >= self.rows.len() {
+                    continue;
+                }
+                words[column] = if k == 0 {
+                    TC_RGF_PLAIN | TC_RGF_VERT_MERGE | TC_RGF_VERT_RESTART
+                } else {
+                    TC_RGF_PLAIN | TC_RGF_VERT_MERGE
+                };
+            }
+        }
+        words
     }
 
     /// Draw `border` on every edge, inside ones included.
@@ -2514,6 +2562,7 @@ impl Table {
             // paragraph, in the `TAP`, so every row end repeats them.
             let mut end = Paragraph::row_end(&self.centres);
             end.props.table_borders = self.borders;
+            end.props.cell_merge = self.merge_words(r, columns);
             if let Some(line) = self.shading.get(r) {
                 if line.iter().any(Option::is_some) {
                     end.props.cell_shading = (0..columns)
@@ -3327,6 +3376,22 @@ mod tests {
         assert_eq!(ends[0].props.cell_shading[1], Shading::default());
         // The second row carries the borders but no shading of its own.
         assert!(ends[1].props.cell_shading.is_empty());
+    }
+
+    #[test]
+    fn a_vertical_merge_marks_the_cells_below() {
+        // `TCGRF` bit 5 is `fVertMerge`, bit 6 `fVertRestart`: the top cell
+        // carries both, the cells under it only the first. The cells stay in
+        // the file, one paragraph per row.
+        let table = Table::new(&[&["A", "B"], &["", "C"]]).vertical_merge(0, 0, 2);
+        let bytes = write_table_document("above", &table, "below");
+        let doc = crate::parse(&bytes).expect("parse back");
+        let ends: Vec<_> = doc.para_runs.iter().filter(|r| r.props.ttp == Some(true)).collect();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0].props.cell_merge.len(), 2);
+        assert_eq!(ends[0].props.cell_merge[0] & 0x60, 0x60, "top of the merge");
+        assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x20, "continues it");
+        assert_eq!(ends[0].props.cell_merge[1] & 0x60, 0, "the other column is plain");
     }
 
     #[test]

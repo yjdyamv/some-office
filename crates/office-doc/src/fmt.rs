@@ -436,6 +436,8 @@ pub struct ParaProps {
     pub table_borders: Option<TableBorders>,
     /// Per-cell shading in column order, on the row-end paragraph.
     pub cell_shading: Vec<Shading>,
+    /// Each cell's `TCGRF` word, from `TDefTable`: the merge flags live here.
+    pub cell_merge: Vec<u16>,
     /// `sprmPBrcTop`/`Left`/`Bottom`/`Right` (`0xC64E`..`0xC651`).
     pub borders: Borders,
 }
@@ -467,6 +469,9 @@ impl ParaProps {
         );
         if !other.borders.is_empty() {
             self.borders = other.borders;
+        }
+        if !other.cell_merge.is_empty() {
+            self.cell_merge.clone_from(&other.cell_merge);
         }
         if !other.tabs.is_empty() {
             self.tabs.clone_from(&other.tabs);
@@ -653,7 +658,8 @@ fn bit(v: &[u8]) -> Option<bool> {
 /// 70 and provides 57), so the cell count is found by trying both offsets and
 /// requiring the boundaries to be increasing:
 /// `samples/table.doc` → `itcMac = 3`, `[-108, 2732, 5573, 8414]`.
-fn tdef_table(v: &[u8]) -> Vec<i16> {
+/// The cell centres and each cell's `TCGRF` word, in one pass.
+fn tdef_cells(v: &[u8]) -> (Vec<i16>, Vec<u16>) {
     for lead in 0..2usize {
         let Some(&itc) = v.get(lead) else { continue };
         let itc = itc as usize;
@@ -668,10 +674,14 @@ fn tdef_table(v: &[u8]) -> Vec<i16> {
             .map(|k| i16::from_le_bytes([v[base + k * 2], v[base + k * 2 + 1]]))
             .collect();
         if bounds.windows(2).all(|w| w[0] <= w[1]) {
-            return bounds;
+            let cells = base + (itc + 1) * 2;
+            let rgf = (0..itc)
+                .map(|k| u16_at(v, cells + k * 20).unwrap_or(0))
+                .collect();
+            return (bounds, rgf);
         }
     }
-    Vec::new()
+    (Vec::new(), Vec::new())
 }
 
 /// Apply character `sprm`s to `props`.
@@ -742,7 +752,11 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
             0xC60D => props.tabs = read_tabs(v),
             0x2416 => props.in_table = bit(v),
             0x2417 => props.ttp = bit(v),
-            0xD608 => props.col_widths = tdef_table(v),
+            0xD608 => {
+                let (centres, rgf) = tdef_cells(v);
+                props.col_widths = centres;
+                props.cell_merge = rgf;
+            }
             0x260A => props.ilvl = v.first().copied(),
             0x460B => props.ilfo = Some(n2(v)),
             0x2640 => props.outline_level = v.first().copied(),

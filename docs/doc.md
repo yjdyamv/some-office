@@ -2333,3 +2333,60 @@ rows=2 columns=2
 
 单测：`write::tests::table_borders_and_cell_shading_round_trip`、
 `lib::tests::reads_table_borders_and_cell_shading_from_the_sample`。
+
+### 14.26 单元格合并
+
+```rust
+use office_doc::write::{Table, write_table_document};
+
+let table = Table::new(&[&["MERGED", "B1"], &["", "B2"], &["", "B3"]])
+    .vertical_merge(0, 0, 3);
+```
+
+#### 14.26.1 纵向合并：`TCGRF` 的两个位
+
+`TDefTable` 里每个 `TC80` 的头两字节是 `TCGRF`：
+
+| 位 | 名字 | 含义 |
+|---|---|---|
+| 5 | `fVertMerge` | 这个单元格接着上面那格 |
+| 6 | `fVertRestart` | 这个单元格是合并区的**顶**格 |
+| 7–8 | `vertAlign` | 顶/中/底对齐 |
+
+所以纵向合并 = 顶格写 `fVertMerge | fVertRestart`、下面的格子只写
+`fVertMerge`。**下面的格子仍然存在**（每行一个段落），只是不带文字。
+
+Word 自己写的 `samples/ms/table-merge.doc`（3×3，A2:A3 纵向合并、A1:B1 横向
+合并）实测，`TDefTable` 的 `TCGRF`：
+
+```text
+row 1: itc=2  centres=[0, 5537, 8306]  cell0 rgf=0x0600 width=5537  cell1 rgf=0x0600
+row 2: itc=3  centres=[0, 2768, 5537, 8306]  cell0 rgf=0x0660  ← fVertMerge|fVertRestart
+row 3: itc=3                                 cell0 rgf=0x0620  ← fVertMerge
+```
+
+普通单元格的基线是 **`0x0600`**（两个保留位被 Word 置 1），我们照写。
+
+#### 14.26.2 横向合并：`itc` 变小，没有标志位
+
+注意第 1 行只有 **2** 个单元格（3 个中心点），而它的 `TCGRF` 与普通格一样是
+`0x0600`——Word 97 之后的横向合并**不是**用 `fFirstMerged`/`fMerged`
+（`TCGRF` 的 bit 0/1）表示的，而是「这一行的 `itc` 少一格、留下的那格宽度变
+宽」。所以横向合并需要每行自己的列边界，`Table` 目前还不支持（所有行共用
+`centres`），只有纵向合并可用。
+
+#### 14.26.3 验证
+
+`tools/check_table_merge.ps1`（真 Word 2016）对 `samples/written-table-merge.doc`
+读回 3 行 × 2 列、4 个单元格，第一列只剩顶格：
+
+```text
+rows=3 columns=2 cells=4
+  cell r=1 c=1 text=[MERGED]
+  cell r=1 c=2 text=[B1]
+  cell r=2 c=2 text=[B2]
+  cell r=3 c=2 text=[B3]
+```
+
+单测：`write::tests::a_vertical_merge_marks_the_cells_below`、
+`lib::tests::reads_merges_from_the_sample`。
