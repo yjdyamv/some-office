@@ -77,6 +77,7 @@ commands:
   media  extract embedded images (ppt Pictures stream, doc Data stream)
   stories  .doc: split the text stream into main / footnote / header stories
   styles   .doc: print the style sheet (istd -> style name)
+  fields   .doc: every field (instruction and cached result) in the main text
   raw    dump the record/byte layout header of the main stream
   anomalies  ppt: text boxes whose style/special-info counts disagree with their text
 
@@ -101,6 +102,7 @@ fn run(
         "media" => media(&cfb, &bytes, out_dir, password),
         "stories" => stories(&cfb, &bytes, password),
         "styles" => styles(&cfb, &bytes, password),
+        "fields" => fields(&cfb, &bytes, password),
         "raw" => raw(&cfb),
         "anomalies" => anomalies(&cfb),
         other => Err(format!("unknown command {other:?}\n\n{USAGE}").into()),
@@ -699,6 +701,22 @@ fn stories(
     for (kind, text) in doc.stories() {
         println!("--- {} ({} characters) ---", kind.name(), text.chars().count());
         println!("{}", text.replace('\r', "\n").trim_end());
+    }
+    Ok(())
+}
+
+/// Every field of the main text: the instruction, then the cached result.
+fn fields(
+    cfb: &Cfb,
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if detect(cfb) != Format::Doc {
+        return Err("only .doc stores fields as text".into());
+    }
+    let doc = open_doc(bytes, password)?;
+    for field in doc.fields() {
+        println!("{:<28} {:?}", field.code, field.result);
     }
     Ok(())
 }

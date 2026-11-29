@@ -402,6 +402,20 @@ pub struct DocComment {
     pub text: String,
 }
 
+/// One field in the main text: the instruction Word runs, and the result it
+/// shows until the field is updated.
+///
+/// The two are only the characters between the field marks; a `TOC` field's
+/// result is therefore the cached entry list Word stored last time it updated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    /// The instruction, e.g. `PAGE`, `HYPERLINK "https://example.com"`,
+    /// `TOC \o "1-3" \h`.
+    pub code: String,
+    /// The text Word shows for it (empty when the file stored no result).
+    pub result: String,
+}
+
 /// One bookmark: a named character range in the main text.
 ///
 /// Bookmarks carry no characters of their own. Word keeps the start positions
@@ -1672,6 +1686,78 @@ impl Doc {
             i = j + 1;
         }
         out
+    }
+
+    /// Every field in the main text, in document order.
+    ///
+    /// A field is bracketed by three marks: `0x13` opens it, `0x14` separates
+    /// the instruction from the result, `0x15` closes it. Fields nest (a `TOC`
+    /// entry is a `HYPERLINK` inside the `TOC` result), so this walks with a
+    /// stack; a nested field's result also becomes part of the text of the field
+    /// that contains it, which is what Word shows.
+    pub fn fields(&self) -> Vec<Field> {
+        let text: Vec<char> = self.story(Story::Main).chars().collect();
+        // (start position, code, result, past the separator?)
+        let mut stack: Vec<(usize, String, String, bool)> = Vec::new();
+        let mut out: Vec<(usize, Field)> = Vec::new();
+        // Every enclosing field that is still reading its instruction also sees
+        // the nested field's own characters — marks included — so the outer
+        // instruction comes back exactly as written.
+        fn spill(stack: &mut [(usize, String, String, bool)], ch: char, skip_last: bool) {
+            let len = stack.len() - usize::from(skip_last);
+            for frame in stack.iter_mut().take(len) {
+                if !frame.3 {
+                    frame.1.push(ch);
+                }
+            }
+        }
+        for (pos, &ch) in text.iter().enumerate() {
+            match ch {
+                '\u{13}' => {
+                    spill(&mut stack, ch, false);
+                    stack.push((pos, String::new(), String::new(), false));
+                }
+                '\u{14}' => {
+                    spill(&mut stack, ch, true);
+                    if let Some(top) = stack.last_mut() {
+                        top.3 = true;
+                    }
+                }
+                '\u{15}' => {
+                    spill(&mut stack, ch, true);
+                    if let Some((start, code, result, _)) = stack.pop() {
+                        let field = Field {
+                            code: code.trim().to_string(),
+                            result: result.trim_end().to_string(),
+                        };
+                        if let Some(parent) = stack.last_mut() {
+                            if parent.3 {
+                                parent.2.push_str(&field.result);
+                            }
+                        }
+                        out.push((start, field));
+                    }
+                }
+                _ => {
+                    // The innermost field takes the character; every enclosing
+                    // field still reading its instruction sees it verbatim.
+                    let last = stack.len().saturating_sub(1);
+                    for (i, frame) in stack.iter_mut().enumerate() {
+                        if i == last {
+                            if frame.3 {
+                                frame.2.push(ch);
+                            } else {
+                                frame.1.push(ch);
+                            }
+                        } else if !frame.3 {
+                            frame.1.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|(start, _)| *start);
+        out.into_iter().map(|(_, field)| field).collect()
     }
 
     /// Every non-empty story, main text included.

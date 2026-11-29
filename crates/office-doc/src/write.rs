@@ -3343,6 +3343,36 @@ mod tests {
     }
 
     #[test]
+    fn every_field_is_read_back_with_its_cached_result() {
+        // A plain field, a hyperlink, and a nested one: the `IF` result contains
+        // a `PAGE` field, which Word shows as the page number.
+        let nested = "\u{13} IF \u{13} PAGE \u{14}7\u{15} > 5 \u{14}yes\u{15}";
+        let paragraphs = [
+            Paragraph::text(format!("start {}", page_field("3"))),
+            Paragraph::text(hyperlink("https://example.com/x", "the site")),
+            Paragraph::text(nested),
+        ];
+        let doc = crate::parse(&write_document(&paragraphs)).unwrap();
+        let fields = doc.fields();
+        let codes: Vec<&str> = fields.iter().map(|f| f.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            [
+                "PAGE",
+                "HYPERLINK \"https://example.com/x\"",
+                "IF \u{13} PAGE \u{14}7\u{15} > 5",
+                "PAGE",
+            ]
+        );
+        assert_eq!(fields[0].result, "3");
+        assert_eq!(fields[1].result, "the site");
+        // The `IF` shows only "yes": the nested `PAGE` and the comparison are
+        // part of its instruction, not of the result Word displays.
+        assert_eq!(fields[2].result, "yes");
+        assert_eq!(fields[3].result, "7");
+    }
+
+    #[test]
     fn a_hyperlink_is_a_field_with_a_url() {
         let text = hyperlink("https://example.com/page", "click me");
         assert_eq!(text, "\u{13} HYPERLINK \"https://example.com/page\" \u{14}click me\u{15}");

@@ -101,7 +101,7 @@ fn read_any(path: &str) -> Result<String, Box<dyn std::error::Error>> {
 | 最坑的地方 | fc 的 bit30 与 `/2` | SST 两个计数器是 **4 字节** | 必须走 Current User 才能拿到当前页 |
 | 增量保存 | 无（整份重写） | 无 | **有**，所以有 persist 目录 |
 | 格式 | CHPX/PAPX 格式页 + sprm | XF + FORMAT 格式串 | Escher 属性表 |
-| 公式 | 域代码（未解析） | RPN token 流（已反编译） | 无 |
+| 公式 | 域代码（`Doc::fields()` 已解析出指令与缓存结果，不求值） | RPN token 流（已反编译） | 无 |
 | 图表 | 无此概念 | Chart Sheet Substream（已解析类型/标题） | 无此概念 |
 | 图片 | `Data` 流（sprmCPicLocation） | 未提取 | `Pictures` 流 + pib |
 
@@ -161,6 +161,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 脚注尾注 | ✅ .doc 读：`Doc::footnote_slots` / `footnote_text_slots` / `endnote_slots` / `endnote_text_slots`（`PlcffndRef`/`PlcffndTxt`，尾注在 FIB 第 46/47 对的 `PlcfendRef`/`PlcfendTxt`）；写：`write_document_with_footnotes` + `Documents::notes` / `.endnotes`（`FOOTNOTE_MARK` 即 `U+0002`，`ENDNOTE_MARK` 即 `U+0005`，落笔时改写成 `U+0002`），脚注可自定义标记（`Documents::note_marks`，读侧 `Doc::footnote_marks()`），真 Word 读回验证（doc.md §14.8、§14.8.1、§14.9） |
 | 列表 | ✅ .doc 读：`Doc::lists` / `Doc::list_overrides`，`paragraphs_rich()` 每段的 `fmt::Paragraph::list`（`ListKind`/`level`/模板/起始号）；写：`Documents::lists(&[ListSpec])` + 段落的 `ParaProps { ilfo, ilvl }`（`PlfLst`/`PlfLfo`），真 Word 读回验证（doc.md §14.15） |
 | 超链接 | ✅ .doc 读：`Doc::hyperlinks()`（`HYPERLINK` 域）；写：`hyperlink(url, text)`，Word 打开即成可点链接（doc.md §14.14）；.xls 见 `Sheet::hyperlinks` / `SheetData::with_links` |
+| `.doc` 域 | ✅ 读：`Doc::fields()` 列全部域（指令 + 缓存结果，含嵌套 `IF { PAGE }`、`TOC`、`SEQ`），`officedump fields`（doc.md §14.14.1）；写：`field(code, cached)` 手写任意域 |
 | 文档属性 | ✅ 三种格式共用 `office-oleps`：写 `Documents::summary(Summary)` / `.doc_summary(DocSummary)`、`write_workbook_with`、`write_presentation_with`，读 `Doc::summary` / `Workbook::summary` / `Presentation::summary`（`SummaryInformation` / `DocumentSummaryInformation` 两条流：标题、作者、关键字、模板、修订号、公司、经理、时间、页数/字数；真 Word / Excel / PowerPoint 另存后全部保留，doc.md §14.17、xls.md §28、ppt.md §9.27） |
 | 批注 | ✅ .doc 读：`Doc::comments`（`DocComment { anchor, initials, text }`，`PlcfandRef`/`PlcfandTxt` + `ATRDPre10` + `GrpXstAtnOwners`）；写：`Documents::comments(&[CommentSpec])`，正文用 `COMMENT_MARK`（`U+0006`）标锚点，真 Word 读回验证（doc.md §14.16）；.xls 见 `Sheet::comments`（只读） |
 | 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对）；写：`SlideSpec::with_notes` 生成 `Notes` 页，真 PowerPoint 读回验证（ppt.md §9.25） |

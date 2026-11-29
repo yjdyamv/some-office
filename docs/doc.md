@@ -1349,6 +1349,28 @@ Word 自己写的样本（`samples/ms/hyperlink.doc`，用 `Hyperlinks.Add` 造�
 `tests::reads_hyperlinks_as_fields`、`tests::reads_a_word_hyperlink_field_from_the_sample`。
 注意与 `.xls` 的区别：那边一个链接是一条 `HLINK` 记录（xls.md §21），这里是域。
 
+### 14.14.1 读任意域
+
+`Doc::fields() -> Vec<Field>` 列正文里的**每一个**域，不只是超链接：
+
+```rust
+pub struct Field { pub code: String, pub result: String }
+```
+
+`code` 是指令（分隔符前的文字，去首尾空白），`result` 是分隔符与 `0x15` 之间 Word
+缓存的结果。目录（`TOC`）、题注（`SEQ`）、交叉引用（`REF`）、条件域（`IF`）都从这里
+读得到；`officedump fields <file>` 每次打印一行。
+
+域可以套域，`IF` 的指令里常嵌一个 `PAGE`。解析用栈：`0x13` 压栈、`0x14` 把栈顶切成
+「已过分隔符」、`0x15` 弹栈产出一条。两条传播规则让结果与 Word 的显示一致：
+
+- 嵌套域在**外层的结果区**里时，它的结果也并进外层结果（外层显示的就是它）；
+- 嵌套域在**外层的指令区**里时，它的原文（含 `0x13`/`0x14`/`0x15`）也并进外层指令，
+  所以外层 `code` 与文件里写的完全一样。
+
+单测 `write::tests::every_field_is_read_back_with_its_cached_result` 把三条规则一起
+钉住（普通域、超链接、嵌套 `IF { PAGE }`）。
+
 ### 14.15 写列表（项目符号与编号）
 
 列表分两层存：**定义**（每个图标长什么样）和**归属**（哪个段落属于哪个列表的哪一级）。
