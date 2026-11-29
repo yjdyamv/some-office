@@ -2279,12 +2279,40 @@ chart 1: type=4 hastitle=True
 六种类型都验过：`type=4`（折线）、`51`（柱形）、`57`（条形）、`5`（饼）、`1`
 （面积）、`-4120`（圆环），标题、系列名、数值全部正确。
 
-### 33.7 已知限制
+### 33.7 一张工作表放多张图表
 
-一张工作表**只放一张图表**。Excel 自己放两张时会把第二个框的容器拆成两条
-`MSODRAWING`，并且把「框 + `Obj`」写在第一张图表的子流之后；我们目前写成一个
-容器，第二张不会显示（Excel 不报错，只是只画第一张）。要支持多图得先弄清
-Excel 那种拆分方式。
+Excel 不会把所有框塞进同一条 `MSODRAWING`。它的排法是：
+
+```text
+00EC(192)   group + 第一个框，但 F002/F003 的长度按「所有框」声明
+005D        Obj 1
+0809 dt=20  图表 1 的子流 … EOF
+00EC(112)   第二个框（单独一条记录）
+005D        Obj 2
+0809 dt=20  图表 2 的子流 … EOF
+023E … 000A 工作表的收尾（WINDOW2、SELECTION、EOF），只在最后出现一次
+```
+
+关键在于第一条容器**声明**的长度（`F002 = 24 + 48 + 112×n`）比它实际带的
+字节多：多出来的部分就是后面的框。写成一个容器时 Excel 不报错，但只画第一
+张图；把每个框都塞进第一个容器、长度又不留余量，则直接判文件损坏。
+
+还有一处容易踩：模板子流的 `EOF` **之后**还跟着工作表的收尾记录
+（`WINDOW2`/`SELECTION`/`EOF`）。一张图时它正好收尾，两张图时它会把第二
+个框和图表挡在外面，所以要按 `EOF` 把模板切成两段：前段属于图表，后段等所
+有图表写完再补一次。
+
+真 Excel 读回两张（折线 + 柱形，同一份数据）：
+
+```text
+chartobjects=2
+chart 1: type=4 hastitle=True
+  title=[WRITER-CHART]
+  series 1: name=[Sales] values=[10,20,30,40,50,60]
+chart 2: type=51 hastitle=True
+  title=[WRITER-SECOND]
+  series 1: name=[Sales] values=[10,20,30,40,50,60]
+```
 
 单测：`write::style_tests::{a_chart_brings_a_drawing_group_a_frame_and_its_substream,
-a_workbook_without_a_chart_has_no_drawing_group}`。
+two_charts_get_two_frames_and_two_substreams, a_workbook_without_a_chart_has_no_drawing_group}`。

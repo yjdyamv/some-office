@@ -2100,6 +2100,14 @@ fn comment_note(spec: &CommentSpec<'_>, id: u16) -> Vec<u8> {
 
 /// One Escher record: a `ver|instance` word, the type, a 32-bit length, then the
 /// body.
+/// A record whose declared length is not `body.len()` — Excel sizes a
+/// container by every frame it holds, even the ones written later.
+fn escher_with_len(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, len: u32) {
+    out.extend_from_slice(&(((inst & 0x0FFF) << 4) | u16::from(ver & 0x0F)).to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
+}
+
 fn escher(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, body: &[u8]) {
     out.extend_from_slice(&(((inst & 0x0FFF) << 4) | u16::from(ver & 0x0F)).to_le_bytes());
     out.extend_from_slice(&kind.to_le_bytes());
@@ -2325,13 +2333,17 @@ fn chart_link(id: u8, range: (u16, u16, u16, u16)) -> Vec<u8> {
 }
 
 /// Patch a chart template: the point count, the two cell links and the texts.
-fn patched_chart(spec: &ChartSpec<'_>) -> Vec<u8> {
+/// The chart substream with the spec's numbers patched in, plus whatever the
+/// template carries after the substream's `EOF` — the records a charted sheet
+/// ends with.
+fn patched_chart(spec: &ChartSpec<'_>) -> (Vec<u8>, Option<Vec<u8>>) {
     let template = chart_template(spec.kind);
     let count = spec.values.1.saturating_sub(spec.values.0) + 1;
     let mut out = Vec::with_capacity(template.len() + 16);
     let mut at = 0usize;
     let mut texts = 0usize;
-    while at + 4 <= template.len() {
+    let mut tail = None;
+    while at + 4 <= template.len() && tail.is_none() {
         let kind = u16::from_le_bytes([template[at], template[at + 1]]);
         let len = u16::from_le_bytes([template[at + 2], template[at + 3]]) as usize;
         let end = (at + 4 + len).min(template.len());
@@ -2360,8 +2372,11 @@ fn patched_chart(spec: &ChartSpec<'_>) -> Vec<u8> {
         }
         rec(&mut out, kind, &body);
         at += 4 + len;
+        if kind == REC_EOF {
+            tail = Some(template[at..].to_vec());
+        }
     }
-    out
+    (out, tail)
 }
 
 /// A record sequence's spans: `(kind, body start, body length)`.
@@ -2398,7 +2413,7 @@ fn chart_frame(spec: &ChartSpec<'_>, index: usize) -> Vec<u8> {
         body[start + 4..start + 8]
             .copy_from_slice(&(0x0401 + 2 * index as u32).to_le_bytes());
     }
-    for (n, spid) in [(0u32, 0x0400 + 2 * index as u32), (1, 0x0401 + 2 * index as u32)] {
+    for (n, spid) in [(0u32, 0x0400), (1, 0x0401 + index as u32)] {
         let mut at = 0usize;
         let mut seen = 0;
         while at + 8 <= body.len() {
@@ -2476,55 +2491,77 @@ fn chart_obj(id: u16) -> Vec<u8> {
 /// One frame and the `Obj` that names it, then the chart's own substream: the
 /// sheet ends there, and the chart's `EOF` closes the pair.
 fn write_charts(out: &mut Vec<u8>, charts: &[ChartSpec<'_>]) {
+    // Excel spreads a sheet's frames over several `MSODRAWING` records: the
+    // first one holds the group shape and the first frame but *declares* the
+    // length of every frame, then each further frame gets a record of its own.
+    // Writing them all in one record makes Excel show just the first chart,
+    // which is how this was found (`docs/xls.md` §33.7).
+    rec(out, REC_MSODRAWING, &chart_frames(charts));
+    let mut tail: Option<Vec<u8>> = None;
     for (i, spec) in charts.iter().enumerate() {
-        // Frames merge into one container, exactly as comments do; Excel keeps
-        // every shape of a sheet together.
-        if i == 0 {
-            rec(out, REC_MSODRAWING, &chart_frames(charts));
+        if i > 0 {
+            rec(out, REC_MSODRAWING, &frame_record(spec, i));
         }
         out.extend_from_slice(&chart_obj(i as u16 + 1));
-        out.extend_from_slice(&patched_chart(spec));
+        let (head, sheet_tail) = patched_chart(spec);
+        out.extend_from_slice(&head);
+        tail = sheet_tail;
+    }
+    // The template also carries the records a charted sheet ends with
+    // (`WINDOW2`, `SELECTION`, `EOF`); they belong after the last chart, not
+    // after every one of them.
+    if let Some(tail) = tail {
+        out.extend_from_slice(&tail);
     }
 }
 
-/// One `DgContainer` holding the group shape and one frame per chart.
+/// The `DgContainer` of a charted sheet: the group shape plus the first frame,
+/// sized as if every frame followed.
 fn chart_frames(charts: &[ChartSpec<'_>]) -> Vec<u8> {
     let template = include_bytes!("../templates/chart-frame.bin");
     let (dg_start, dg_len) = escher_find(template, 0xF002).expect("container");
     let container = &template[dg_start..dg_start + dg_len];
     let (spgr_start, spgr_len) = escher_find(container, 0xF003).expect("group");
     let group = &container[spgr_start..spgr_start + spgr_len];
-    let children: Vec<(usize, usize)> = escher_records(group)
+    let root = escher_records(group)
         .into_iter()
-        .filter(|r| r.0 == 0xF004)
-        .map(|(_, start, len)| (start, len))
-        .collect();
-    let root = &group[children[0].0..children[0].0 + children[0].1];
-    let mut shapes = Vec::new();
-    escher(&mut shapes, 0xF004, 0x0F, 0, root);
-    for (i, spec) in charts.iter().enumerate() {
-        let full = chart_frame(spec, i);
-        let (dg_body, dg_body_len) = escher_find(&full, 0xF002).expect("container");
-        let container = &full[dg_body..dg_body + dg_body_len];
-        let (start, len) = escher_find(container, 0xF003).expect("group");
-        let inner = &container[start..start + len];
-        let (frame_start, frame_len) = escher_records(inner)
-            .into_iter()
-            .filter(|r| r.0 == 0xF004)
-            .nth(1)
-            .map(|(_, s, l)| (s, l))
-            .expect("frame");
-        shapes.extend_from_slice(&inner[frame_start - 8..frame_start + frame_len]);
-    }
+        .find(|r| r.0 == 0xF004)
+        .map(|(_, start, len)| &group[start - 8..start + len])
+        .expect("group shape");
+    let first = frame_record(&charts[0], 0);
     let mut fdg = Vec::new();
     fdg.extend_from_slice(&((charts.len() as u32 + 1).to_le_bytes()));
     fdg.extend_from_slice(&((0x0400 + 2 * charts.len() as u32).to_le_bytes()));
+
+    // The lengths count every frame; only the first one is in this record.
+    let shapes_len = root.len() + first.len() * charts.len();
     let mut body = Vec::new();
     escher(&mut body, 0xF008, 0x00, 0x01, &fdg);
-    escher(&mut body, 0xF003, 0x0F, 0x00, &shapes);
+    escher_with_len(&mut body, 0xF003, 0x0F, 0x00, shapes_len as u32);
+    body.extend_from_slice(root);
+    body.extend_from_slice(&first);
+    // `F002` counts the `F008` record (16 bytes), the `F003` header and every
+    // frame, including the ones later records carry.
     let mut out = Vec::new();
-    escher(&mut out, 0xF002, 0x0F, 0x00, &body);
+    escher_with_len(&mut out, 0xF002, 0x0F, 0x00, (24 + shapes_len) as u32);
+    out.extend_from_slice(&body);
     out
+}
+
+/// One `SpContainer` (frame) record, `spid` numbered for its chart.
+fn frame_record(spec: &ChartSpec<'_>, index: usize) -> Vec<u8> {
+    let full = chart_frame(spec, index);
+    let (dg_body, dg_body_len) = escher_find(&full, 0xF002).expect("container");
+    let container = &full[dg_body..dg_body + dg_body_len];
+    let (start, len) = escher_find(container, 0xF003).expect("group");
+    let inner = &container[start..start + len];
+    let (frame_start, frame_len) = escher_records(inner)
+        .into_iter()
+        .filter(|r| r.0 == 0xF004)
+        .nth(1)
+        .map(|(_, s, l)| (s, l))
+        .expect("frame");
+    inner[frame_start - 8..frame_start + frame_len].to_vec()
 }
 
 /// `Dv`: the option word, four strings, two bounds and one range.
@@ -3392,6 +3429,66 @@ here");
         assert!(fonts >= 24, "only {fonts} fonts");
         let wb = crate::parse(&bytes).expect("parse back");
         assert_eq!(wb.sheets[0].cells.len(), 3);
+    }
+
+    /// Excel spreads a sheet's frames over several `MSODRAWING` records: the
+    /// first one declares every frame's length, then each further frame gets a
+    /// record of its own between the charts. Writing them in one record made
+    /// Excel draw only the first chart (`docs/xls.md` §33.6).
+    #[test]
+    fn two_charts_get_two_frames_and_two_substreams() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let charts = [
+            ChartSpec::new(ChartKind::Line, (0, 0, 0, 0), (2, 0)).title("FIRST"),
+            ChartSpec::new(ChartKind::Pie, (0, 0, 0, 0), (2, 4)).title("SECOND"),
+        ];
+        let bytes =
+            write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let stream = office_cfb::Cfb::parse(bytes.clone())
+            .unwrap()
+            .stream("Workbook")
+            .unwrap()
+            .to_vec();
+        let records: Vec<(usize, u16, usize)> = {
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at + 4 <= stream.len() {
+                let kind = u16::from_le_bytes([stream[at], stream[at + 1]]);
+                let len = u16::from_le_bytes([stream[at + 2], stream[at + 3]]) as usize;
+                out.push((at, kind, len));
+                at += 4 + len;
+            }
+            out
+        };
+        let drawings: Vec<_> = records.iter().filter(|r| r.1 == 0x00EC).collect();
+        // Two sheet drawings (one frame each) plus one inside each chart, in
+        // the order Excel writes them: group+frame, chart 1's own drawing,
+        // the second frame, chart 2's own drawing.
+        assert_eq!(
+            drawings.iter().map(|d| d.2).collect::<Vec<_>>(),
+            vec![192, 80, 112, 80],
+            "{drawings:?}"
+        );
+        // Both frames are declared by the first container: 24 + 48 + 112 * 2.
+        let body = &stream[drawings[0].0 + 4..drawings[0].0 + 12];
+        let declared = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+        assert_eq!(declared, 24 + 48 + 112 * 2);
+        // Two chart substreams and two objects.
+        let charts = records
+            .iter()
+            .filter(|r| r.1 == 0x0809 && stream[r.0 + 6] == 0x20)
+            .count();
+        assert_eq!(charts, 2);
+        assert_eq!(records.iter().filter(|r| r.1 == 0x005D).count(), 2);
+        // The sheet's `WINDOW2` and `EOF` trail the last chart, once.
+        let last_chart = records
+            .iter()
+            .rposition(|r| r.1 == 0x0809 && stream[r.0 + 6] == 0x20)
+            .unwrap();
+        let after: Vec<u16> = records[last_chart..].iter().map(|r| r.1).collect();
+        assert_eq!(after.iter().filter(|k| **k == 0x000A).count(), 2, "{after:?}");
+        let wb = crate::parse(&bytes).expect("parse back");
+        assert_eq!(wb.sheets[0].cells.len(), 1);
     }
 
     #[test]

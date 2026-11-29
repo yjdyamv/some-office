@@ -1046,6 +1046,9 @@ line two").author("amy"),
             ChartSpec::new(ChartKind::Line, (1, 6, 1, 1), (8, 0))
                 .title("WRITER-CHART")
                 .series("Sales"),
+            ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (8, 6))
+                .title("WRITER-SECOND")
+                .series("Sales"),
         ];
         let sheet = SheetData::new("Chart", &cells).with_charts(&charts);
         let xls = office_xls::write::write_workbook(&[sheet]);
