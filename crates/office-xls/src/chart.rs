@@ -13,7 +13,7 @@
 //! | `Area` | `0x101A` | area chart |
 //! | `SeriesText` | `0x100D` | one text: chart title / axis title / series name |
 //! | title frame | `0x104F` | precedes the chart title's `SeriesText` |
-//! | text descriptor | `0x1051` | precedes every `SeriesText`; longer than 8 bytes ⇒ series |
+//! | text descriptor | `0x1051` | precedes every `SeriesText` |
 
 use crate::{Record, REC_EOF};
 use office_enc::{decode_cp1252, decode_utf16le};
@@ -129,8 +129,11 @@ fn text(payload: &[u8]) -> Option<String> {
 ///   sit deeper (inside the axis sub-block). The title frame record `0x104F`
 ///   appears before *every* text object, including empty ones, so its presence
 ///   alone says nothing.
-/// * the `0x1051` descriptor's length separates series names from titles: a
-///   series descriptor is longer than 8 bytes.
+/// * a **text frame** (`0x104F`) separates series names from titles: the title
+///   and the axis titles are drawn objects and come with a frame, a series name
+///   does not. (An earlier rule compared the preceding `0x1051`'s length, which
+///   works on some donors and fails on others — our own writer's output was read
+///   back with the series name as the title.)
 ///
 /// The kind is decided at the end by priority, because a scatter chart also
 /// carries a `Bar` record (it inherits the bar-like grouping): `Scatter` >
@@ -141,7 +144,7 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
         ..Chart::default()
     };
     let mut depth = 0usize;
-    let mut desc_len = 0usize;
+    let mut framed = false;
     let mut bar_transpose = None;
     let (mut line, mut pie, mut donut, mut scatter, mut area) = (false, false, false, false, false);
     for rec in &recs[start..] {
@@ -149,10 +152,10 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
             REC_EOF => break,
             REC_BEGIN => depth += 1,
             REC_END => depth = depth.saturating_sub(1),
-            REC_TEXT_DESC => desc_len = rec.data.len(),
+            REC_TITLE_FRAME => framed = true,
             REC_SERIES_TEXT => {
                 let Some(s) = text(rec.data) else { continue };
-                if desc_len > 8 {
+                if !std::mem::take(&mut framed) {
                     chart.series.push(s);
                 } else if depth <= 2 {
                     chart.title.get_or_insert(s);

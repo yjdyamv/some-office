@@ -2314,5 +2314,17 @@ chart 2: type=51 hastitle=True
   series 1: name=[Sales] values=[10,20,30,40,50,60]
 ```
 
+### 33.8 读侧怎么区分标题和系列名
+
+`0x100D`（`SeriesText`）既可能是图表标题、轴标题，也可能是系列名。原先按
+「前一条 `0x1051` 的长度 > 8 就是系列名」判断，这在 Excel 样本上成立、在我
+们自己写出的文件上却反了（系列名 8 字节）——于是 `WRITER-CHART` 读成了
+`Sales`。
+
+可用的判据是**文本框**：标题与轴标题是绘图对象，前面有一条 `0x104F`；系列
+名没有。所以「`100D` 之前最近一条 `104F`」就是标题/轴标题，否则是系列名；
+标题再按 `Begin`/`End` 深度与轴标题分开。
+
 单测：`write::style_tests::{a_chart_brings_a_drawing_group_a_frame_and_its_substream,
-two_charts_get_two_frames_and_two_substreams, a_workbook_without_a_chart_has_no_drawing_group}`。
+two_charts_get_two_frames_and_two_substreams, a_workbook_without_a_chart_has_no_drawing_group}`、
+`lib::tests::reads_two_charts_from_the_written_sample`。

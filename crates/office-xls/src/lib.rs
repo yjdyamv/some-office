@@ -3696,8 +3696,23 @@ mod tests {
         assert_eq!(sheet.hyperlinks[1].text, "mail us");
     }
 
+    /// Two charts on one sheet: the writer's own output must read back with
+    /// both titles, and a series name must not be mistaken for a title (the
+    /// text frame `0x104F` is what tells them apart, §33).
     #[test]
-    fn reads_comments_from_the_excel_sample() {
+    fn reads_two_charts_from_the_written_sample() {
+        let Some(wb) = sample_file("written-chart.xls") else { return };
+        assert_eq!(wb.charts.len(), 2, "{:?}", wb.charts);
+        assert_eq!(wb.charts[0].kind, Some(chart::ChartKind::Line));
+        assert_eq!(wb.charts[0].title.as_deref(), Some("WRITER-CHART"));
+        assert_eq!(wb.charts[0].series, ["Sales"]);
+        assert_eq!(wb.charts[1].kind, Some(chart::ChartKind::Column));
+        assert_eq!(wb.charts[1].title.as_deref(), Some("WRITER-SECOND"));
+        assert_eq!(wb.charts[1].series, ["Sales"]);
+    }
+
+#[test]
+        fn reads_comments_from_the_excel_sample() {
         // `samples/ms/xlsnote.xls`: Excel 2016, two notes with two lines of text
         // in the second (docs/xls.md §32).
         let Some(wb) = sample_file("ms/xlsnote.xls") else { return };
