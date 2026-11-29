@@ -2369,11 +2369,16 @@ row 3: itc=3                                 cell0 rgf=0x0620  ← fVertMerge
 
 #### 14.26.2 横向合并：`itc` 变小，没有标志位
 
-注意第 1 行只有 **2** 个单元格（3 个中心点），而它的 `TCGRF` 与普通格一样是
-`0x0600`——Word 97 之后的横向合并**不是**用 `fFirstMerged`/`fMerged`
-（`TCGRF` 的 bit 0/1）表示的，而是「这一行的 `itc` 少一格、留下的那格宽度变
-宽」。所以横向合并需要每行自己的列边界，`Table` 目前还不支持（所有行共用
-`centres`），只有纵向合并可用。
+```rust
+let table = Table::new(&[&["SPAN", "", "C1"], &["A2", "B2", "C2"]])
+    .horizontal_merge(0, 0, 2);
+```
+
+注意上面实测里第 1 行只有 **2** 个单元格（3 个中心点），而它的 `TCGRF` 与普通
+格一样是 `0x0600`——Word 97 之后的横向合并**不是**用 `fFirstMerged`/`fMerged`
+（`TCGRF` 的 bit 0/1）表示的，而是「这一行的 `itc` 少一格、被合并的那格宽度变
+宽」。所以每行有自己的列边界：`Table::horizontal_merge` 把该行被覆盖的边界
+去掉，被覆盖的单元格文字要留空（Word 只显示第一个格的文字）。
 
 #### 14.26.3 验证
 
@@ -2388,5 +2393,19 @@ rows=3 columns=2 cells=4
   cell r=3 c=2 text=[B3]
 ```
 
+横向合并的 `tools/check_table_merge.ps1`（`samples/written-table-span.doc`，
+3 列 × 2 行、第一行合并两格）：
+
+```text
+rows=2 columns=3 cells=5
+  cell r=1 c=1 text=[SPAN]
+  cell r=1 c=2 text=[C1]
+  cell r=2 c=1 text=[A2]
+  ...
+```
+
+（`5` = 第一行 2 格 + 第二行 3 格；Word 自己的合并样本也是这么数。）
+
 单测：`write::tests::a_vertical_merge_marks_the_cells_below`、
+`write::tests::a_horizontal_merge_drops_a_boundary`、
 `lib::tests::reads_merges_from_the_sample`。

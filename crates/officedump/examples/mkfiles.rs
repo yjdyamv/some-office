@@ -425,6 +425,17 @@ fn main() {
         println!("samples/written-table-format.doc ({} bytes)", doc.len());
     }
 
+    // A table with two cells merged across.
+    {
+        use office_doc::write::{Table, write_table_document};
+        let table = Table::new(&[&["SPAN", "", "C1"], &["A2", "B2", "C2"]])
+            .borders(office_doc::TableBorders::all(office_doc::Border::single(4, (0, 0, 0xFF))))
+            .horizontal_merge(0, 0, 2);
+        let doc = write_table_document("TABLE-SPAN above", &table, "below");
+        std::fs::write("samples/written-table-span.doc", &doc).unwrap();
+        println!("samples/written-table-span.doc ({} bytes)", doc.len());
+    }
+
     // A table with one cell merged downwards.
     {
         use office_doc::write::{Table, write_table_document};

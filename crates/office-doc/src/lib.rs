@@ -1895,7 +1895,9 @@ mod tests {
         let ends: Vec<_> = doc.para_runs.iter().filter(|r| r.props.ttp == Some(true)).collect();
         assert_eq!(ends.len(), 3);
         assert_eq!(ends[0].props.cell_merge.len(), 2, "A1:B1 merged across");
-        assert_eq!(ends[0].props.col_widths.len(), 3);
+        // The boundary between the two merged cells is gone, and the first
+        // cell now spans both widths.
+        assert_eq!(ends[0].props.col_widths, vec![0, 5537, 8306]);
         assert_eq!(ends[1].props.cell_merge.len(), 3);
         assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x60, "top of A2:A3");
         assert_eq!(ends[2].props.cell_merge[0] & 0x60, 0x20, "the cell under it");

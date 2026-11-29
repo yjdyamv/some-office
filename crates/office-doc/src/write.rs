@@ -2481,6 +2481,8 @@ pub struct Table {
     pub shading: Vec<Vec<Option<Shading>>>,
     /// Vertical merges: `(row, column, rows spanned)`, from the top cell down.
     pub merges: Vec<(usize, usize, usize)>,
+    /// Horizontal merges: `(row, column, columns spanned)`, from the left cell.
+    pub spans: Vec<(usize, usize, usize)>,
 }
 
 impl Table {
@@ -2496,7 +2498,17 @@ impl Table {
             borders: None,
             shading: Vec::new(),
             merges: Vec::new(),
+            spans: Vec::new(),
         }
+    }
+
+    /// Merge `columns` cells across, starting at `(row, column)`.
+    ///
+    /// Word drops the cell boundaries inside the span and widens the first
+    /// cell; the cells the span covers must be empty.
+    pub fn horizontal_merge(mut self, row: usize, column: usize, columns: usize) -> Self {
+        self.spans.push((row, column, columns.max(1)));
+        self
     }
 
     /// Merge `rows` cells downwards, starting at `(row, column)`.
@@ -2508,19 +2520,18 @@ impl Table {
         self
     }
 
-    /// The `TCGRF` word for every cell of row `r`.
-    fn merge_words(&self, r: usize, columns: usize) -> Vec<u16> {
-        let mut words = vec![TC_RGF_PLAIN; columns];
+    /// The `TCGRF` word for every cell of row `r`, in the row's own cell order.
+    fn merge_words(&self, r: usize, columns: &[usize]) -> Vec<u16> {
+        let mut words = vec![TC_RGF_PLAIN; columns.len()];
         for &(row, column, span) in &self.merges {
-            if column >= columns || span == 0 {
+            let Some(at) = columns.iter().position(|c| *c == column) else {
                 continue;
-            }
+            };
             for k in 0..span {
-                let at = row + k;
-                if at != r || at >= self.rows.len() {
+                if row + k != r || row + k >= self.rows.len() {
                     continue;
                 }
-                words[column] = if k == 0 {
+                words[at] = if k == 0 {
                     TC_RGF_PLAIN | TC_RGF_VERT_MERGE | TC_RGF_VERT_RESTART
                 } else {
                     TC_RGF_PLAIN | TC_RGF_VERT_MERGE
@@ -2553,26 +2564,56 @@ impl Table {
     pub fn paragraphs(&self) -> Vec<Paragraph> {
         let mut out = Vec::new();
         let props = ParaProps { in_table: Some(true), ..ParaProps::default() };
-        let columns = self.centres.len().saturating_sub(1);
         for (r, row) in self.rows.iter().enumerate() {
-            for cell in row {
-                out.push(Paragraph::cell(vec![Run::new(cell.clone())], props.clone()));
+            // A row with a horizontal merge has fewer cells than the table has
+            // columns: Word widens the first cell and drops the boundary, it
+            // does not set a "merged" flag.
+            let (centres, columns) = self.row_layout(r);
+            for &c in &columns {
+                let text = row.get(c).cloned().unwrap_or_default();
+                out.push(Paragraph::cell(vec![Run::new(text)], props.clone()));
             }
             // The table's borders and its cell shading live on the row-end
             // paragraph, in the `TAP`, so every row end repeats them.
-            let mut end = Paragraph::row_end(&self.centres);
+            let mut end = Paragraph::row_end(&centres);
             end.props.table_borders = self.borders;
-            end.props.cell_merge = self.merge_words(r, columns);
+            end.props.cell_merge = self.merge_words(r, &columns);
             if let Some(line) = self.shading.get(r) {
                 if line.iter().any(Option::is_some) {
-                    end.props.cell_shading = (0..columns)
-                        .map(|c| line.get(c).copied().flatten().unwrap_or_default())
+                    end.props.cell_shading = columns
+                        .iter()
+                        .map(|c| line.get(*c).copied().flatten().unwrap_or_default())
                         .collect();
                 }
             }
             out.push(end);
         }
         out
+    }
+
+    /// The cell boundaries of row `r`, and the table column each cell starts at.
+    fn row_layout(&self, r: usize) -> (Vec<i16>, Vec<usize>) {
+        let cells = self.centres.len().saturating_sub(1);
+        let mut dropped = Vec::new();
+        for &(row, column, span) in &self.spans {
+            if row != r {
+                continue;
+            }
+            for k in 1..span {
+                dropped.push(column + k);
+            }
+        }
+        let mut centres = Vec::with_capacity(cells + 1);
+        let mut columns = Vec::with_capacity(cells);
+        for (i, centre) in self.centres.iter().take(cells).enumerate() {
+            if dropped.contains(&i) {
+                continue;
+            }
+            centres.push(*centre);
+            columns.push(i);
+        }
+        centres.push(self.centres[cells]);
+        (centres, columns)
     }
 }
 
@@ -3392,6 +3433,24 @@ mod tests {
         assert_eq!(ends[0].props.cell_merge[0] & 0x60, 0x60, "top of the merge");
         assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x20, "continues it");
         assert_eq!(ends[0].props.cell_merge[1] & 0x60, 0, "the other column is plain");
+    }
+
+    #[test]
+    fn a_horizontal_merge_drops_a_boundary() {
+        // Word represents a horizontal merge by *removing* the cell boundary
+        // from that row's `TDefTable`: two cells with three centres, and the
+        // first cell as wide as the two it covers.
+        let table = Table::new(&[&["AB", "", "C"]]).horizontal_merge(0, 0, 2);
+        let bytes = write_table_document("above", &table, "below");
+        let doc = crate::parse(&bytes).expect("parse back");
+        let end = doc
+            .para_runs
+            .iter()
+            .find(|r| r.props.ttp == Some(true))
+            .expect("row end");
+        assert_eq!(end.props.cell_merge.len(), 2, "one cell fewer");
+        assert_eq!(end.props.col_widths, vec![0, 2880, 4320]);
+        assert_eq!(end.props.cell_merge[0], 0x0600, "no merge flag at all");
     }
 
     #[test]
