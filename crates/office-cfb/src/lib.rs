@@ -188,7 +188,14 @@ impl Cfb {
             return Err(Error::BadSectorShift(sector_shift));
         }
         let sector_size = 1usize << sector_shift;
-        let mini_sector_size = 1usize << u16_at(0x20);
+        // The mini stream is cut into 64-byte sectors; the field is still four
+        // bits wide, so a corrupt header could ask for a shift of 60 and take
+        // the reader down with it. Anything but 6 is not a CFB file.
+        let mini_shift = u16_at(0x20);
+        if mini_shift != 6 {
+            return Err(Error::BadSectorShift(mini_shift));
+        }
+        let mini_sector_size = 1usize << mini_shift;
 
         let num_fat_sectors = u32_at(0x2C) as usize;
         let first_dir_sector = u32_at(0x30);
@@ -679,6 +686,15 @@ mod tests {
         let mut d = tiny_cfb();
         d[0] = 0;
         assert!(matches!(Cfb::parse(d), Err(Error::BadSignature)));
+    }
+
+    /// The mini-sector shift is a four-bit field; reading `1 << 60` used to take
+    /// the whole parse down with a shift overflow instead of an error.
+    #[test]
+    fn rejects_a_bad_mini_sector_shift() {
+        let mut d = tiny_cfb();
+        d[0x20..0x22].copy_from_slice(&60u16.to_le_bytes());
+        assert!(matches!(Cfb::parse(d), Err(Error::BadSectorShift(60))));
     }
 }
 

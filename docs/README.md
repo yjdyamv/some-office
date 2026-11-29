@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 136 个测试（单元 + 真实文件集成 + 随机往返）
+$ cargo test                        # 307 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -200,6 +200,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 单元 | 各 crate 的 `mod tests` | 单个解析器的字节级行为（RK 编码、sprm 长度、BLIP magic…） |
 | 真实文件集成 | `crates/officedump/tests/formats.rs` | 微软与 WPS 写出的真实文件能读对（`samples/`、`samples/ms/`） |
 | 随机往返 | `crates/officedump/tests/roundtrip_props.rs` | 写入器的输出能被自己的读取器还原：CFB 流集合、`.xls` 单元格、公式 `compile`↔`decompile`、`.doc` 格式/表格、`.ppt` 多页文字 |
+| 损坏输入 | `crates/officedump/tests/robustness.rs` | 所有样本被截断到 24 个长度、或被随机改 3–22 个字节后，三个读取器都**只返回 `Err`，不 panic**（`catch_unwind` 兜住，失败信息带文件与字节位置） |
 
 随机测试用自带的 xorshift64* 生成数据（无第三方依赖），失败信息里带 seed，
 因此可复现。最后一道关是**真实程序**：`tools/roundtrip.ps1` 让 Word、Excel、

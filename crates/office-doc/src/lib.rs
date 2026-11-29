@@ -575,7 +575,8 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
     let flags = u16_at(10);
     let fc_min = u32_at(24);
     let fc_mac = u32_at(28);
-    let ccp_text = u32_at(76);
+    // `ccpText` sits in `FibRgLw97`, which a Word 6/95 file does not have.
+    let ccp_text = if wd.len() >= 0x50 { u32_at(76) } else { 0 };
 
     // Word 6/95 (nFib <= 0x0068) has no piece table: text is the raw byte run
     // [fcMin, fcMac) in the WordDocument stream.
@@ -636,6 +637,17 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
     }
     let fc_clx = u32_at(0x01A2);
     let lcb_clx = u32_at(0x01A6);
+    // `FibRgFcLcb97` starts at 0x9A and holds 8 bytes per pair; a writer that
+    // stops early simply has no value for the later pairs, which read as an
+    // empty range instead of a panic.
+    let pair = |index: usize| -> (u32, u32) {
+        let base = 0x9A + index * 8;
+        if base + 8 <= wd.len() {
+            (u32_at(base), u32_at(base + 4))
+        } else {
+            (0, 0)
+        }
+    };
     let fib = Fib {
         w_ident,
         n_fib,
@@ -668,44 +680,44 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
     let char_runs = formatting_pages(&wd, &table, 12, fmt::chpx_page);
     let para_runs = formatting_pages(&wd, &table, 13, fmt::papx_page);
     // fibRgFcLcb97 pair 1 is `fcStshf`/`lcbStshf`.
-    let styles = parse_stsh(&table, u32_at(0x9A + 8), u32_at(0x9A + 12));
+    let styles = parse_stsh(&table, pair(1).0, pair(1).1);
     // Pair 6 is `fcPlcfsed`/`lcbPlcfsed`: a `Plc` of `n + 1` CPs followed by
     // `n` twelve-byte `SED`s, each `fn` (2), `fcSepx` (4), `fnMpr` (2),
     // `fcMpr` (4). `fcSepx` points into the WordDocument stream, not the table.
-    let sections = section_pages(&wd, &table, u32_at(0x9A + 6 * 8), u32_at(0x9A + 6 * 8 + 4));
+    let sections = section_pages(&wd, &table, pair(6).0, pair(6).1);
     let page = sections.first().copied();
     // Pair 11 is `fcPlcfhdd`/`lcbPlcfhdd`: bare CPs, no trailing data.
-    let hdd_slots = plcfhdd(&table, u32_at(0x9A + 11 * 8), u32_at(0x9A + 11 * 8 + 4));
+    let hdd_slots = plcfhdd(&table, pair(11).0, pair(11).1);
     // Pair 2 is `fcPlcffndRef`/`lcbPlcffndRef`, pair 3 `fcPlcffndTxt`/`lcb`.
     // Both carry CP arrays with no trailing data, like `PlcfHdd`.
-    let footnote_slots = plcfndref(&table, u32_at(0x9A + 2 * 8), u32_at(0x9A + 2 * 8 + 4));
+    let footnote_slots = plcfndref(&table, pair(2).0, pair(2).1);
     let footnote_auto: Vec<bool> = plcfndref_frd(
         &table,
-        u32_at(0x9A + 2 * 8),
-        u32_at(0x9A + 2 * 8 + 4),
+        pair(2).0,
+        pair(2).1,
     )
     .into_iter()
     .map(|frd| frd & 1 != 0)
     .collect();
-    let footnote_text_slots = plcfhdd(&table, u32_at(0x9A + 3 * 8), u32_at(0x9A + 3 * 8 + 4));
+    let footnote_text_slots = plcfhdd(&table, pair(3).0, pair(3).1);
     // Pairs 4 and 5 are `fcPlcfendRef`/`fcPlcfendTxt`: the footnote pair again,
     // this time cutting the endnote story.
     // Pairs 46 and 47 hold the endnote cut points; pairs 4 and 5 are the
     // annotation PLCs and reading those made the endnote story come out empty.
-    let endnote_slots = plcfndref(&table, u32_at(0x9A + 46 * 8), u32_at(0x9A + 46 * 8 + 4));
+    let endnote_slots = plcfndref(&table, pair(46).0, pair(46).1);
     let endnote_auto: Vec<bool> = plcfndref_frd(
         &table,
-        u32_at(0x9A + 46 * 8),
-        u32_at(0x9A + 46 * 8 + 4),
+        pair(46).0,
+        pair(46).1,
     )
     .into_iter()
     .map(|frd| frd & 1 != 0)
     .collect();
-    let endnote_text_slots = plcfhdd(&table, u32_at(0x9A + 47 * 8), u32_at(0x9A + 47 * 8 + 4));
+    let endnote_text_slots = plcfhdd(&table, pair(47).0, pair(47).1);
     // Pairs 73 and 74 are `PlfLst` (the definitions, with the `LVL` array right
     // after the PLC) and `PlfLfo` (the override table that `sprmPIlfo` indexes).
-    let lists = parse_plflst(&table, u32_at(0x9A + 73 * 8), u32_at(0x9A + 73 * 8 + 4));
-    let list_overrides = parse_plflfo(&table, u32_at(0x9A + 74 * 8), u32_at(0x9A + 74 * 8 + 4));
+    let lists = parse_plflst(&table, pair(73).0, pair(73).1);
+    let list_overrides = parse_plflfo(&table, pair(74).0, pair(74).1);
     // Pairs 4 and 5 are `PlcfandRef`/`PlcfandTxt`: where each Word comment
     // anchors and the story that holds its text. `PlcfandTxt` cut points are
     // relative to the annotation story, so pass that slice on its own.
@@ -715,20 +727,20 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
     let ann_story = full_text.get(ann_start..ann_start + ann_len).unwrap_or("");
     let comments = parse_comments(
         &table,
-        u32_at(0x9A + 4 * 8),
-        u32_at(0x9A + 4 * 8 + 4),
-        u32_at(0x9A + 5 * 8),
-        u32_at(0x9A + 5 * 8 + 4),
+        pair(4).0,
+        pair(4).1,
+        pair(5).0,
+        pair(5).1,
         ann_story,
     );
 
     // Bookmarks: names in `SttbfBkmk`, start CPs in `PlcfBkf`, end CPs in
     // `PlcfBkl`. The three tables are written in the same order, so entry `i`
     // of each belongs to the same bookmark.
-    let names = bookmark_names(&table, u32_at(0x9A + 21 * 8), u32_at(0x9A + 21 * 8 + 4));
-    let starts = plcfhdd(&table, u32_at(0x9A + 22 * 8), u32_at(0x9A + 22 * 8 + 4));
-    let ends = plcfhdd(&table, u32_at(0x9A + 23 * 8), u32_at(0x9A + 23 * 8 + 4));
-    let indices = bookmark_indices(&table, u32_at(0x9A + 22 * 8), u32_at(0x9A + 22 * 8 + 4));
+    let names = bookmark_names(&table, pair(21).0, pair(21).1);
+    let starts = plcfhdd(&table, pair(22).0, pair(22).1);
+    let ends = plcfhdd(&table, pair(23).0, pair(23).1);
+    let indices = bookmark_indices(&table, pair(22).0, pair(22).1);
     let bookmarks = names
         .iter()
         .enumerate()
