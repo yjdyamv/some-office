@@ -19,7 +19,8 @@
 //! ```
 
 use crate::{
-    AutoFilter, CachedValue, ErrorStyle, Font,
+    AutoFilter, CachedValue, ErrorStyle, Font, COLINFO_COLLAPSED, COLINFO_LEVEL_SHIFT,
+    ROW_COLLAPSED,
     REC_AUTOFILTERINFO, REC_BOF,
     REC_BOOLERR, REC_BOUNDSHEET, REC_EXTERNSHEET, REC_NAME, REC_SUPBOOK,
     PrintArea, PrintSetup, PrintTitles, REC_BOTTOMMARGIN, REC_DV, REC_DVAL, REC_EOF, REC_FOOTER, REC_HEADER, REC_LEFTMARGIN,
@@ -160,6 +161,10 @@ const HLINK_TAIL: [u8; 26] = [
 ];
 /// `ROW.grbit` for a row whose height was set by the user.
 const ROW_CUSTOM_HEIGHT: u16 = 0x0140;
+
+/// `ROW.grbit`: set on every row Excel writes.
+const ROW_EXISTS: u16 = 0x0100;
+
 
 /// Index of the cell XF every written cell points at.
 const CELL_XF: u16 = 15;
@@ -395,6 +400,10 @@ pub struct Layout {
     pub hidden_columns: Vec<u16>,
     /// Rows to hide.
     pub hidden_rows: Vec<u16>,
+    /// `(row, level, collapsed)` outline entries, level 1..=7.
+    pub outlined_rows: Vec<(u16, u8, bool)>,
+    /// `(col, level, collapsed)` outline entries, level 1..=7.
+    pub outlined_columns: Vec<(u16, u8, bool)>,
 }
 
 impl Layout {
@@ -432,6 +441,56 @@ impl Layout {
     /// Hide a row.
     pub fn hide_row(mut self, row: u16) -> Self {
         self.hidden_rows.push(row);
+        self
+    }
+
+    /// Put an inclusive row range into an outline level (`1`..=`7`), which is
+    /// what Excel's «分组» does (`docs/xls.md` §30).
+    pub fn group_rows(mut self, first: u16, last: u16, level: u8) -> Self {
+        for row in first..=last {
+            self.outlined_rows.push((row, level.clamp(1, 7), false));
+        }
+        self
+    }
+
+    /// Put an inclusive column range into an outline level (`1`..=`7`).
+    pub fn group_columns(mut self, first: u16, last: u16, level: u8) -> Self {
+        for col in first..=last {
+            self.outlined_columns.push((col, level.clamp(1, 7), false));
+        }
+        self
+    }
+
+    /// Mark a row as the collapsed summary row of the outline above it: Excel
+    /// keeps the summary row itself outside the group (level 0).
+    pub fn collapse_row(mut self, row: u16) -> Self {
+        self.outlined_rows.push((row, 0, true));
+        self
+    }
+
+    /// Collapse a grouped row range: hide the rows and flag the summary row
+    /// just below the group, which is what Excel does when the user collapses.
+    pub fn collapse_rows(mut self, first: u16, last: u16) -> Self {
+        for row in first..=last {
+            self.hidden_rows.push(row);
+        }
+        self.outlined_rows.push((last.saturating_add(1), 0, true));
+        self
+    }
+
+    /// Collapse a grouped column range: hide the columns and flag the summary
+    /// column just to the right of the group.
+    pub fn collapse_columns(mut self, first: u16, last: u16) -> Self {
+        for col in first..=last {
+            self.hidden_columns.push(col);
+        }
+        self.outlined_columns.push((last.saturating_add(1), 0, true));
+        self
+    }
+
+    /// Mark a column as the collapsed summary column.
+    pub fn collapse_column(mut self, col: u16) -> Self {
+        self.outlined_columns.push((col, 0, true));
         self
     }
 }
@@ -1228,32 +1287,51 @@ fn sheet_substream<'a>(
     bof(&mut out, 0x0010);
     // Column widths: Excel writes the default first, then one COLINFO per
     // column whose width the user set.
-    if !sheet.layout.columns.is_empty() || !sheet.layout.hidden_columns.is_empty() {
+    if !sheet.layout.columns.is_empty()
+        || !sheet.layout.hidden_columns.is_empty()
+        || !sheet.layout.outlined_columns.is_empty()
+    {
         rec(&mut out, REC_DEFCOLWIDTH, &8u16.to_le_bytes());
         // A hidden column needs a `COLINFO` of its own even when its width was
         // never set, so the two lists are merged: the width (or the default)
         // plus the hidden bit.
-        let mut cols: Vec<(u16, u16, bool)> = sheet
+        let mut cols: Vec<(u16, u16, bool, u8, bool)> = sheet
             .layout
             .columns
             .iter()
-            .map(|&(col, width)| (col, coldx(width), false))
+            .map(|&(col, width)| (col, coldx(width), false, 0, false))
             .collect();
         for &col in &sheet.layout.hidden_columns {
-            match cols.iter_mut().find(|(c, _, _)| *c == col) {
+            match cols.iter_mut().find(|(c, _, _, _, _)| *c == col) {
                 Some(entry) => entry.2 = true,
-                None => cols.push((col, DEFAULT_COLDX, true)),
+                None => cols.push((col, DEFAULT_COLDX, true, 0, false)),
             }
         }
-        cols.sort_by_key(|&(col, _, _)| col);
-        for (col, dx, hidden) in cols {
+        // An outline level lives in the same `COLINFO` as the width, so an
+        // outlined column that was never sized still needs its own record.
+        for &(col, level, collapsed) in &sheet.layout.outlined_columns {
+            let level = level.min(7);
+            match cols.iter_mut().find(|(c, _, _, _, _)| *c == col) {
+                Some(entry) => {
+                    entry.3 = entry.3.max(level);
+                    entry.4 |= collapsed;
+                }
+                None => cols.push((col, DEFAULT_COLDX, false, level, collapsed)),
+            }
+        }
+        cols.sort_by_key(|&(col, _, _, _, _)| col);
+        for (col, dx, hidden, level, collapsed) in cols {
+            let mut outline = u16::from(level) << COLINFO_LEVEL_SHIFT;
+            if collapsed {
+                outline |= COLINFO_COLLAPSED;
+            }
             let mut p = Vec::new();
             p.extend_from_slice(&col.to_le_bytes());
             p.extend_from_slice(&col.to_le_bytes()); // colLast: one column
             p.extend_from_slice(&dx.to_le_bytes());
             p.extend_from_slice(&CELL_XF.to_le_bytes()); // ixfe
             p.extend_from_slice(
-                &(COLINFO_USER_SET | if hidden { COLINFO_HIDDEN } else { 0 }).to_le_bytes(),
+                &(COLINFO_USER_SET | if hidden { COLINFO_HIDDEN } else { 0 } | outline).to_le_bytes(),
             );
             p.extend_from_slice(&0u16.to_le_bytes()); // reserved
             rec(&mut out, REC_COLINFO, &p);
@@ -1277,20 +1355,30 @@ fn sheet_substream<'a>(
     }
     // Row heights, before the cells they apply to. Same merge for rows: a hidden row without a height still needs a `ROW`
     // record, and one that has both keeps its height and gains the hidden bit.
-    let mut rows: Vec<(u16, Option<f64>, bool)> = sheet
+    let mut rows: Vec<(u16, Option<f64>, bool, u8, bool)> = sheet
         .layout
         .rows
         .iter()
-        .map(|&(row, height)| (row, Some(height), false))
+        .map(|&(row, height)| (row, Some(height), false, 0, false))
         .collect();
     for &row in &sheet.layout.hidden_rows {
-        match rows.iter_mut().find(|(r, _, _)| *r == row) {
+        match rows.iter_mut().find(|(r, _, _, _, _)| *r == row) {
             Some(entry) => entry.2 = true,
-            None => rows.push((row, None, true)),
+            None => rows.push((row, None, true, 0, false)),
         }
     }
-    rows.sort_by_key(|&(row, _, _)| row);
-    for (row, height, hidden) in rows {
+    for &(row, level, collapsed) in &sheet.layout.outlined_rows {
+        let level = level.min(7);
+        match rows.iter_mut().find(|(r, _, _, _, _)| *r == row) {
+            Some(entry) => {
+                entry.3 = entry.3.max(level);
+                entry.4 |= collapsed;
+            }
+            None => rows.push((row, None, false, level, collapsed)),
+        }
+    }
+    rows.sort_by_key(|&(row, _, _, _, _)| row);
+    for (row, height, hidden, level, collapsed) in rows {
         let mut p = Vec::new();
         p.extend_from_slice(&row.to_le_bytes());
         p.extend_from_slice(&0u16.to_le_bytes()); // colMic
@@ -1306,12 +1394,17 @@ fn sheet_substream<'a>(
         p.extend_from_slice(&twips.to_le_bytes()); // miyRw, twips
         p.extend_from_slice(&0u16.to_le_bytes()); // irwMac: unused in BIFF8
         p.extend_from_slice(&0u16.to_le_bytes()); // reserved
-        let mut grbit = 0;
+        // Excel sets 0x0100 on every row it writes.
+        let mut grbit = ROW_EXISTS;
         if height.is_some() {
             grbit |= ROW_CUSTOM_HEIGHT;
         }
         if hidden {
             grbit |= ROW_HIDDEN;
+        }
+        grbit |= u16::from(level);
+        if collapsed {
+            grbit |= ROW_COLLAPSED;
         }
         p.extend_from_slice(&grbit.to_le_bytes());
         p.extend_from_slice(&CELL_XF.to_le_bytes()); // ixfe
@@ -2055,6 +2148,28 @@ mod layout_tests {
         assert_eq!(width, Some(coldx(12.0)));
         // The hidden row got a record even though it has no height of its own.
         assert!(furniture.rows.iter().any(|(row, _)| *row == 1));
+    }
+
+    #[test]
+    fn outline_levels_round_trip() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let layout = Layout::default()
+            .group_rows(1, 3, 1)
+            .group_rows(2, 3, 2)
+            .collapse_row(4)
+            .group_columns(1, 2, 1);
+        let bytes = write_with_layout("Outline", &cells, &[], &layout);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let f = &wb.sheets[0].furniture;
+        assert_eq!(
+            f.outlined_rows,
+            vec![(1, 1, false), (2, 2, false), (3, 2, false), (4, 0, true)]
+        );
+        assert_eq!(f.outlined_columns, vec![(1, 1, false), (2, 1, false)]);
+        // Every outlined row needs a `ROW` record of its own; without a height
+        // it carries the default one, which is why the reader lists it.
+        assert_eq!(f.rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(f.rows[0].1, miyrw(15.0));
     }
 
     #[test]

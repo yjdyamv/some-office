@@ -900,6 +900,23 @@ fn main() {
         println!("samples/written-hidden.xls ({} bytes)", xls.len());
     }
 
+    // An outline: rows 2..4 in level 1, rows 3..4 also in level 2, row 5 is the
+    // collapsed summary, columns B..C in level 1 (docs/xls.md §30).
+    {
+        use office_xls::write::{write_with_layout, Layout};
+        let cells: Vec<Cell> = (0..8u16)
+            .map(|row| Cell { row, col: 0, xf: 0, value: CellValue::Number(f64::from(row) + 1.0) })
+            .collect();
+        let layout = Layout::default()
+            .group_rows(1, 3, 1)
+            .group_rows(2, 3, 2)
+            .collapse_rows(1, 3)
+            .group_columns(1, 2, 1);
+        let xls = write_with_layout("Grouped", &cells, &[], &layout);
+        std::fs::write("samples/written-grouped.xls", &xls).unwrap();
+        println!("samples/written-grouped.xls ({} bytes)", xls.len());
+    }
+
     // A protected sheet: A1 stays locked, A2 is marked unlocked.
     {
         let cells = vec![

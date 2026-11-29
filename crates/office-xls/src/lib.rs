@@ -105,6 +105,15 @@ pub const REC_PASSWORD: u16 = 0x0013;
 pub const COLINFO_HIDDEN: u16 = 0x0001;
 /// `ROW.grbit` bit 5: the row is hidden (`fDyZero`).
 pub const ROW_HIDDEN: u16 = 0x0020;
+
+/// `ROW.grbit`: the row is the collapsed summary of the outline above it.
+pub const ROW_COLLAPSED: u16 = 0x0010;
+
+/// `COLINFO.grbit`: the outline level lives in bits 8..=10.
+pub const COLINFO_LEVEL_SHIFT: u16 = 8;
+
+/// `COLINFO.grbit`: the column is a collapsed summary column.
+pub const COLINFO_COLLAPSED: u16 = 0x1000;
 pub const REC_ROW: u16 = 0x0208;
 pub const REC_PANE: u16 = 0x0041;
 pub const REC_WINDOW2: u16 = 0x023E;
@@ -1091,6 +1100,10 @@ pub struct Furniture {
     pub hidden_columns: Vec<u16>,
     /// Rows the user hid, in file order.
     pub hidden_rows: Vec<u16>,
+    /// `(row, level, collapsed)` outline entries, level 0 = outside the group.
+    pub outlined_rows: Vec<(u16, u8, bool)>,
+    /// `(column, level, collapsed)` outline entries.
+    pub outlined_columns: Vec<(u16, u8, bool)>,
 }
 
 impl Sheet {
@@ -2656,13 +2669,25 @@ fn parse_sheet_cells(
         match r.kind {
             REC_EOF => break,
             // `COLINFO`: colFirst, colLast, coldx, ixfe, grbit, reserved.
-            REC_COLINFO if r.data.len() >= 8 => {
+            // `grbit` is at 8, not 6: reading `ixfe` there made every column
+            // look hidden as soon as its `ixfe` had bit 0 set.
+            REC_COLINFO if r.data.len() >= 10 => {
                 let first = u16::from_le_bytes([r.data[0], r.data[1]]);
+                let last = u16::from_le_bytes([r.data[2], r.data[3]]);
                 let coldx = u16::from_le_bytes([r.data[4], r.data[5]]);
-                let grbit = u16::from_le_bytes([r.data[6], r.data[7]]);
+                let grbit = u16::from_le_bytes([r.data[8], r.data[9]]);
                 furniture.columns.push((first, coldx));
-                if grbit & COLINFO_HIDDEN != 0 {
-                    furniture.hidden_columns.push(first);
+                // One `COLINFO` can cover a whole run of columns, and the run
+                // shares the width and the flags.
+                let level = ((grbit >> COLINFO_LEVEL_SHIFT) & 0x7) as u8;
+                let collapsed = grbit & COLINFO_COLLAPSED != 0;
+                for col in first..=last.max(first) {
+                    if grbit & COLINFO_HIDDEN != 0 {
+                        furniture.hidden_columns.push(col);
+                    }
+                    if level > 0 || collapsed {
+                        furniture.outlined_columns.push((col, level, collapsed));
+                    }
                 }
             }
             // `ROW`: rw, colMic, colMac, miyRw, ...
@@ -2673,6 +2698,11 @@ fn parse_sheet_cells(
                 furniture.rows.push((row, miyrw));
                 if grbit & ROW_HIDDEN != 0 {
                     furniture.hidden_rows.push(row);
+                }
+                let level = (grbit & 0x7) as u8;
+                let collapsed = grbit & ROW_COLLAPSED != 0;
+                if level > 0 || collapsed {
+                    furniture.outlined_rows.push((row, level, collapsed));
                 }
             }
             // `WINDOW2` decides whether a `PANE` record means "frozen".
@@ -3413,6 +3443,27 @@ mod tests {
             parse_with_password(&bytes, "wrong-password"),
             Err(Error::WrongPassword)
         ));
+    }
+
+    #[test]
+    fn reads_the_outline_of_the_sample() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/grouped.xls");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let wb = parse(&bytes).expect("parse");
+        let f = &wb.sheets[0].furniture;
+        // Excel's sample: rows 2..4 in level 1, rows 3..4 also in level 2, row 5
+        // is the collapsed summary and rows 3..4 are hidden with it.
+        assert_eq!(
+            f.outlined_rows,
+            vec![(1, 1, false), (2, 2, false), (3, 2, false), (4, 0, true)]
+        );
+        assert_eq!(f.outlined_columns, vec![(1, 1, false), (2, 1, false)]);
+        assert_eq!(f.hidden_rows, vec![1, 2, 3]);
+        // The hidden columns of that sample are none: `B:C` is only grouped.
+        assert!(f.hidden_columns.is_empty(), "{:?}", f.hidden_columns);
     }
 
     #[test]

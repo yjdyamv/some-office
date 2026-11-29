@@ -1923,3 +1923,83 @@ sheet conditional=3
 `write::tests::a_workbook_without_conditions_has_no_condfmt_records`、
 `lib::tests::reads_conditional_formats_from_the_sample`、
 `lib::tests::reads_a_border_only_condition_from_the_sample`。
+
+## 30. 分组（大纲级别）：`ROW` / `COLINFO` 里的三位
+
+Excel 的「组合」（`数据 → 组合`）没有单独的记录 —— 级别就写在行、列自己的
+`ROW` / `COLINFO` 里。位的位置两家不同，照抄一个到另一个会得到一个合法的、
+但什么也不显示的文件：
+
+| 记录 | 级别 | 折叠 | 隐藏 |
+| --- | --- | --- | --- |
+| `ROW.grbit` | 位 0–2 | `0x0010` | `0x0020` |
+| `COLINFO.grbit` | 位 8–10 | `0x1000` | `0x0001` |
+
+`ROW.grbit` 的位 8（`0x0100`）Excel 每一行都会置上。少了它，**级别会被整个忽略**
+—— 文件不报错，Excel 打开后所有行都是「未分组」。第一版就是这样：字节全对，
+Excel 就是不理。
+
+折叠组时 Excel 做两件事：把组里的行置上隐藏位（`0x0020`），再在**组下面那一行**
+置折叠位（`0x0010`）。汇总行自己**不在组里**，级别是 0：
+
+```text
+$ cargo run -q -p officedump --example rowdump -- samples/ms/grouped.xls
+ROW rw=0 grbit=0x0100 miyRw=283     ← 级别 0
+ROW rw=1 grbit=0x0121 miyRw=283     ← 级别 1 + 隐藏
+ROW rw=2 grbit=0x0122 miyRw=283     ← 级别 2 + 隐藏
+ROW rw=3 grbit=0x0122 miyRw=283     ← 级别 2 + 隐藏
+ROW rw=4 grbit=0x0110 miyRw=283     ← 汇总行：级别 0 + 折叠
+COLINFO 1-2 grbit=0x0100 coldx=2340 ← 级别 1，整段一次写
+```
+
+注意 `COLINFO` 可以是**一段列**（`colFirst`–`colLast`），而 `ROW` 只能一行一条。
+读取时要把这一段展开，否则 `B:C` 只会读出一列。
+
+### 30.1 写分组
+
+```rust
+use office_xls::write::{Layout, SheetData, write_with_layout};
+
+let layout = Layout::default()
+    .group_rows(1, 3, 1)      // 第 2–4 行，一级
+    .group_rows(2, 3, 2)      // 第 3–4 行，二级（可以嵌套）
+    .collapse_rows(1, 3)      // 把这一组折叠起来：隐藏这三行，第 5 行标记折叠
+    .group_columns(1, 2, 1);  // B:C 一级
+let bytes = write_with_layout("Grouped", &cells, &[], &layout);
+```
+
+`group_rows` / `group_columns` 取闭区间、级别 1–7；`collapse_rows` /
+`collapse_columns` 负责隐藏与汇总行标记；只想标记而不隐藏，用
+`collapse_row(row)` / `collapse_column(col)`。
+
+真 Excel 读回来与它自己存的样本逐行相同（`OutlineLevel` 是「级别 + 1」，
+未分组的行列读作 1）：
+
+```text
+$ powershell -File tools/check_group.ps1
+app path: C:\Program Files\Microsoft Office\Root\Office16
+row 1: level=1 hidden=False
+row 2: level=2 hidden=True
+row 3: level=3 hidden=True
+row 4: level=3 hidden=True
+row 5: level=1 hidden=False
+col 1: level=1 hidden=False
+col 2: level=2 hidden=False
+col 3: level=2 hidden=False
+col 4: level=1 hidden=False
+```
+
+读侧在 `Sheet::furniture` 上：
+
+```rust
+let f = &workbook.sheets[0].furniture;
+assert_eq!(f.outlined_rows, vec![(1, 1, false), (2, 2, false), (3, 2, false), (4, 0, true)]);
+assert_eq!(f.hidden_rows, vec![1, 2, 3]);
+```
+
+顺带修了一个读侧的错：`COLINFO` 的 `grbit` 在偏移 **8**（6 是 `ixfe`）。原来读 6，
+只要某个列默认 `xf` 的最低位是 1，那一列就被当成「隐藏」—— 写出的文件自己也踩中，
+只是隐藏位恰好也是 1 才没露馅。
+
+单测：`write::layout_tests::outline_levels_round_trip`、
+`lib::tests::reads_the_outline_of_the_sample`（读 `samples/ms/grouped.xls`）。
