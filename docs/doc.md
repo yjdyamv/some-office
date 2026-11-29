@@ -2271,3 +2271,65 @@ count=2 spacing=18 lineBetween=-1
 
 单测：`write::tests::columns_land_in_the_section_properties`、
 `lib::tests::reads_columns_from_the_sample`。
+
+### 14.25 表格的边框与单元格底纹
+
+```rust
+use office_doc::write::{Table, write_table_document};
+use office_doc::{Border, Shading, TableBorders};
+
+let table = Table::new(&[&["A1", "B1"], &["A2", "B2"]])
+    .borders(TableBorders::all(Border::single(8, (0xFF, 0, 0))))
+    .cell_shading(0, 0, Shading::fill((0xFF, 0xFF, 0)));
+let bytes = write_table_document("above", &table, "below");
+```
+
+表格的格式**不在单元格里**，而在每一行的行尾段落（带 `sprmPFTtp` 的那个）
+的 `TAP` 里：一张表一套边框，每个单元格一格底纹。
+
+#### 14.25.1 三个 sprm
+
+| sprm | 编号 | 操作数 |
+|---|---|---|
+| `sprmTTableBorders80` | `0xD605` | 6 × `Brc80`（4 字节），Word 6/95 |
+| `sprmTTableBorders` | `0xD613` | 6 × `Brc`（8 字节） |
+| `sprmTDefTableShd` | `0xD670` | `itcMac` × `Shd`（10 字节），按列序 |
+
+六个边的顺序是 **上、左、下、右、内横、内竖**（`top, left, bottom, right,
+inside_h, inside_v`）。`sprmTDefTableShd` 每条 `Shd` = `cvFore`(4) +
+`cvBack`(4) + `ipat`(2)，与段落底纹 `sprmPShd` 同形。
+
+Word 自己写的 `samples/ms/table-format.doc`（2×2、外框红 1 磅、内线 0.5 磅、
+A1 黄底）实测：
+
+```text
+0xd605 len 24  08 01 06 00 | 08 01 06 00 | 08 01 06 00 | 08 01 06 00 | 04 01 00 00 | 04 01 00 00
+0xd613 len 48  ff 00 00 00 08 01 00 00 | … | 00 00 00 ff 04 01 00 00 | 00 00 00 ff 04 01 00 00
+0xd670 len 20  00 00 00 ff ff ff 00 00 00 00 | 00 00 00 ff 00 00 00 ff 00 00
+```
+
+#### 14.25.2 「自动」是 `0xFF000000`，不是 0
+
+这是唯一一处与段落底纹不同的地方：`sprmPShd` 用 `0` 表示自动色，而表格的
+`Shd` 用 **`0xFF000000`**。写成 0 时 Word 会把它当成**黑色**，于是「没底纹
+的单元格」变成黑底——真 Word 读回 `Shading.BackgroundPatternColor = 0`，
+而 Word 自己的文件是 `-16777216`（`wdUndefined`/自动）。
+
+#### 14.25.3 验证
+
+`tools/check_table_format.ps1` 对 Word 样本与我们写出的
+`samples/written-table-format.doc` 输出**逐字相同**：
+
+```text
+tables=1
+rows=2 columns=2
+  Outside lineStyle=1 width=8 color=255
+  Inside lineStyle=1 width=8 color=255
+  cell 1,1 text=[A1] shading=65535
+  cell 1,2 text=[B1] shading=-16777216
+  cell 2,1 text=[A2] shading=-16777216
+  cell 2,2 text=[B2] shading=-16777216
+```
+
+单测：`write::tests::table_borders_and_cell_shading_round_trip`、
+`lib::tests::reads_table_borders_and_cell_shading_from_the_sample`。

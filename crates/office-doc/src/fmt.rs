@@ -234,7 +234,7 @@ impl LineSpacing {
 /// `Shd`: a paragraph's or cell's fill. `ipat` picks the pattern (0 is a solid
 /// fill, so `background` is what shows) and the two colours are `0x00BBGGRR`,
 /// the byte order every Office 97 colour has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shading {
     /// `ipat`: 0 solid, otherwise a 5%..90% pattern from the `Shd` table.
     pub pattern: u16,
@@ -327,6 +327,49 @@ impl Borders {
     }
 }
 
+/// The six borders of a table, from `sprmTTableBorders` (`0xD613`).
+///
+/// Word keeps a table's borders on the row-end paragraph, not on the cells: the
+/// `TAP` names all six edges once, and each cell may override them with its own
+/// `Brc` table inside `TDefTable`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableBorders {
+    pub top: Option<Border>,
+    pub left: Option<Border>,
+    pub bottom: Option<Border>,
+    pub right: Option<Border>,
+    pub inside_h: Option<Border>,
+    pub inside_v: Option<Border>,
+}
+
+impl TableBorders {
+    /// The same border on the outside only.
+    pub fn boxed(border: Border) -> Self {
+        TableBorders {
+            top: Some(border),
+            left: Some(border),
+            bottom: Some(border),
+            right: Some(border),
+            inside_h: None,
+            inside_v: None,
+        }
+    }
+
+    /// The same border on every edge, inside ones included.
+    pub fn all(border: Border) -> Self {
+        TableBorders { inside_h: Some(border), inside_v: Some(border), ..TableBorders::boxed(border) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edges().iter().all(Option::is_none)
+    }
+
+    /// The six edges in the order the `TAP` stores them.
+    pub fn edges(&self) -> [Option<Border>; 6] {
+        [self.top, self.left, self.bottom, self.right, self.inside_h, self.inside_v]
+    }
+}
+
 /// The Office 97 palette, as `ico` indices used by `Shd80` and `Brc80`.
 const ICO_COLOURS: [(u8, u8, u8); 8] = [
     (0, 0, 0),
@@ -389,6 +432,10 @@ pub struct ParaProps {
     pub tabs: Vec<TabStop>,
     /// `sprmPShd` (`0xC64D`) — the paragraph's fill.
     pub shading: Option<Shading>,
+    /// A table's borders, on the row-end paragraph that carries the `TAP`.
+    pub table_borders: Option<TableBorders>,
+    /// Per-cell shading in column order, on the row-end paragraph.
+    pub cell_shading: Vec<Shading>,
     /// `sprmPBrcTop`/`Left`/`Bottom`/`Right` (`0xC64E`..`0xC651`).
     pub borders: Borders,
 }
@@ -415,7 +462,8 @@ impl ParaProps {
             ilfo,
             outline_level,
             line_spacing,
-            shading
+            shading,
+            table_borders
         );
         if !other.borders.is_empty() {
             self.borders = other.borders;
@@ -483,6 +531,21 @@ fn read_brc80(data: &[u8]) -> Option<Border> {
         space: data[3] & 0x1F,
         colour: ico_colour(data[2]),
     })
+}
+
+/// `Shd`: two `Colour`s and the pattern, the same shape `sprmPShd` carries.
+fn read_shd(data: &[u8]) -> Shading {
+    // Word writes `0xFF000000` for "automatic" in a table's `Shd`, where a
+    // paragraph's `sprmPShd` writes zero: both mean no colour at all.
+    let colour = |at: usize| match u32_at(data, at) {
+        Some(0) | Some(0xFF00_0000) | None => None,
+        Some(_) => colour_at(data, at),
+    };
+    Shading {
+        foreground: colour(0),
+        background: colour(4),
+        pattern: u16_at(data, 8).unwrap_or(0),
+    }
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -691,6 +754,40 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
                         pattern: u16_at(v, 8).unwrap_or(0),
                     });
                 }
+            }
+            // `sprmTTableBorders`: six `Brc` (8 bytes each) on the row-end
+            // paragraph, in the order top, left, bottom, right, inside
+            // horizontal, inside vertical.
+            0xD613 => {
+                if v.len() >= 48 {
+                    let edge = |i: usize| read_brc(&v[i * 8..]);
+                    props.table_borders = Some(TableBorders {
+                        top: edge(0),
+                        left: edge(1),
+                        bottom: edge(2),
+                        right: edge(3),
+                        inside_h: edge(4),
+                        inside_v: edge(5),
+                    });
+                }
+            }
+            // `sprmTTableBorders80`: the Word 6/95 twin, four bytes per edge.
+            0xD605 => {
+                if props.table_borders.is_none() && v.len() >= 24 {
+                    let edge = |i: usize| read_brc80(&v[i * 4..]);
+                    props.table_borders = Some(TableBorders {
+                        top: edge(0),
+                        left: edge(1),
+                        bottom: edge(2),
+                        right: edge(3),
+                        inside_h: edge(4),
+                        inside_v: edge(5),
+                    });
+                }
+            }
+            // `sprmTDefTableShd`: one `Shd` per cell, in column order.
+            0xD670 => {
+                props.cell_shading = v.chunks_exact(10).map(read_shd).collect();
             }
             // The Word 6/95 twin, which every Office 97 file also carries. It
             // only names palette indices, so it is a fallback for a file that

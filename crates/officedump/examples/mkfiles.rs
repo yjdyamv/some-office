@@ -413,6 +413,18 @@ fn main() {
         println!("samples/written-charspace.doc ({} bytes)", doc.len());
     }
 
+    // A table with borders and one shaded cell.
+    {
+        use office_doc::write::{Table, write_table_document};
+        use office_doc::{Border, Shading, TableBorders};
+        let table = Table::new(&[&["A1", "B1"], &["A2", "B2"]])
+            .borders(TableBorders::all(Border::single(8, (0xFF, 0, 0))))
+            .cell_shading(0, 0, Shading::fill((0xFF, 0xFF, 0)));
+        let doc = write_table_document("TABLE-FORMAT above", &table, "below");
+        std::fs::write("samples/written-table-format.doc", &doc).unwrap();
+        println!("samples/written-table-format.doc ({} bytes)", doc.len());
+    }
+
     // A two-column section with a rule between the columns.
     {
         use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};

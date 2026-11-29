@@ -77,6 +77,7 @@ pub mod write;
 pub use write::{
     write_document, write_minimal, write_table_document, Paragraph, Run, Table,
 };
+pub use fmt::{Border, Shading, TableBorders};
 
 /// Word's paragraph mark, the separator between paragraphs in `Doc::text`.
 pub const PARA_MARK: char = '\u{000D}';
@@ -1857,6 +1858,31 @@ mod tests {
         };
         assert_eq!(text(6, 12), "target");
         assert_eq!(text(31, 36), "line.");
+    }
+
+    #[test]
+    fn reads_table_borders_and_cell_shading_from_the_sample() {
+        // Word keeps both on the row-end paragraph: `sprmTTableBorders`
+        // (0xD613) for the six edges and `sprmTDefTableShd` (0xD670) for the
+        // cells, which is where `samples/ms/table-format.doc` puts them.
+        let doc = open("../../samples/ms/table-format.doc").expect("open");
+        let ends: Vec<_> = doc
+            .para_runs
+            .iter()
+            .filter(|r| r.props.ttp == Some(true))
+            .collect();
+        assert_eq!(ends.len(), 2, "one row-end paragraph per row");
+        let borders = ends[0].props.table_borders.expect("borders");
+        let outside = borders.top.expect("top");
+        assert_eq!(outside.kind, 1);
+        assert_eq!(outside.width, 8);
+        assert_eq!(outside.colour, Some((0xFF, 0, 0)));
+        assert_eq!(borders.bottom.expect("bottom").width, 8);
+        assert_eq!(borders.inside_h.expect("inside").width, 4);
+        let shading = &ends[0].props.cell_shading;
+        assert_eq!(shading.len(), 2);
+        assert_eq!(shading[0].background, Some((0xFF, 0xFF, 0)));
+        assert_eq!(shading[1].background, None);
     }
 
     #[test]

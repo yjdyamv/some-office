@@ -12,7 +12,7 @@
 //! emits one CHPX page, one PAPX page, a one-style `STSH` and a one-section
 //! `PlcfSed`.
 
-use crate::fmt::{Border, CharProps, ParaProps, TabStop, colour_ico};
+use crate::fmt::{Border, CharProps, ParaProps, Shading, TabStop, TableBorders, colour_ico};
 
 /// A single picture, stored in the `Data` stream and referenced from a `CHPX`
 /// through `sprmCPicLocation`.
@@ -2341,11 +2341,35 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
             push_border(&mut out, sprm, twin, border);
         }
     }
+    if let Some(borders) = props.table_borders {
+        // `sprmTTableBorders80` (0xD605) is the Word 6/95 twin: six `Brc80`
+        // of four bytes each. The modern `sprmTTableBorders` (0xD613) follows
+        // with the same six edges as eight-byte `Brc`s.
+        let mut old = Vec::with_capacity(24);
+        let mut new = Vec::with_capacity(48);
+        for edge in borders.edges() {
+            old.extend_from_slice(&brc80(edge));
+            new.extend_from_slice(&brc(edge));
+        }
+        push_sprm(&mut out, 0xD605, &[24]);
+        out.extend_from_slice(&old);
+        push_sprm(&mut out, 0xD613, &[48]);
+        out.extend_from_slice(&new);
+    }
     if props.col_widths.len() >= 2 {
         // spra 6: the operand is preceded by its own byte length.
         let op = tdef_table(&props.col_widths);
         out.extend_from_slice(&0xD608u16.to_le_bytes());
         out.push(op.len() as u8);
+        out.extend_from_slice(&op);
+    }
+    if !props.cell_shading.is_empty() {
+        // `sprmTDefTableShd`: one `Shd` per cell, in column order.
+        let mut op = Vec::with_capacity(props.cell_shading.len() * 10);
+        for shading in &props.cell_shading {
+            op.extend_from_slice(&table_shd(*shading));
+        }
+        push_sprm(&mut out, 0xD670, &[op.len() as u8]);
         out.extend_from_slice(&op);
     }
     // `PapxInFkp.cb` counts 2-byte words, not bytes, so a `grpprl` of odd
@@ -2368,15 +2392,48 @@ fn bgr(rgb: Option<(u8, u8, u8)>) -> [u8; 4] {
 /// `Brc`: `cv`(4) + `dptLineWidth`(1) + `brcType`(1) + `dptSpace`(1) + flags(1),
 /// plus the Word 6/95 `Brc80` twin that names an `ico` palette index instead.
 fn push_border(out: &mut Vec<u8>, sprm: u16, twin: u16, border: Border) {
+    push_sprm(out, sprm, &[8]);
+    out.extend_from_slice(&brc(Some(border)));
+    push_sprm(out, twin, &brc80(Some(border)));
+}
+
+/// A `Shd` operand for `sprmTDefTableShd`. A cell with no shading needs
+/// `0xFF000000` in both colour slots, Word's "automatic": zero there means
+/// black, and Word fills the cell with it.
+fn table_shd(shading: Shading) -> [u8; 10] {
+    let colour = |rgb: Option<(u8, u8, u8)>| match rgb {
+        Some((r, g, b)) => [r, g, b, 0],
+        None => [0, 0, 0, 0xFF],
+    };
+    let mut op = [0u8; 10];
+    op[..4].copy_from_slice(&colour(shading.foreground));
+    op[4..8].copy_from_slice(&colour(shading.background));
+    op[8..].copy_from_slice(&shading.pattern.to_le_bytes());
+    op
+}
+
+/// `Brc`: `cv`(4) + `dptLineWidth` + `brcType` + `dptSpace` + flags.
+fn brc(border: Option<Border>) -> [u8; 8] {
     let mut op = [0u8; 8];
+    let Some(border) = border else {
+        return op;
+    };
     op[..4].copy_from_slice(&bgr(border.colour));
     op[4] = border.width;
     op[5] = border.kind;
     op[6] = border.space & 0x1F;
-    push_sprm(out, sprm, &[8]);
-    out.extend_from_slice(&op);
-    let ico = colour_ico(border.colour.unwrap_or((0, 0, 0)));
-    push_sprm(out, twin, &[border.width, border.kind, ico, border.space & 0x3F]);
+    op
+}
+
+/// `Brc80`: the Word 6/95 form, which names an `ico` palette index.
+fn brc80(border: Option<Border>) -> [u8; 4] {
+    match border {
+        Some(border) => {
+            let ico = colour_ico(border.colour.unwrap_or((0, 0, 0)));
+            [border.width, border.kind, ico, border.space & 0x3F]
+        }
+        None => [0; 4],
+    }
 }
 
 /// `TDefTableOperand`: a zero lead byte, `itcMac`, then `itcMac + 1` cell
@@ -2404,6 +2461,10 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
     /// `itcMac + 1` cell centres in twips, measured from the left margin.
     pub centres: Vec<i16>,
+    /// The borders around and inside the table, on every row-end paragraph.
+    pub borders: Option<TableBorders>,
+    /// Per-cell shading, indexed by row then column.
+    pub shading: Vec<Vec<Option<Shading>>>,
 }
 
 impl Table {
@@ -2416,18 +2477,51 @@ impl Table {
                 .map(|r| r.iter().map(|c| (*c).to_string()).collect())
                 .collect(),
             centres: (0..=columns).map(|i| (i as i16) * 1440).collect(),
+            borders: None,
+            shading: Vec::new(),
         }
+    }
+
+    /// Draw `border` on every edge, inside ones included.
+    pub fn borders(mut self, borders: TableBorders) -> Self {
+        self.borders = Some(borders);
+        self
+    }
+
+    /// Fill one cell with a colour (or a pattern, when `shading.pattern` says so).
+    pub fn cell_shading(mut self, row: usize, column: usize, shading: Shading) -> Self {
+        while self.shading.len() <= row {
+            self.shading.push(Vec::new());
+        }
+        let line = &mut self.shading[row];
+        while line.len() <= column {
+            line.push(None);
+        }
+        line[column] = Some(shading);
+        self
     }
 
     /// The paragraphs this table turns into: one per cell, one per row end.
     pub fn paragraphs(&self) -> Vec<Paragraph> {
         let mut out = Vec::new();
         let props = ParaProps { in_table: Some(true), ..ParaProps::default() };
-        for row in &self.rows {
+        let columns = self.centres.len().saturating_sub(1);
+        for (r, row) in self.rows.iter().enumerate() {
             for cell in row {
                 out.push(Paragraph::cell(vec![Run::new(cell.clone())], props.clone()));
             }
-            out.push(Paragraph::row_end(&self.centres));
+            // The table's borders and its cell shading live on the row-end
+            // paragraph, in the `TAP`, so every row end repeats them.
+            let mut end = Paragraph::row_end(&self.centres);
+            end.props.table_borders = self.borders;
+            if let Some(line) = self.shading.get(r) {
+                if line.iter().any(Option::is_some) {
+                    end.props.cell_shading = (0..columns)
+                        .map(|c| line.get(c).copied().flatten().unwrap_or_default())
+                        .collect();
+                }
+            }
+            out.push(end);
         }
         out
     }
@@ -3202,6 +3296,37 @@ mod tests {
         assert_eq!(found, want);
         // The exact rule really is the negative half of `dyaLine`.
         assert_eq!(LineSpacing::Exactly(360).lspd(), (0u16.wrapping_sub(360), 0));
+    }
+
+    #[test]
+    fn table_borders_and_cell_shading_round_trip() {
+        // `sprmTTableBorders` (0xD613) keeps all six edges on the row-end
+        // paragraph; `sprmTDefTableShd` (0xD670) keeps one `Shd` per cell.
+        let red = Border::single(8, (0xFF, 0, 0));
+        // Not black: `0x00BBGGRR` zero means "automatic", so a black border
+        // and no colour at all are the same word in the file.
+        let thin = Border::single(4, (0, 0, 0xFF));
+        let table = Table::new(&[&["A1", "B1"], &["A2", "B2"]])
+            .borders(TableBorders { inside_h: Some(thin), inside_v: Some(thin), ..TableBorders::boxed(red) })
+            .cell_shading(0, 0, Shading::fill((0xFF, 0xFF, 0)));
+        let bytes = write_table_document("above", &table, "below");
+        let doc = crate::parse(&bytes).expect("parse back");
+        let ends: Vec<_> = doc
+            .para_runs
+            .iter()
+            .filter(|r| r.props.ttp == Some(true))
+            .collect();
+        assert_eq!(ends.len(), 2, "one row-end paragraph per row");
+        let borders = ends[0].props.table_borders.expect("borders");
+        assert_eq!(borders.top, Some(red));
+        assert_eq!(borders.right, Some(red));
+        assert_eq!(borders.inside_h, Some(thin));
+        assert_eq!(borders.inside_v, Some(thin));
+        assert_eq!(ends[0].props.cell_shading.len(), 2);
+        assert_eq!(ends[0].props.cell_shading[0].background, Some((0xFF, 0xFF, 0)));
+        assert_eq!(ends[0].props.cell_shading[1], Shading::default());
+        // The second row carries the borders but no shading of its own.
+        assert!(ends[1].props.cell_shading.is_empty());
     }
 
     #[test]
