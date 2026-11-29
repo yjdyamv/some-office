@@ -33,7 +33,11 @@ try {
                 $v = $s.Values
                 if ($v -is [System.Array]) { $vals = ($v -join ",") } else { $vals = "" + $v }
             } catch { $vals = "<none>" }
-            Write-Host ("  series " + $j + ": name=[" + $s.Name + "] values=[" + $vals + "]")
+            try {
+                $c = $s.XValues
+                if ($c -is [System.Array]) { $cats = ($c -join ",") } else { $cats = "" + $c }
+            } catch { $cats = "<none>" }
+            Write-Host ("  series " + $j + ": name=[" + $s.Name + "] values=[" + $vals + "] cats=[" + $cats + "]")
         }
     }
     $wb.Close($false)

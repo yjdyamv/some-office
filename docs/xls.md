@@ -451,14 +451,14 @@ C_Line    1018 len=2 00 00
 ```rust
 for chart in &wb.charts {
     println!("{} {}", chart.kind_name(), chart.summary());
-    // line "CHART-TITLE-XLS" series=["Sales"] axes=["月份", "Sales"]
+    // line "CHART-TITLE-XLS" series=["Sales"] data=B2:B4 cats=A2:A4 axes=["月份", "Sales"]
 }
 ```
 
 ```console
 $ officedump info samples/ms/chart.xls | tail -2
 charts      1
-chart       @15792    line "CHART-TITLE-XLS" series=["Sales"] axes=["月份", "Sales"]
+chart       @15792    line "CHART-TITLE-XLS" series=["Sales"] data=B2:B4 cats=A2:A4 axes=["月份", "Sales"]
 ```
 
 ## 14. 已知坑
@@ -2273,8 +2273,11 @@ chartobjects=1
 chart 1: type=4 hastitle=True
   title=[WRITER-CHART]
   series=1
-  series 1: name=[Sales] values=[10,20,30,40,50,60]
+  series 1: name=[Sales] values=[10,20,30,40,50,60] cats=[Jan,Feb,Mar,Apr,May,Jun]
 ```
+
+`cats=` 是 `SeriesCollection().XValues`：第一块图表用 `ChartSpec::categories`
+把类别指到 `A2:A7`，第二块没给，Excel 就自己编 1…6（见 §33.9）。
 
 六种类型都验过：`type=4`（折线）、`51`（柱形）、`57`（条形）、`5`（饼）、`1`
 （面积）、`-4120`（圆环），标题、系列名、数值全部正确。
@@ -2308,10 +2311,10 @@ Excel 不会把所有框塞进同一条 `MSODRAWING`。它的排法是：
 chartobjects=2
 chart 1: type=4 hastitle=True
   title=[WRITER-CHART]
-  series 1: name=[Sales] values=[10,20,30,40,50,60]
+  series 1: name=[Sales] values=[10,20,30,40,50,60] cats=[Jan,Feb,Mar,Apr,May,Jun]
 chart 2: type=51 hastitle=True
   title=[WRITER-SECOND]
-  series 1: name=[Sales] values=[10,20,30,40,50,60]
+  series 1: name=[Sales] values=[10,20,30,40,50,60] cats=[1,2,3,4,5,6]
 ```
 
 ### 33.8 读侧怎么区分标题和系列名
@@ -2328,3 +2331,35 @@ chart 2: type=51 hastitle=True
 单测：`write::style_tests::{a_chart_brings_a_drawing_group_a_frame_and_its_substream,
 two_charts_get_two_frames_and_two_substreams, a_workbook_without_a_chart_has_no_drawing_group}`、
 `lib::tests::reads_two_charts_from_the_written_sample`。
+
+### 33.9 读侧的数据引用
+
+图表指向单元格区域的记录也是 `0x1051`（和 `SeriesText` 的描述符同一个编号），
+靠首字节分身份：
+
+| `body[0]` | 长度 | 含义 |
+|---|---|---|
+| `0x01` | 19 | 数值区域 |
+| `0x02` | 19 | 类别区域 |
+| `0x00` | 8 | 系列名描述符（没有区域） |
+| `0x02` | **8** | 「类别就是 1、2、3…」，同样没有区域 |
+
+前 3 个字节之后是 10 字节的头，**末尾 8 字节是 `Ref8U`**，字段顺序是
+`rwFirst, rwLast, colFirst, colLast`（都 0 基）——注意行在列**前**，写成
+`rw, col, rw, col` 会把 `B2:B7` 读成 `G2:B2`（这次就踩了）。
+
+所以「长度 > 8」是判断有没有区域的前提：8 字节那条是「自动编号」，别拿它的
+尾 8 字节当 `Ref8U`。
+
+```rust
+let chart = &wb.charts[0];
+assert_eq!(chart.values.unwrap().a1(), "B2:B7");       // 数值
+assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
+```
+
+真 Excel 的样本 `samples/ms/chart.xls` 读出来是 `data=B2:B4 cats=A2:A4`，与
+工作表里的数据逐格对得上；我们自己写出的文件给类别时是 `cats=A2:A7`，不给时
+`categories == None`（Excel 里显示 1…6）。
+
+单测：`lib::tests::reads_a_chart_cell_links_from_the_excel_sample`、
+`write::style_tests::a_chart_round_trips_its_cell_ranges`。

@@ -1044,6 +1044,7 @@ line two").author("amy"),
         }
         let charts = [
             ChartSpec::new(ChartKind::Line, (1, 6, 1, 1), (8, 0))
+                .categories(1, 6, 0)
                 .title("WRITER-CHART")
                 .series("Sales"),
             ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (8, 6))

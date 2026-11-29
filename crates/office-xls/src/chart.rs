@@ -74,8 +74,50 @@ pub struct Chart {
     pub axis_titles: Vec<String>,
     /// Series names.
     pub series: Vec<String>,
+    /// The cells the series values are read from (`0x1051` with id 1).
+    pub values: Option<CellRange>,
+    /// The cells the category labels are read from (`0x1051` with id 2).
+    pub categories: Option<CellRange>,
     /// Offset of this chart's `BOF` record in the workbook stream.
     pub offset: u32,
+}
+
+/// A rectangular cell range a chart points at.
+///
+/// BIFF stores it as a `Ref8U`: four `u16`, all zero based —
+/// `rwFirst, rwLast, colFirst, colLast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellRange {
+    pub first_row: u16,
+    pub last_row: u16,
+    pub first_col: u16,
+    pub last_col: u16,
+}
+
+impl CellRange {
+    /// Parse the eight trailing bytes of a chart link record.
+    fn from_ref8u(data: &[u8]) -> Option<Self> {
+        let d = data.get(data.len().checked_sub(8)?..)?;
+        Some(Self {
+            first_row: u16::from_le_bytes([d[0], d[1]]),
+            last_row: u16::from_le_bytes([d[2], d[3]]),
+            first_col: u16::from_le_bytes([d[4], d[5]]),
+            last_col: u16::from_le_bytes([d[6], d[7]]),
+        })
+    }
+
+    /// `B2:B7` for the range.
+    pub fn a1(&self) -> String {
+        let (c0, c1) = (
+            crate::formula::col_name(self.first_col),
+            crate::formula::col_name(self.last_col),
+        );
+        format!(
+            "{c0}{}:{c1}{}",
+            self.first_row + 1,
+            self.last_row + 1
+        )
+    }
 }
 
 impl Chart {
@@ -91,6 +133,12 @@ impl Chart {
         }
         if !self.series.is_empty() {
             s.push_str(&format!(" series={:?}", self.series));
+        }
+        if let Some(r) = &self.values {
+            s.push_str(&format!(" data={}", r.a1()));
+        }
+        if let Some(r) = &self.categories {
+            s.push_str(&format!(" cats={}", r.a1()));
         }
         if !self.axis_titles.is_empty() {
             s.push_str(&format!(" axes={:?}", self.axis_titles));
@@ -153,6 +201,24 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
             REC_BEGIN => depth += 1,
             REC_END => depth = depth.saturating_sub(1),
             REC_TITLE_FRAME => framed = true,
+            // A link to cells: id 1 is the series values, id 2 the categories,
+            // id 0 the series-name descriptor (which carries no range).
+            REC_CHART_LINK => {
+                // The 8-byte form carries flags only — "categories are 1, 2, 3…" —
+                // so a range needs the longer record that ends with a `Ref8U`.
+                if rec.data.len() <= 8 {
+                    continue;
+                }
+                if let Some(id @ (1 | 2)) = rec.data.first().copied() {
+                    if let Some(r) = CellRange::from_ref8u(rec.data) {
+                        if id == 1 {
+                            chart.values = Some(r);
+                        } else {
+                            chart.categories = Some(r);
+                        }
+                    }
+                }
+            }
             REC_SERIES_TEXT => {
                 let Some(s) = text(rec.data) else { continue };
                 if !std::mem::take(&mut framed) {

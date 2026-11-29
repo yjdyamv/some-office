@@ -3435,6 +3435,27 @@ here");
     /// first one declares every frame's length, then each further frame gets a
     /// record of its own between the charts. Writing them in one record made
     /// Excel draw only the first chart (`docs/xls.md` §33.6).
+    /// The link records the reader decodes: giving the chart categories turns
+    /// the template's "number the points" link into a real cell range.
+    #[test]
+    fn a_chart_round_trips_its_cell_ranges() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let charts = [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0))
+            .categories(1, 6, 0)
+            .title("RANGES")];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = wb.charts.first().expect("one chart");
+        assert_eq!(chart.values.expect("values").a1(), "B2:B7");
+        assert_eq!(chart.categories.expect("categories").a1(), "A2:A7");
+
+        // Without categories the "1, 2, 3…" link stays, and no range is read.
+        let charts = [ChartSpec::new(ChartKind::Pie, (1, 6, 1, 1), (2, 0))];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        assert_eq!(wb.charts[0].categories, None);
+    }
+
     #[test]
     fn two_charts_get_two_frames_and_two_substreams() {
         let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];

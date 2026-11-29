@@ -3709,6 +3709,22 @@ mod tests {
         assert_eq!(wb.charts[1].kind, Some(chart::ChartKind::Column));
         assert_eq!(wb.charts[1].title.as_deref(), Some("WRITER-SECOND"));
         assert_eq!(wb.charts[1].series, ["Sales"]);
+        // The writer plots `(1, 6, 1, 1)`; the sample gave no categories, and
+        // the template's 8-byte "number the points 1, 2, 3…" link says so.
+        let values = wb.charts[0].values.expect("values range");
+        assert_eq!(values.a1(), "B2:B7");
+        assert_eq!(values, wb.charts[1].values.expect("values range"));
+        assert_eq!(wb.charts[0].categories, None);
+    }
+
+    /// Excel's own chart sample: the two `Ref8U` links decode to the ranges the
+    /// sheet really plots (`B2:B4` values, `A2:A4` categories).
+    #[test]
+    fn reads_a_chart_cell_links_from_the_excel_sample() {
+        let Some(wb) = sample_file("chart.xls") else { return };
+        let chart = wb.charts.first().expect("one chart");
+        assert_eq!(chart.values.expect("values range").a1(), "B2:B4");
+        assert_eq!(chart.categories.expect("category range").a1(), "A2:A4");
     }
 
 #[test]
