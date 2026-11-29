@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 307 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 311 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -164,7 +164,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | `.doc` 域 | ✅ 读：`Doc::fields()` 列全部域（指令 + 缓存结果，含嵌套 `IF { PAGE }`、`TOC`、`SEQ`），`officedump fields`（doc.md §14.14.1）；写：`field(code, cached)` 手写任意域 |
 | 文档属性 | ✅ 三种格式共用 `office-oleps`：写 `Documents::summary(Summary)` / `.doc_summary(DocSummary)`、`write_workbook_with`、`write_presentation_with`，读 `Doc::summary` / `Workbook::summary` / `Presentation::summary`（`SummaryInformation` / `DocumentSummaryInformation` 两条流：标题、作者、关键字、模板、修订号、公司、经理、时间、页数/字数；真 Word / Excel / PowerPoint 另存后全部保留，doc.md §14.17、xls.md §28、ppt.md §9.27） |
 | 批注 | ✅ .doc 读：`Doc::comments`（`DocComment { anchor, initials, text }`，`PlcfandRef`/`PlcfandTxt` + `ATRDPre10` + `GrpXstAtnOwners`）；写：`Documents::comments(&[CommentSpec])`，正文用 `COMMENT_MARK`（`U+0006`）标锚点，真 Word 读回验证（doc.md §14.16）；.xls 见 `Sheet::comments`（只读） |
-| 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对）；写：`SlideSpec::with_notes` 生成 `Notes` 页，真 PowerPoint 读回验证（ppt.md §9.25） |
+| 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对），文本样式按 `TextMasterStyleAtom` instance 2 继承；写：`SlideSpec::with_notes` 生成 `Notes` 页，形状不带 run 属性，字号/颜色/对齐全部继承母版，真 PowerPoint 读回验证（ppt.md §9.25、§9.25.1） |
 | .ppt 文字格式 | ✅ `StyleTextPropAtom`：粗/斜/下划线/字号/颜色/对齐，`html` 输出内联样式；微软样本与 WPS 样本都对拍通过 |
 | .ppt 占位符继承 | ✅ 主母版 `TextMasterStyleAtom`（`recInstance` 定类型、按缩进级别查表），run 未写的属性从母版补（`你好.ppt` 标题 44pt、正文 28/24/20/18 阶梯） |
 | 图片 | ✅ 读：.ppt `Pictures` 流、.doc `Data` 流（sprmCPicLocation）→ PNG/JPEG/GIF/BMP/TIFF/EMF/WMF 原样导出；写：.doc 内联图片、.ppt 图片形状（Word/PowerPoint 已验证） |
@@ -220,7 +220,6 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |
 | 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`，§33.10）；不读图例位置与标签格式（写侧能画图例：`ChartSpec::legend`） |
 | 无公式求值 | 只还原公式文本，不计算（缓存值来自文件） |
-| .ppt 备注页不继承母版样式 | 生成的备注页只放一个文本形状；样式取自 `text_shape` 的固定属性表，不查 NotesMaster 的 `TextMasterStyleAtom` |
 | .ppt 母版第 5 级可能缺属性 | 部分 `0x0FA3` 尾部字段宽度与规范不符，最后一级解不出时留空而不猜 |
 | BIFF5 只测了合成流 | ~~已关闭~~：`samples/ms/excel95.xls` 是真正的 BIFF5（`0x0500`），并据此发现 BIFF5 的 `ptgRef` 编码与 BIFF8 不同（§12.1） |
 

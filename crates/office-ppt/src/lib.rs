@@ -231,8 +231,8 @@ impl TextKind {
 /// Character- and paragraph-level formatting of a run of text.
 ///
 /// `None` means "not specified by this run" — the value is inherited from the
-/// placeholder's `TextMasterStyleAtom` on the main master, which this crate
-/// does not resolve.
+/// placeholder's `TextMasterStyleAtom` on the main master, see
+/// [`inherit_master_styles`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextFormat {
     pub bold: Option<bool>,
@@ -576,10 +576,14 @@ pub fn parse_stream(data: &[u8], current_user: Option<&[u8]>) -> Result<Presenta
     attach_notes(data, doc, &persist, &mut slides);
 
     // 4. Placeholder styles live on the main master and are inherited by every
-    //    run that does not state the property itself.
+    //    run that does not state the property itself — the notes text too: the
+    //    notes page is a placeholder of the notes master, and the notes master
+    //    keeps no `Environment` of its own, so its styles are the main master's
+    //    `TextMasterStyleAtom` instance 2 (docs/ppt.md §9.25).
     let master_styles = main_master_styles(data, &persist, &top);
     for slide in &mut slides {
         inherit_master_styles(&master_styles, &mut slide.texts);
+        inherit_master_styles(&master_styles, &mut slide.notes);
     }
 
     Ok(Presentation {
@@ -627,12 +631,12 @@ fn main_master_styles(
 }
 
 /// Which placeholder a master style atom belongs to, from its `recInstance`.
+///
+/// `recInstance` is a `TextTypeEnum`, the same enumeration a shape's
+/// `TextHeaderAtom` carries (MS-PPT 2.9.46), so it maps the same way:
+/// `0x0002` is the **notes** style, and 4 (not 0) is "other text".
 fn master_style_kind(instance: u16) -> TextKind {
-    match instance {
-        0 | 4 => TextKind::Title,
-        1 | 5 => TextKind::Body,
-        _ => TextKind::Other,
-    }
+    TextKind::from_atom(u32::from(instance))
 }
 
 fn collect_master_styles(
@@ -1810,6 +1814,28 @@ mod tests {
         // placeholder was handed to slide 1.
         let pres = crate::open("../../samples/written-transitions.ppt").expect("open");
         assert!(pres.slides.iter().all(|s| s.notes.is_empty()));
+    }
+
+    /// `TextMasterStyleAtom.recInstance` is a `TextTypeEnum`, so instance 2 is
+    /// the **notes** style and 4 is "other text" — not title, and not "other"
+    /// either. Before the mapping was corrected, notes text inherited nothing
+    /// and "other" text took the 12 pt notes size.
+    #[test]
+    fn each_text_type_inherits_its_own_master_style() {
+        let pres = crate::open("../../samples/notes.ppt").expect("open");
+        let size = |kind: TextKind| {
+            pres.master_styles
+                .get(&kind)
+                .and_then(|levels| levels.first())
+                .and_then(|f| f.size)
+        };
+        assert_eq!(size(TextKind::Title), Some(36));
+        assert_eq!(size(TextKind::Body), Some(18));
+        assert_eq!(size(TextKind::Notes), Some(12));
+        assert_eq!(size(TextKind::Other), Some(18));
+        let notes = &pres.slides[0].notes;
+        assert!(!notes.is_empty(), "the sample has speaker notes");
+        assert!(notes.iter().all(|r| r.format.size == Some(12)));
     }
 
     #[test]

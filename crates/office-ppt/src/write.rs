@@ -855,14 +855,8 @@ pub fn slide_record_with_transition(
 pub fn notes_record(cluster: u16, slide_id: u32, text: &str) -> Vec<u8> {
     let base = (cluster as u32) << 10;
     // The notes placeholder sits below the slide thumbnail, as in a real deck.
-    let shape = text_shape(
-        base + 1,
-        TEXT_TYPE_NOTES,
-        text,
-        [0x0AD4, 0x01B0, 0x0F30],
-        12,
-        false,
-    );
+    // No run properties: the notes master styles the text (docs/ppt.md §9.25).
+    let shape = inheriting_text_shape(base + 1, TEXT_TYPE_NOTES, text, [0x0AD4, 0x01B0, 0x0F30]);
     let mut atom = Vec::new();
     atom.extend_from_slice(&u32b(slide_id));
     atom.extend_from_slice(&u32b(7));
@@ -1441,6 +1435,30 @@ pub fn text_shape(
     size_points: u16,
     centred: bool,
 ) -> Vec<u8> {
+    text_shape_with(spid, text_type, text, anchor, Some((size_points, centred)))
+}
+
+/// A text shape that states **no** run properties: the size, colour, typeface,
+/// alignment and indents all come from the master's `TextMasterStyleAtom` for
+/// `text_type` (MS-PPT 2.9.46, docs/ppt.md §9.25). Notes pages use this, so
+/// their text follows the notes master instead of a table baked into this
+/// crate.
+pub fn inheriting_text_shape(
+    spid: u32,
+    text_type: u32,
+    text: &str,
+    anchor: [i16; 3],
+) -> Vec<u8> {
+    text_shape_with(spid, text_type, text, anchor, None)
+}
+
+fn text_shape_with(
+    spid: u32,
+    text_type: u32,
+    text: &str,
+    anchor: [i16; 3],
+    style_props: Option<(u16, bool)>,
+) -> Vec<u8> {
     let mut sp = Vec::new();
     sp.extend_from_slice(&u32b(spid));
     sp.extend_from_slice(&u32b(0x0A20)); // fHaveAnchor | fHaveSpt
@@ -1497,11 +1515,23 @@ pub fn text_shape(
     let mut style = Vec::new();
     style.extend_from_slice(&u32b(cch)); // TextPFRun count
     style.extend_from_slice(&0u16.to_le_bytes()); // indentLevel
-    style.extend_from_slice(&u32b(0x0000_0800)); // PFMasks: textAlignment
-    style.extend_from_slice(&(if centred { 1u16 } else { 0 }).to_le_bytes());
+    // A zero mask states nothing, so that property comes from the master's
+    // `TextMasterStyleAtom` instead of from this run.
+    match style_props {
+        Some((_, centred)) => {
+            style.extend_from_slice(&u32b(0x0000_0800)); // PFMasks: textAlignment
+            style.extend_from_slice(&(if centred { 1u16 } else { 0 }).to_le_bytes());
+        }
+        None => style.extend_from_slice(&0u32.to_le_bytes()),
+    }
     style.extend_from_slice(&u32b(cch)); // TextCFRun count
-    style.extend_from_slice(&u32b(0x0002_0000)); // CFMasks: fontSize
-    style.extend_from_slice(&size_points.to_le_bytes());
+    match style_props {
+        Some((size_points, _)) => {
+            style.extend_from_slice(&u32b(0x0002_0000)); // CFMasks: fontSize
+            style.extend_from_slice(&size_points.to_le_bytes());
+        }
+        None => style.extend_from_slice(&0u32.to_le_bytes()),
+    }
 
     // ASCII goes into the byte atom, exactly as PowerPoint writes it.
     let text_atom = if text.is_ascii() {
@@ -2706,6 +2736,57 @@ mod generated_tests {
         assert_eq!(&atoms[1][0..4], &2500u32.to_le_bytes(), "slideTime in ms");
         assert_eq!(atoms[1][9], 5, "dissolve");
         assert_eq!(atoms[1][11], 0x04, "advance on its own");
+    }
+
+    /// The notes shape states no run properties, so the 12 pt the reader
+    /// reports is the notes master's `TextMasterStyleAtom` instance 2 — the
+    /// inheritance the reader implements for every placeholder kind.
+    #[test]
+    fn notes_text_takes_its_style_from_the_master() {
+        let bytes = write_presentation(&[
+            SlideSpec::new("slide").with_body(&["b"]).with_notes(&["a note"])
+        ])
+        .expect("write");
+        let pres = open(&bytes);
+        let notes = &pres.slides[0].notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text.trim_end(), "a note");
+        assert_eq!(notes[0].format.size, Some(12), "the master's notes size");
+        assert_eq!(notes[0].format.align, Some(0), "left, from the master");
+        assert_eq!(notes[0].format.colour, Some((0, 0, 0)));
+
+        // The shape itself carries no masks: both runs inherit everything.
+        // (The notes page sits past the linear record chain, so the atom is
+        // checked on the shape the writer builds for it.)
+        let shape = inheriting_text_shape(0x401, TEXT_TYPE_NOTES, "a note", [0; 3]);
+        let mut styles = Vec::new();
+        styles_after_text(&shape, 0, shape.len(), b"a note", &mut styles);
+        assert_eq!(styles.len(), 1, "one notes shape");
+        let style = &styles[0];
+        let u32_at = |at: usize| u32::from_le_bytes(style[at..at + 4].try_into().unwrap());
+        assert_eq!(style.len(), 18, "two runs, no property data");
+        let cch = "a note".chars().count() as u32 + 1; // the paragraph mark
+        assert_eq!(u32_at(0), cch, "the paragraph run counts the mark");
+        assert_eq!(u32_at(6), 0, "PFMasks: nothing stated");
+        assert_eq!(u32_at(10), cch, "the character run counts the mark");
+        assert_eq!(u32_at(14), 0, "CFMasks: nothing stated");
+    }
+
+    /// The payloads of the style atoms that follow `text` in the stream.
+    fn styles_after_text(stream: &[u8], start: usize, end: usize, text: &[u8], out: &mut Vec<Vec<u8>>) {
+        let mut last: Option<Vec<u8>> = None;
+        for rec in crate::records(stream, start, end) {
+            match rec.kind {
+                RT_TEXT_BYTES_ATOM | RT_TEXT_CHARS_ATOM => last = Some(rec.payload(stream).to_vec()),
+                RT_STYLE_TEXT_PROP_ATOM if last.as_deref() == Some(text) => {
+                    out.push(rec.payload(stream).to_vec());
+                }
+                k if rec.is_container() || k == crate::RT_OFFICEART_CLIENT_TEXTBOX => {
+                    styles_after_text(stream, rec.offset + 8, rec.offset + 8 + rec.len, text, out);
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]

@@ -14,7 +14,10 @@ try {
         $n = ""
         try {
           foreach ($sh in $s.NotesPage.Shapes) {
-            if ($sh.HasTextFrame -eq -1 -and $sh.TextFrame.HasText -eq -1) { $n += "[" + $sh.TextFrame.TextRange.Text + "]" }
+            if ($sh.HasTextFrame -eq -1 -and $sh.TextFrame.HasText -eq -1) {
+              $r = $sh.TextFrame.TextRange
+              $n += "[" + $r.Text + "] size=" + $r.Font.Size + " bold=" + $r.Font.Bold + " colour=" + $r.Font.Color.RGB
+            }
           }
         } catch { $n = "<err $($_.Exception.Message)>" }
         "  slide $($s.SlideIndex) notes: $n"

@@ -387,15 +387,25 @@ for (start, end, fmt) in runs {
 
 ### 记录形状
 
-主母版的 `PPDrawing` 里有 8 个 `0x0FA3`，`recInstance` 就是"样式类型"：
+主母版的 `PPDrawing` 里有 8 个 `0x0FA3`，`recInstance` 是**`TextTypeEnum`**
+（和形状的 `TextHeaderAtom.textType` 同一套枚举，MS-PPT 2.9.46）：
 
-| instance | 含义 | 级别数 |
+| instance | 含义 | 实测级别数 |
 |---|---|---|
-| 0 / 4 | 标题 | 1 |
-| 1 / 5 | 正文 | 5 |
-| 2、6、7、8 | 其他形状 | 5 或 1 |
+| 0 | 标题 | 1 |
+| 1 | 正文 | 5 |
+| 2 | **备注** | 5 |
+| 4 | **其他文本** | 5 |
+| 5 / 6 | 居中正文 / 居中标题 | 5 或 1 |
+| 7 / 8 | 半宽正文 / 四分之一正文 | 5 或 1 |
 
-实例号 0/1 是母版自己的占位符，4/5 是"九级样式"那一套；两者都在时取小的那个。
+`TextKind` 把 5–8 折回正文/标题，所以同一个 kind 上会出现多个 atom；`or_insert`
+让先出现的（0/1，母版自己的占位符）赢。
+
+**踩过的坑**：早先把 instance 按"0/4 标题、1/5 正文、其余其他"映射，结果
+instance 2（备注）被当成"其他文本"，备注 run 一条样式都继承不到，而"其他文本"
+（4）反而拿到了备注的 12 磅。修好后 `samples/notes.ppt` 读出标题 36、正文 18、
+备注 12、其他 18 磅（`lib.rs::tests::each_text_type_inherits_its_own_master_style`）。
 
 payload 是 `cLevels u16`，然后**每个级别**依次一个 `TextPFException`
 （掩码 + 字段）和一个 `TextCFException`——和 `StyleTextPropAtom` 的 run 不同，
@@ -444,7 +454,9 @@ for run in &deck.slides[0].texts {
 2. **级别 4 有时解不出来**：部分 atom 的尾部字段宽度和规范对不上（`0x0FA3`
    的 62 字节变体末尾多 2 字节），所以最后一级可能缺属性。缺就缺，不要瞎猜——
    继承是"补默认值"，宁可少补也不能补错。
-3. 备注页用的是 **NotesMaster**，不是主母版，本仓库不处理它的样式继承。
+3. 备注页的样式同样来自**主母版**：备注母版（`NotesContainer`）自己没有
+   `Environment`，PowerPoint 把备注文本的样式放在主母版 `0x0FA3` 的 instance 2
+   里（§9.25）。
 
 ## 9. Rust API
 
@@ -1580,10 +1592,40 @@ picture_size_comes_from_the_client_anchor}` 继续覆盖生成路径，
 `slide 3 notes: [first note paragraph\rsecond note paragraph]`，第 2 页没有备注（PowerPoint
 显示的是备注母版自带的页码占位符）。
 
-公开 API：`SlideSpec::with_notes(&[&str])`（一段一行）、`notes_record(cluster, slide_id, text)`、
+### 9.25.1 备注文本的样式：继承母版，而不是写死
+
+备注页是备注母版的一个占位符，所以它的字号、颜色、对齐都该由母版的
+`TextMasterStyleAtom` 决定。母版里这一条是 **instance 2**（`TextTypeEnum` 的
+"notes"，§8.2）—— 备注母版对象 (`0x03F0 NotesContainer`) 本身不带 `Environment`，
+样式统一挂在主母版上。
+
+因此写入器给备注形状写的是**零掩码**的 `StyleTextPropAtom`（`inheriting_text_shape`：
+两段的 `PFMasks`/`CFMasks` 都是 0，操作数一个都不带），PowerPoint 于是回落到
+母版的 12 磅、左对齐、黑色。读侧也照样把母版的值填进 `slide.notes`：
+
+```rust
+let pres = office_ppt::open("samples/written-notes.ppt")?;
+println!("{:?}", pres.slides[0].notes[0].format);
+// TextFormat { bold: Some(false), size: Some(12), colour: Some((0, 0, 0)),
+//              typeface: Some(0), align: Some(0), level: Some(0), .. }
+```
+
+真 PowerPoint 2016 读回（`tools/check_notes.ps1 samples/written-notes.ppt`）：
+`size=12 bold=0 colour=0`，与写死 12 磅时的输出一致 —— 也就是说这个改动不改变
+PowerPoint 里的观感，只是把"值从哪来"修正了：
+
+```text
+OK  written-notes.ppt slides=3 path=C:\Program Files\Microsoft Office\Root\Office16
+  slide 1 notes: [remember to mention the shape tree] size=12 bold=0 colour=0
+  slide 3 notes: [first note paragraph<CR>second note paragraph] size=12 bold=0 colour=0
+```
+
+公开 API：`inheriting_text_shape(spid, text_type, text, anchor)`（零掩码的文本形状）、
+`SlideSpec::with_notes(&[&str])`（一段一行）、`notes_record(cluster, slide_id, text)`、
 `slide_record_with_notes(cluster, master, notes, flags, &shapes)`、`DeckLists { masters, slides, notes }`
 （`document_with` 的新参数）。单测：`write::generated_tests::{notes_pages_round_trip,
-notes_atoms_share_the_slide_id}`。
+notes_atoms_share_the_slide_id, notes_text_takes_its_style_from_the_master}`、
+`lib.rs::tests::each_text_type_inherits_its_own_master_style`。
 
 ## 9.26 幻灯片切换效果
 
