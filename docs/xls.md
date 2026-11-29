@@ -2386,3 +2386,37 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 条）。
 
 单测：`chart::tests::legend_and_data_labels_are_presence_flags`。
+
+### 33.11 坐标轴刻度：五个数加五个自动位
+
+值轴的刻度是 `ValueAxis`（`0x101F`，42 字节）：**五个 `f64` 后跟两个字节
+的标志字**，标志字的低五位**置位表示该数「自动」**：
+
+| 偏移 | 内容 |
+|---|---|
+| `0..8` | 最小值（`MinimumScale`） |
+| `8..16` | 最大值（`MaximumScale`） |
+| `16..24` | 主要刻度（`MajorUnit`） |
+| `24..32` | 次要刻度（`MinorUnit`） |
+| `32..40` | 另一轴的交点（`CrossesAt`） |
+| `40..42` | 标志：bit0 最小值、bit1 最大值、bit2 主要刻度、bit3 次要刻度、bit4 交点自动；bit8 恒 1 |
+
+因此全自动的轴是「五个人零 + 标志 `0x011f`」，把最小值/最大值/主要刻度钉成
+7 / 123 / 11 时标志变 `0x0118`（次要刻度与交点仍自动），前 24 字节就是那三个
+`f64`。实测（`$ch.Axes(2).MinimumScale = 7` 等）：
+
+```
+0000  00 00 00 00 00 00 1c 40  00 00 00 00 00 c0 5e 40
+0010  00 00 00 00 00 00 26 40  00 00 …（后两个 f64 与标志 18 01）
+```
+
+读侧 `Chart.value_axis: Option<AxisScale>`（`None` = 没有值轴，饼图/圆环图），
+`AxisScale{min, max, major, minor}` 每个字段 `None` 表示自动，`describe()` 给
+`7..123/11` 或 `auto`。写侧 `ChartSpec::axis(min, max, major)` 打这三个 `f64`
+并把标志字的低三位清零（次要刻度、交点保持自动）。
+
+真 Excel 2016 读回 `samples/written-chart.xls`：第一张图 `axis=[0..100/20]`
+（钉的），第二张 `axis=[0..70/10]`（Excel 自己算的，与写下的一致）。
+
+单测：`chart::tests::value_axis_reads_the_five_numbers_and_their_automatic_bits`、
+`write::style_tests::a_chart_can_pin_its_value_axis`。

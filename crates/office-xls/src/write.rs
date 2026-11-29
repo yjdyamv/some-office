@@ -35,7 +35,7 @@ pub use crate::{
     RuleKind, VAlign,
 };
 pub use crate::chart::ChartKind;
-use crate::chart::{REC_CHART_LINK, REC_SERIES, REC_SERIES_TEXT};
+use crate::chart::{REC_CHART_LINK, REC_SERIES, REC_SERIES_TEXT, REC_VALUE_AXIS};
 
 /// The corners of a range, in the order `ptgArea3d` stores them.
 trait Area {
@@ -2238,7 +2238,7 @@ fn write_comments(out: &mut Vec<u8>, comments: &[CommentSpec<'_>]) {
 /// `dt = 0x20`) that the sheet points at only through a drawing frame, so a
 /// chart is written by patching a template Excel itself laid down
 /// (`docs/xls.md` §33).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChartSpec<'a> {
     /// Which of the templates to draw.
     pub kind: ChartKind,
@@ -2250,6 +2250,9 @@ pub struct ChartSpec<'a> {
     pub values: (u16, u16, u16, u16),
     /// Category labels; `None` numbers the points 1, 2, 3…
     pub categories: Option<(u16, u16, u16, u16)>,
+    /// The value axis' minimum, maximum and major unit; `None` lets Excel
+    /// pick the scale.
+    pub axis: Option<(f64, f64, f64)>,
     /// The zero-based cell the frame's top-left corner sits on.
     pub at: (u16, u16),
     /// How many columns and rows the frame spans.
@@ -2265,6 +2268,7 @@ impl<'a> ChartSpec<'a> {
             series: "",
             values,
             categories: None,
+            axis: None,
             at,
             span: (8, 16),
         }
@@ -2285,6 +2289,13 @@ impl<'a> ChartSpec<'a> {
     /// Label the points from `first..=last` of `col`.
     pub fn categories(mut self, first: u16, last: u16, col: u16) -> Self {
         self.categories = Some((first, last, col, col));
+        self
+    }
+
+    /// Pin the value axis to `minimum..maximum` with a `major` step, instead of
+    /// letting Excel pick the scale.
+    pub fn axis(mut self, minimum: f64, maximum: f64, major: f64) -> Self {
+        self.axis = Some((minimum, maximum, major));
         self
     }
 
@@ -2362,6 +2373,19 @@ fn patched_chart(spec: &ChartSpec<'_>) -> (Vec<u8>, Option<Vec<u8>>) {
                 }
                 _ => {}
             },
+            REC_VALUE_AXIS => {
+                if let Some((min, max, major)) = spec.axis {
+                    if body.len() >= 42 {
+                        body[0..8].copy_from_slice(&min.to_le_bytes());
+                        body[8..16].copy_from_slice(&max.to_le_bytes());
+                        body[16..24].copy_from_slice(&major.to_le_bytes());
+                        // Clear the "automatic" bits for those three; the minor
+                        // unit and the crossing point stay automatic.
+                        let flags = u16::from_le_bytes([body[40], body[41]]) & !0x0007;
+                        body[40..42].copy_from_slice(&flags.to_le_bytes());
+                    }
+                }
+            }
             REC_SERIES_TEXT => {
                 // The series name comes first, the chart title second.
                 let text = if texts == 0 { spec.series } else { spec.title };
@@ -3454,6 +3478,30 @@ here");
         let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
         let wb = crate::parse(&bytes).expect("parse back");
         assert_eq!(wb.charts[0].categories, None);
+    }
+
+    #[test]
+    fn a_chart_can_pin_its_value_axis() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let charts =
+            [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0)).axis(7.0, 123.0, 11.0)];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let axis = wb.charts[0].value_axis.expect("a value axis");
+        assert_eq!(axis.min, Some(7.0));
+        assert_eq!(axis.max, Some(123.0));
+        assert_eq!(axis.major, Some(11.0));
+        assert_eq!(axis.minor, None, "the minor unit stays automatic");
+        assert_eq!(axis.describe(), "7..123/11");
+
+        // The record itself: the flag word drops the three automatic bits.
+        let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
+        let rec = crate::records(&stream)
+            .into_iter()
+            .find(|r| r.kind == REC_VALUE_AXIS)
+            .expect("a ValueAxis record");
+        let flags = u16::from_le_bytes([rec.data[40], rec.data[41]]);
+        assert_eq!(flags, 0x0118);
     }
 
     #[test]

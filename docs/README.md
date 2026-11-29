@@ -147,7 +147,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 文本（三种格式） | ✅ 含中日韩 UTF-16、CP1252、8-bit piece |
 | 公式反编译 | ✅ .xls：18 个公式与 WPS 原文逐字一致，SOLVSAMP.XLS 无截断 |
 | 数字格式 / 日期 | ✅ 内置 40+ 格式、自定义 FORMAT、1900/1904 序列号、幽灵闰日 |
-| `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名、数值与类别指向的单元格区域、有没有图例与数据标签；嵌入图表与图表工作表都能找到 |
+| `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名、数值与类别指向的单元格区域、有没有图例与数据标签、值轴的刻度；嵌入图表与图表工作表都能找到 |
 | `.xls` BIFF5 | ✅ 真 BIFF5 `0x0500`（微软写的 `samples/ms/excel95.xls`），`ptgRef` 的行字带相对标志、列只有 1 字节 |
 | 字符格式 | ✅ .doc CHPX：粗/斜/下划线/删除线/字号/颜色/上下标/字符间距/水平缩放/基线偏移/字距调整（doc.md §14.21） |
 | 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别/分页控制（与下段同页、段中不分页、段前分页）（doc.md §14.20、§14.22、§14.23、§14.29） |
@@ -216,7 +216,7 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 | 写入器不支持的细节 | `.doc` 的域只支持 `PAGE`/`NUMPAGES`/`HYPERLINK`（用 `field()` 手写任意域代码）、尾注（或批注）之后若还有故事则页眉不显示（doc.md §14.7、§14.16.1）、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证）；`.xls` 图表数据来自单元格区域，不支持直接给数值数组（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 不写动画（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26）；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
 | XOR 只测了合成流 | ~~已关闭~~：`samples/ms/xor.xls` 是微软 Excel 95 带修改密码保存的真文件（4 字节 `FILEPASS`），往返测试仍保留作无文件回归 |
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |
-| 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`，§33.10）；不读坐标轴刻度、图例位置、标签格式，写侧也不画图例（§33.10 说明了原因） |
+| 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`，§33.10）；不读图例位置与标签格式，写侧也不画图例（§33.10 说明了原因） |
 | 无公式求值 | 只还原公式文本，不计算（缓存值来自文件） |
 | .ppt 备注页不继承母版样式 | 生成的备注页只放一个文本形状；样式取自 `text_shape` 的固定属性表，不查 NotesMaster 的 `TextMasterStyleAtom` |
 | .ppt 母版第 5 级可能缺属性 | 部分 `0x0FA3` 尾部字段宽度与规范不符，最后一级解不出时留空而不猜 |

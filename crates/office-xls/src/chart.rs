@@ -37,6 +37,8 @@ pub const REC_BEGIN: u16 = 0x1033;
 pub const REC_END: u16 = 0x1034;
 pub const REC_SCATTER: u16 = 0x103A;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
+/// The value axis' fixed numbers (`ValueAxis`).
+pub const REC_VALUE_AXIS: u16 = 0x101F;
 pub const REC_TEXT_DESC: u16 = 0x1051;
 /// A `0x1051`-style link from a chart to the cell range it plots.
 pub const REC_CHART_LINK: u16 = REC_TEXT_DESC;
@@ -89,6 +91,9 @@ pub struct Chart {
     pub legend: bool,
     /// Whether the series carry data labels (a `DataLabels` record, `0x100C`).
     pub data_labels: bool,
+    /// The value axis' scale; `None` on charts without a value axis (pie,
+    /// doughnut).
+    pub value_axis: Option<AxisScale>,
     /// Offset of this chart's `BOF` record in the workbook stream.
     pub offset: u32,
 }
@@ -103,6 +108,70 @@ pub struct CellRange {
     pub last_row: u16,
     pub first_col: u16,
     pub last_col: u16,
+}
+
+/// The numbers a value axis is pinned to, each `None` when it is automatic.
+///
+/// Stored as `ValueAxis` (`0x101F`): five `f64` — minimum, maximum, major
+/// unit, minor unit, where the other axis crosses — then a two-byte flag word
+/// whose bits 0..=4 mark the five as automatic. A completely automatic axis is
+/// all zeros with the flag word `0x011f`; pinning minimum, maximum and major
+/// unit gives `0x0118`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AxisScale {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub major: Option<f64>,
+    pub minor: Option<f64>,
+}
+
+impl AxisScale {
+    /// Whether every field is left to Excel.
+    pub fn is_auto(&self) -> bool {
+        self.min.is_none() && self.max.is_none() && self.major.is_none() && self.minor.is_none()
+    }
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 42 {
+            return None;
+        }
+        let num = |at: usize| {
+            let bytes: [u8; 8] = data[at..at + 8].try_into().ok()?;
+            Some(f64::from_bits(u64::from_le_bytes(bytes)))
+        };
+        let flags = u16::from_le_bytes([data[40], data[41]]);
+        let pick = |at: usize, bit: u16| {
+            if flags & (1 << bit) == 0 {
+                num(at)
+            } else {
+                None
+            }
+        };
+        Some(Self {
+            min: pick(0, 0),
+            max: pick(8, 1),
+            major: pick(16, 2),
+            minor: pick(24, 3),
+        })
+    }
+
+    /// `0..100/20` for a pinned axis, `auto` when nothing is pinned.
+    pub fn describe(&self) -> String {
+        if self.is_auto() {
+            return "auto".to_string();
+        }
+        let n = |v: Option<f64>| match v {
+            Some(v) => {
+                if v.fract() == 0.0 {
+                    format!("{v:.0}")
+                } else {
+                    format!("{v}")
+                }
+            }
+            None => "auto".to_string(),
+        };
+        format!("{}..{}/{}", n(self.min), n(self.max), n(self.major))
+    }
 }
 
 impl CellRange {
@@ -156,6 +225,11 @@ impl Chart {
         }
         if self.data_labels {
             s.push_str(" labels");
+        }
+        if let Some(axis) = &self.value_axis {
+            if !axis.is_auto() {
+                s.push_str(&format!(" axis={}", axis.describe()));
+            }
         }
         if !self.axis_titles.is_empty() {
             s.push_str(&format!(" axes={:?}", self.axis_titles));
@@ -219,6 +293,7 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
             REC_END => depth = depth.saturating_sub(1),
             REC_TITLE_FRAME => framed = true,
             REC_LEGEND => chart.legend = true,
+            REC_VALUE_AXIS => chart.value_axis = AxisScale::parse(rec.data),
             REC_DATA_LABELS => chart.data_labels = true,
             // A link to cells: id 1 is the series values, id 2 the categories,
             // id 0 the series-name descriptor (which carries no range).
@@ -299,6 +374,32 @@ mod tests {
         assert_eq!(text(&[0, 0, 3, 0, b'a', b'b', b'c']).as_deref(), Some("abc"));
         // Truncated.
         assert!(text(&[0, 0, 9, 0, b'a']).is_none());
+    }
+
+    #[test]
+    fn value_axis_reads_the_five_numbers_and_their_automatic_bits() {
+        // The bytes Excel 2016 writes for minimum 7, maximum 123, major unit 11
+        // (minor unit and crossing point automatic, hence flags 0x0118).
+        let mut body = Vec::new();
+        for v in [7.0f64, 123.0, 11.0, 0.0, 0.0] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        body.extend_from_slice(&0x0118u16.to_le_bytes());
+        let scale = AxisScale::parse(&body).expect("42 bytes");
+        assert_eq!(
+            scale,
+            AxisScale { min: Some(7.0), max: Some(123.0), major: Some(11.0), minor: None }
+        );
+        assert!(!scale.is_auto());
+        assert_eq!(scale.describe(), "7..123/11");
+
+        // A fully automatic axis is all zeros with every bit set.
+        let mut body = vec![0u8; 40];
+        body.extend_from_slice(&0x011fu16.to_le_bytes());
+        let scale = AxisScale::parse(&body).expect("42 bytes");
+        assert!(scale.is_auto());
+        assert_eq!(scale.describe(), "auto");
+        assert_eq!(AxisScale::parse(&body[..41]), None);
     }
 
     #[test]

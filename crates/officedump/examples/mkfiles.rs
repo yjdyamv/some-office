@@ -1046,7 +1046,8 @@ line two").author("amy"),
             ChartSpec::new(ChartKind::Line, (1, 6, 1, 1), (8, 0))
                 .categories(1, 6, 0)
                 .title("WRITER-CHART")
-                .series("Sales"),
+                .series("Sales")
+                .axis(0.0, 100.0, 20.0),
             ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (8, 6))
                 .title("WRITER-SECOND")
                 .series("Sales"),

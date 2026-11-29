@@ -30,7 +30,12 @@ try {
                 $entries = ($names -join ",")
             } catch { $entries = "<none>" }
         }
-        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " entries=[" + $entries + "]")
+        $scale = ""
+        try {
+            $ax = $ch.Axes(2)
+            $scale = "axis=[" + $ax.MinimumScale + ".." + $ax.MaximumScale + "/" + $ax.MajorUnit + "]"
+        } catch { $scale = "axis=<none>" }
+        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " entries=[" + $entries + "] " + $scale)
         if ($ch.HasTitle) { Write-Host ("  title=[" + $ch.ChartTitle.Text + "]") }
         $sc = $ch.SeriesCollection()
         Write-Host ("  series=" + $sc.Count)
