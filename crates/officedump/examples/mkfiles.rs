@@ -425,6 +425,37 @@ fn main() {
         println!("samples/written-table-format.doc ({} bytes)", doc.len());
     }
 
+    // Three columns of unequal width.
+    {
+        use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
+        use office_doc::{Columns, PageSetup};
+        let body = vec![
+            Paragraph::text("COLS-UNEQUAL one"),
+            Paragraph::text("COLS-UNEQUAL two"),
+            Paragraph::text("COLS-UNEQUAL three"),
+        ];
+        let page = PageSetup::a4().columns(Columns::new(3, 360).widths(&[2200, 1800, 2600]));
+        let doc = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+        std::fs::write("samples/written-cols-unequal.doc", &doc).unwrap();
+        println!("samples/written-cols-unequal.doc ({} bytes)", doc.len());
+    }
+
+    // Two sections, the second starting on an odd page.
+    {
+        use office_doc::write::{SectionSpec, write_document_sections};
+        use office_doc::{PageSetup, SectionStart};
+        let first = vec![Paragraph::text("SEC-A first section")];
+        let second = vec![Paragraph::text("SEC-B second section")];
+        let sections = [
+            SectionSpec::new(&first),
+            SectionSpec::new(&second)
+                .page(PageSetup::a4().start(SectionStart::OddPage)),
+        ];
+        let doc = write_document_sections(&sections);
+        std::fs::write("samples/written-sections-breaks.doc", &doc).unwrap();
+        println!("samples/written-sections-breaks.doc ({} bytes)", doc.len());
+    }
+
     // A page with a red box around it.
     {
         use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};

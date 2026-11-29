@@ -140,6 +140,8 @@ pub struct PageSetup {
     pub bottom: Option<i16>,
     /// Newspaper-style columns, or `None` for a single column.
     pub columns: Option<Columns>,
+    /// How this section begins.
+    pub start: SectionStart,
     /// The box drawn around the page, or `None` for no page border.
     pub border: Option<PageBorder>,
 }
@@ -176,11 +178,65 @@ pub struct Columns {
     pub spacing: i16,
     /// `sprmSLBetween`: draw a vertical line in the gap.
     pub line_between: bool,
+    /// Per-column widths in twips when the columns are not equal
+    /// (`sprmSDxaColWidth`); `None` means Word works them out itself.
+    pub widths: Option<[i16; MAX_COLUMN_WIDTHS]>,
+}
+
+/// The most unequal column widths a section can carry.
+pub const MAX_COLUMN_WIDTHS: usize = 8;
+
+/// How a section begins — `sprmSBkc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SectionStart {
+    /// Carry on down the same page.
+    Continuous,
+    /// Start a new column.
+    NewColumn,
+    /// Start a new page (Word's default, and the one it never writes).
+    #[default]
+    NewPage,
+    /// Start on the next even-numbered page.
+    EvenPage,
+    /// Start on the next odd-numbered page.
+    OddPage,
+}
+
+impl SectionStart {
+    pub fn code(self) -> u8 {
+        match self {
+            SectionStart::Continuous => 0,
+            SectionStart::NewColumn => 1,
+            SectionStart::NewPage => 2,
+            SectionStart::EvenPage => 3,
+            SectionStart::OddPage => 4,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0 => SectionStart::Continuous,
+            1 => SectionStart::NewColumn,
+            3 => SectionStart::EvenPage,
+            4 => SectionStart::OddPage,
+            _ => SectionStart::NewPage,
+        }
+    }
 }
 
 impl Columns {
     pub fn new(count: u8, spacing: i16) -> Self {
-        Columns { count, spacing, line_between: false }
+        Columns { count, spacing, line_between: false, widths: None }
+    }
+
+    /// Unequal column widths, in twips — `sprmSDxaColWidth`.
+    pub fn widths(mut self, widths: &[i16]) -> Self {
+        let mut fixed = [0i16; MAX_COLUMN_WIDTHS];
+        for (slot, width) in fixed.iter_mut().zip(widths) {
+            *slot = *width;
+        }
+        self.widths = Some(fixed);
+        self
     }
 
     pub fn line_between(mut self) -> Self {
@@ -201,6 +257,7 @@ impl PageSetup {
             bottom: None,
             columns: None,
             border: None,
+            start: SectionStart::NewPage,
         }
     }
 
@@ -215,6 +272,7 @@ impl PageSetup {
             bottom: None,
             columns: None,
             border: None,
+            start: SectionStart::NewPage,
         }
     }
 
@@ -223,6 +281,12 @@ impl PageSetup {
         self.right = right;
         self.top = Some(top);
         self.bottom = Some(bottom);
+        self
+    }
+
+    /// How this section begins — continuous, new page, odd or even page.
+    pub fn start(mut self, start: SectionStart) -> Self {
+        self.start = start;
         self
     }
 
@@ -733,12 +797,16 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
         bottom: None,
         columns: None,
         border: None,
+        start: SectionStart::NewPage,
     };
     let mut count = 1u8;
     let mut spacing = 0i16;
     let mut line_between = false;
     let mut border: (Option<Border>, Option<Border>, Option<Border>, Option<Border>) =
         (None, None, None, None);
+    let mut widths: Option<[i16; MAX_COLUMN_WIDTHS]> = None;
+    let mut uneven = false;
+    let mut start = SectionStart::NewPage;
     let mut seen = false;
     let mut at = 0;
     while at + 2 <= body.len() {
@@ -750,15 +818,15 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
             6 => 0,
             _ => 3,
         };
-        let (size, start) = if fixed == 0 {
+        let (size, body_at) = if fixed == 0 {
             (body.get(at + 2).copied().unwrap_or(0) as usize, at + 3)
         } else {
             (fixed, at + 2)
         };
-        if start + size > body.len() {
+        if body_at + size > body.len() {
             break;
         }
-        let operand = &body[start..start + size];
+        let operand = &body[body_at..body_at + size];
         let word = || u16::from_le_bytes([operand[0], operand[1]]);
         match sprm {
             0xB01F => {
@@ -777,16 +845,32 @@ fn sepx_page(body: &[u8]) -> Option<PageSetup> {
             0xD236 => border.2 = crate::fmt::read_brc(operand),
             0xD237 => border.3 = crate::fmt::read_brc(operand),
             // `sprmSCcolumns`: the count is stored one less than it is.
+            // `sprmSBkc`: how this section begins. Word omits it for the
+            // default (a new page).
+            0x3009 => start = SectionStart::from_code(operand.first().copied().unwrap_or(2)),
+            // `sprmSFEvenlySpaced` false, then one `sprmSDxaColWidth` per
+            // column: the operand is a one-byte column index and the width.
+            0x3005 => uneven = operand.first().is_some_and(|b| *b == 0),
+            0xF203 => {
+                let slot = widths.get_or_insert([0; MAX_COLUMN_WIDTHS]);
+                let column = operand.first().copied().unwrap_or(0) as usize;
+                if let Some(entry) = slot.get_mut(column) {
+                    *entry = u16::from_le_bytes([operand[1], operand[2]]) as i16;
+                }
+            }
             0x500B => count = word().saturating_add(1) as u8,
             0x900C => spacing = word() as i16,
             0x3019 => line_between = operand.first().is_some_and(|b| *b != 0),
             _ => {}
         }
-        at = start + size;
+        at = body_at + size;
     }
     if count > 1 {
-        page.columns = Some(Columns { count, spacing, line_between });
+        // Word only records the widths when it also says they are uneven.
+        let widths = if uneven { widths } else { None };
+        page.columns = Some(Columns { count, spacing, line_between, widths });
     }
+    page.start = start;
     if border.0.is_some() || border.1.is_some() || border.2.is_some() || border.3.is_some() {
         page.border = Some(PageBorder { top: border.0, left: border.1, bottom: border.2, right: border.3 });
     }
@@ -1960,6 +2044,34 @@ mod tests {
             assert_eq!(edge.space, 24);
             assert_eq!(edge.colour, Some((0xFF, 0, 0)));
         }
+    }
+
+    #[test]
+    fn reads_unequal_columns_from_the_sample() {
+        // `samples/ms/cols-unequal.doc`: three columns of 110, 90 and 130
+        // points with 18-point gaps, written as `sprmSDxaColWidth` per column
+        // after `sprmSFEvenlySpaced` false.
+        let doc = open("../../samples/ms/cols-unequal.doc").expect("open");
+        let columns = doc.page.expect("page").columns.expect("columns");
+        assert_eq!(columns.count, 3);
+        assert_eq!(columns.spacing, 360);
+        let widths = columns.widths.expect("widths");
+        assert_eq!(&widths[..3], &[2200, 1800, 2600]);
+    }
+
+    #[test]
+    fn reads_the_section_start_from_the_samples() {
+        // `sprmSBkc` is one byte; Word leaves it out for the default, a new
+        // page.
+        let odd = open("../../samples/ms/sec-oddpage.doc").expect("open");
+        assert_eq!(odd.sections.len(), 2);
+        assert_eq!(odd.sections[1].start, SectionStart::OddPage);
+        let even = open("../../samples/ms/sec-evenpage.doc").expect("open");
+        assert_eq!(even.sections[1].start, SectionStart::EvenPage);
+        let continuous = open("../../samples/ms/sec-continuous.doc").expect("open");
+        assert_eq!(continuous.sections[1].start, SectionStart::Continuous);
+        let next = open("../../samples/ms/sec-nextpage.doc").expect("open");
+        assert_eq!(next.sections[1].start, SectionStart::NewPage);
     }
 
     #[test]

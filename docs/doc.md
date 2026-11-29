@@ -2269,8 +2269,50 @@ count=2 spacing=18 lineBetween=-1
 
 （`198.65` 磅 = A4 宽 595.3 减去两边各 90 磅页边距、再分两栏、减栏间距。）
 
+#### 14.24.1 不等宽分栏
+
+```rust
+let page = PageSetup::a4().columns(Columns::new(3, 360).widths(&[2200, 1800, 2600]));
+```
+
+宽度不等时 Word 不再只写 `sprmSCcolumns`/`sprmSDxaColumns`，而是：
+
+| sprm | 编号 | 操作数 |
+|---|---|---|
+| `sprmSFEvenlySpaced` | `0x3005` | 1 字节，**0** 表示不等宽 |
+| `sprmSDxaColWidth` | `0xF203` | 3 字节：栏序号（0 基）+ 宽度（缇） |
+| `sprmSDxaColSpacing` | `0xF204` | 3 字节：栏序号 + 该栏之后的间距 |
+
+`0xF203` 每栏一条（含最后一栏），`0xF204` 只写到**倒数第二栏**为止——最后一栏
+后面没有间距。Word 自己写的 `samples/ms/cols-unequal.doc`（110/90/130 磅、
+间距 18 磅）实测：
+
+```text
+sprm 0x500b len=2 bytes=0200 value=2      ← 3 栏
+sprm 0x3005 len=1 bytes=00 value=0        ← 不等宽
+sprm 0x900c len=2 bytes=6801 value=360    ← 18 磅
+sprm 0xf203 len=3 bytes=009808            ← 第 0 栏 2200 缇
+sprm 0xf204 len=3 bytes=006801            ← 第 0 栏后 360 缇
+sprm 0xf203 len=3 bytes=010807            ← 第 1 栏 1800 缇
+sprm 0xf204 len=3 bytes=016801
+sprm 0xf203 len=3 bytes=02280a            ← 第 2 栏 2600 缇
+```
+
+真 Word 对我们写的 `samples/written-cols-unequal.doc` 与 Word 样本输出逐字相同：
+
+```text
+section 1 start=2 columns=3
+  column 1 width=110 spaceAfter=18
+  column 2 width=90 spaceAfter=18
+  column 3 width=130 spaceAfter=
+```
+
+（宽度与 `spaceAfter` 都是**磅**；最后一栏的 `SpaceAfter` 读回空。）
+
 单测：`write::tests::columns_land_in_the_section_properties`、
-`lib::tests::reads_columns_from_the_sample`。
+`write::tests::unequal_columns_land_in_the_section_properties`、
+`lib::tests::reads_columns_from_the_sample`、
+`lib::tests::reads_unequal_columns_from_the_sample`。
 
 ### 14.25 表格的边框与单元格底纹
 
@@ -2458,3 +2500,45 @@ distanceFromTop=24 distanceFromLeft=24
 
 单测：`write::tests::a_page_border_lands_in_the_section_properties`、
 `lib::tests::reads_a_page_border_from_the_sample`。
+
+### 14.28 分节符的类型
+
+```rust
+use office_doc::{PageSetup, SectionStart};
+use office_doc::write::{SectionSpec, write_document_sections};
+
+let sections = [
+    SectionSpec::new(&first),
+    SectionSpec::new(&second).page(PageSetup::a4().start(SectionStart::OddPage)),
+];
+let bytes = write_document_sections(&sections);
+```
+
+分节符的类型是**节的**属性 `sprmSBkc`（`0x3009`，1 字节），存在**新节**的
+`SEPX` 里（即「这一节从哪儿开始」）：
+
+| 值 | `SectionStart` | `wdSectionStart` |
+|---|---|---|
+| 0 | `Continuous` | `wdSectionContinuous` |
+| 1 | `NewColumn` | `wdSectionNewColumn` |
+| 2 | `NewPage` | `wdSectionNewPage`（Word 默认，**从不写**） |
+| 3 | `EvenPage` | `wdSectionEvenPage` |
+| 4 | `OddPage` | `wdSectionOddPage` |
+
+`PageSetup::start` 默认 `SectionStart::NewPage`，等于默认值时一个字节都不写——
+这样没有分节符设置的文件字节不变。Word 自己造的四个样本
+（`samples/ms/sec-{nextpage,continuous,oddpage,evenpage}.doc`）实测：只有
+`continuous`/`oddpage`/`evenpage` 的第二节带 `sprm 0x3009`（值 0/4/3），
+`nextpage` 的第二节完全没有这条 sprm。
+
+真 Word 读回 `samples/written-sections-breaks.doc`（第二节 `OddPage`）与 Word
+样本 `sec-oddpage.doc` 完全一致：
+
+```text
+sections=2
+section 1 start=2 columns=1
+section 2 start=4 columns=1
+```
+
+单测：`write::tests::the_section_start_lands_in_the_section_properties`、
+`lib::tests::reads_the_section_start_from_the_samples`。

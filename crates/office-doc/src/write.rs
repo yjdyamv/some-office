@@ -547,12 +547,18 @@ const DEFAULT_PAGE: PageSetup = PageSetup {
     bottom: None,
     columns: None,
     border: None,
+    start: crate::SectionStart::NewPage,
 };
 
 /// The property body of one `SEPX`: the page size and margins that Word reads
 /// back as `PageSetup`, in the order Word writes them.
 fn sepx_body(page: PageSetup, title_page: bool) -> Vec<u8> {
     let mut sepx: Vec<u8> = Vec::new();
+    // `sprmSBkc`: how the section begins. Word leaves it out for a new page,
+    // which is what every section does unless told otherwise.
+    if page.start != crate::SectionStart::NewPage {
+        push_sprm(&mut sepx, 0x3009, &[page.start.code()]);
+    }
     // Sprms go in ascending order, as Word writes them. `sprmSFTitlePage` is a
     // one-byte boolean that makes the section use the first-page header pair.
     if title_page {
@@ -593,7 +599,26 @@ fn sepx_body(page: PageSetup, title_page: bool) -> Vec<u8> {
         // Word appends the column sprms after the paper ones. `sprmSCcolumns`
         // stores the count one less than it is.
         push_sprm(&mut sepx, 0x500B, &u16::from(columns.count - 1).to_le_bytes());
+        if columns.widths.is_some() {
+            push_sprm(&mut sepx, 0x3005, &[0]); // sprmSFEvenlySpaced false
+        }
         push_sprm(&mut sepx, 0x900C, &columns.spacing.to_le_bytes()); // sprmSDxaColumns
+        if let Some(widths) = columns.widths {
+            // One `sprmSDxaColWidth` per column and the gap that follows all
+            // but the last one.
+            for (index, width) in widths.iter().take(usize::from(columns.count)).enumerate() {
+                let mut operand = [0u8; 3];
+                operand[0] = index as u8;
+                operand[1..].copy_from_slice(&(*width as u16).to_le_bytes());
+                push_sprm(&mut sepx, 0xF203, &operand);
+                if index + 1 < usize::from(columns.count) {
+                    let mut gap = [0u8; 3];
+                    gap[0] = index as u8;
+                    gap[1..].copy_from_slice(&columns.spacing.to_le_bytes());
+                    push_sprm(&mut sepx, 0xF204, &gap);
+                }
+            }
+        }
         push_sprm(&mut sepx, 0x3019, &[u8::from(columns.line_between)]); // sprmSLBetween
     }
     sepx
@@ -3074,6 +3099,7 @@ mod tests {
                 bottom: None,
                 columns: None,
                 border: None,
+                start: crate::SectionStart::NewPage,
             })
         );
     }
@@ -3467,6 +3493,34 @@ mod tests {
         assert_eq!(end.props.cell_merge.len(), 2, "one cell fewer");
         assert_eq!(end.props.col_widths, vec![0, 2880, 4320]);
         assert_eq!(end.props.cell_merge[0], 0x0600, "no merge flag at all");
+    }
+
+    #[test]
+    fn unequal_columns_land_in_the_section_properties() {
+        let body = vec![Paragraph::text("Three columns.")];
+        let columns = crate::Columns::new(3, 360).widths(&[2200, 1800, 2600]);
+        let page = PageSetup::a4().columns(columns);
+        let bytes = write_document_with_footnotes(&body, &Documents::default().page_setup(page));
+        let doc = crate::parse(&bytes).expect("parse back");
+        let columns = doc.page.expect("page").columns.expect("columns");
+        assert_eq!(columns.count, 3);
+        assert_eq!(columns.spacing, 360);
+        let widths = columns.widths.expect("widths");
+        assert_eq!(&widths[..3], &[2200, 1800, 2600]);
+    }
+
+    #[test]
+    fn the_section_start_lands_in_the_section_properties() {
+        let first = vec![Paragraph::text("Portrait section.")];
+        let second = vec![Paragraph::text("Landscape section.")];
+        let page = PageSetup::a4().start(crate::SectionStart::OddPage);
+        let sections = [
+            SectionSpec::new(&first),
+            SectionSpec::new(&second).page(page),
+        ];
+        let doc = crate::parse(&write_document_sections(&sections)).expect("parse back");
+        assert_eq!(doc.sections[0].start, crate::SectionStart::NewPage);
+        assert_eq!(doc.sections[1].start, crate::SectionStart::OddPage);
     }
 
     #[test]
