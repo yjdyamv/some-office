@@ -1949,6 +1949,18 @@ fn char_grpprl(props: &CharProps) -> Vec<u8> {
     if let Some(v) = props.style_id {
         push_sprm(&mut out, 0x4A30, &v.to_le_bytes());
     }
+    if let Some(v) = props.spacing {
+        push_sprm(&mut out, 0x8840, &v.to_le_bytes());
+    }
+    if let Some(v) = props.scale {
+        push_sprm(&mut out, 0x4852, &v.to_le_bytes());
+    }
+    if let Some(v) = props.position {
+        push_sprm(&mut out, 0x4845, &v.to_le_bytes());
+    }
+    if let Some(v) = props.kerning {
+        push_sprm(&mut out, 0x484B, &v.to_le_bytes());
+    }
     // A picture mark needs both: where the `PICF` lives, and the flag that says
     // "this character is not text".
     if let Some(v) = props.pic_location {
@@ -3093,6 +3105,33 @@ mod tests {
         assert_eq!(found, want);
         // The exact rule really is the negative half of `dyaLine`.
         assert_eq!(LineSpacing::Exactly(360).lspd(), (0u16.wrapping_sub(360), 0));
+    }
+
+    #[test]
+    fn character_spacing_scaling_position_and_kerning_round_trip() {
+        let body = [Paragraph::styled(
+            vec![
+                Run::new("plain "),
+                Run::styled("spaced", CharProps { spacing: Some(40), ..CharProps::default() }),
+                Run::styled("scaled", CharProps { scale: Some(150), ..CharProps::default() }),
+                Run::styled("raised", CharProps { position: Some(6), ..CharProps::default() }),
+                Run::styled("kerned", CharProps { kerning: Some(24), ..CharProps::default() }),
+            ],
+            ParaProps::default(),
+        )];
+        let bytes = write_document(&body);
+        let doc = crate::parse(&bytes).expect("parse back");
+        let spans = &doc.paragraphs_rich()[0].runs;
+        let props: Vec<&CharProps> = spans.iter().map(|span| &span.props).collect();
+        assert_eq!(props.len(), 5, "{spans:?}");
+        assert_eq!(props[1].spacing, Some(40), "2 points is 40 twips");
+        assert_eq!(props[2].scale, Some(150));
+        assert_eq!(props[3].position, Some(6), "3 points is 6 half-points");
+        assert_eq!(props[4].kerning, Some(24), "12 points is 24 half-points");
+        // Nothing else moved: the plain run still has no tricks.
+        assert_eq!(props[0].spacing, None);
+        assert_eq!(props[0].scale, None);
+        assert_eq!(props[0].position, None);
     }
 
     #[test]

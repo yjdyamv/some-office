@@ -390,6 +390,29 @@ fn main() {
         println!("samples/written-linespacing.doc ({} bytes)", doc.len());
     }
 
+    // Character spacing, horizontal scaling, baseline shift and kerning.
+    {
+        use office_doc::fmt::{CharProps, ParaProps};
+        use office_doc::write::{write_document, Paragraph, Run};
+        let body = vec![Paragraph::styled(
+            vec![
+                Run::new("CHARSPACE-001 plain "),
+                Run::styled("spaced", CharProps { spacing: Some(40), ..CharProps::default() }),
+                Run::new(" "),
+                Run::styled("scaled", CharProps { scale: Some(150), ..CharProps::default() }),
+                Run::new(" "),
+                Run::styled("raised", CharProps { position: Some(6), ..CharProps::default() }),
+                Run::new(" "),
+                Run::styled("kerned", CharProps { kerning: Some(24), ..CharProps::default() }),
+                Run::new(" end."),
+            ],
+            ParaProps::default(),
+        )];
+        let doc = write_document(&body);
+        std::fs::write("samples/written-charspace.doc", &doc).unwrap();
+        println!("samples/written-charspace.doc ({} bytes)", doc.len());
+    }
+
     // A document carrying File > Properties metadata in both property sets.
     {
         use office_doc::write::{write_document_and, Documents, Paragraph};

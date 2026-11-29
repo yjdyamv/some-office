@@ -1981,3 +1981,63 @@ paras=4
 
 单测：`write::tests::line_spacing_round_trips`（五种规则往返，含
 `Exactly(360).lspd()` 的负数编码）、`lib::tests::reads_line_spacing_from_the_sample`。
+
+### 14.21 字符间距、缩放、位置与字距调整
+
+「字体 → 高级」的那四个旋钮各是一个两字节 `sprm`：
+
+| 旋钮 | `sprm` | 操作数 | `CharProps` 字段 |
+|---|---|---|---|
+| 字符间距 | `sprmCDxaSpace` 0x8840 | i16 **缇**（负值收紧） | `spacing` |
+| 水平缩放 | `sprmCHpsScale` 0x4852 | u16 **百分比** | `scale` |
+| 位置（基线偏移） | `sprmCHpsPos` 0x4845 | i16 **半磅**（正数上移） | `position` |
+| 字距调整 | `sprmCHpsKern` 0x484B | u16 **半磅**（阈值） | `kerning` |
+
+```rust
+use office_doc::fmt::{CharProps, ParaProps};
+use office_doc::write::{write_document, Paragraph, Run};
+
+let body = [Paragraph::styled(
+    vec![
+        Run::new("plain "),
+        Run::styled("wide", CharProps { spacing: Some(40), ..Default::default() }),   // 2 磅
+        Run::styled("big", CharProps { scale: Some(150), ..Default::default() }),     // 150%
+        Run::styled("high", CharProps { position: Some(6), ..Default::default() }),   // 3 磅
+        Run::styled("kerned", CharProps { kerning: Some(24), ..Default::default() }), // 12 磅
+    ],
+    ParaProps::default(),
+)];
+let bytes = write_document(&body);
+```
+
+单位在 Word 的对象模型和文件里不一样，别混：`Font.Spacing`/`Font.Position`/
+`Font.Kerning` 都是**磅**（浮点），文件里分别是缇、半磅、半磅；`Font.Scaling` 是
+百分比，文件里也是百分比。所以 2 磅 → 40 缇、3 磅 → 6 个半磅、12 磅 → 24 个半磅。
+
+`CHPX` 实测（`samples/ms/charspace.doc`，`chpxhex` 的 `grpprl` 列）：
+
+```text
+run [spaced] grpprl=... 40 88 28 00           → 0x8840, 0x0028 = 40 缇
+run [scaled] grpprl=... 52 48 96 00           → 0x4852, 0x0096 = 150%
+run [raised] grpprl=... 45 48 06 00           → 0x4845, 0x0006 = 6 半磅
+run [kerned] grpprl=... 4b 48 18 00           → 0x484B, 0x0018 = 24 半磅
+```
+
+（同一条 `grpprl` 里还能看到 `68 15`/`68 16` 携带 4 字节 `a4 32 dd 00`：那是
+Word 的修订标记 `sprmCFRMarkIns`/`sprmCFRMarkDel`，读写都不需要碰。）
+
+真 Word 2016 读 `samples/written-charspace.doc`（`tools/check_charspace.ps1`）：
+
+```text
+run [spaced] spacing=2 scaling=100 position=0 kerning=0
+run [scaled] spacing=0 scaling=150 position=0 kerning=0
+run [raised] spacing=0 scaling=100 position=3 kerning=0
+run [kerned] spacing=0 scaling=100 position=0 kerning=12
+```
+
+注意 `kerning` 在 Word 里有个「没设过就是 1 磅」的默认值（读它自己的
+`charspace.doc` 会看到 `kerning=1`），我们只在显式给了 `Some` 时才写这个
+`sprm`，所以写出的文件读回是 0。
+
+单测：`write::tests::character_spacing_scaling_position_and_kerning_round_trip`、
+读侧由 `crates/officedump/examples/charsp.rs` 对 Word 样本与写出样本双向对拍。

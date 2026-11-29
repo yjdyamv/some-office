@@ -30,6 +30,15 @@ pub struct CharProps {
     pub font_id: Option<u16>,
     /// `sprmCIss`: 0 normal, 1 superscript, 2 subscript.
     pub iss: Option<u8>,
+    /// `sprmCDxaSpace`: extra space between characters, twips (negative
+    /// tightens).
+    pub spacing: Option<i16>,
+    /// `sprmCHpsScale`: horizontal scale in percent (100 is normal).
+    pub scale: Option<u16>,
+    /// `sprmCHpsPos`: baseline offset in half-points (positive raises).
+    pub position: Option<i16>,
+    /// `sprmCHpsKern`: kerning threshold in half-points.
+    pub kerning: Option<u16>,
     pub caps: Option<bool>,
     pub small_caps: Option<bool>,
     pub highlight: Option<u8>,
@@ -62,7 +71,11 @@ impl CharProps {
             caps,
             small_caps,
             highlight,
-            style_id
+            style_id,
+            spacing,
+            scale,
+            position,
+            kerning
         );
     }
 }
@@ -296,8 +309,22 @@ fn tdef_table(v: &[u8]) -> Vec<i16> {
 /// Apply character `sprm`s to `props`.
 pub fn apply_char_sprms(props: &mut CharProps, grpprl: &[u8]) {
     walk_sprms(grpprl, |sprm, v| {
-        let n2 = |v: &[u8]| u16::from_le_bytes([v[0], v[1]]);
-        let n4 = |v: &[u8]| u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+        // Clamped like the paragraph side: Word truncates an operand to the
+        // bytes it needs, and a short slice must not panic.
+        let n2 = |v: &[u8]| {
+            u16::from_le_bytes([v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0)])
+        };
+        let s2 = |v: &[u8]| {
+            i16::from_le_bytes([v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0)])
+        };
+        let n4 = |v: &[u8]| {
+            u32::from_le_bytes([
+                v.first().copied().unwrap_or(0),
+                v.get(1).copied().unwrap_or(0),
+                v.get(2).copied().unwrap_or(0),
+                v.get(3).copied().unwrap_or(0),
+            ])
+        };
         match sprm {
             0x0835 => props.bold = bit(v),
             0x0836 => props.italic = bit(v),
@@ -315,6 +342,10 @@ pub fn apply_char_sprms(props: &mut CharProps, grpprl: &[u8]) {
             0x6A03 => props.pic_location = Some(n4(v)),
             0x2A53 => props.double_strike = bit(v),
             0x4A30 => props.style_id = Some(n2(v)),
+            0x8840 => props.spacing = Some(s2(v)),
+            0x4852 => props.scale = Some(n2(v)),
+            0x4845 => props.position = Some(s2(v)),
+            0x484B => props.kerning = Some(n2(v)),
             _ => {}
         }
     });
