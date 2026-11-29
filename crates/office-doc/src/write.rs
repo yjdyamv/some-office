@@ -2062,6 +2062,23 @@ fn char_grpprl(props: &CharProps) -> Vec<u8> {
     if let Some(v) = props.highlight {
         push_sprm(&mut out, 0x2A0C, &[v]);
     }
+    if let Some(shading) = props.shading {
+        // The Word 6/95 twin (`sprmCShd80`) comes first, exactly as Word orders
+        // the pair: it names the fill as a palette index in bits 5..10, and
+        // Word 97+ still paints a character's fill from this record rather
+        // than from the newer `sprmCShd` after it.
+        let word = (shading.pattern & 0x1F)
+            | (u16::from(shading.colour().map_or(0, colour_ico)) << 5);
+        push_sprm(&mut out, 0x4866, &word.to_le_bytes());
+        let mut op = [0u8; 10];
+        // `sprmCShd`: `cvFore` stays automatic and `cvBack` carries the fill,
+        // so the newer record keeps the exact colour the twin can approximate.
+        op[..4].copy_from_slice(&[0, 0, 0, 0xFF]);
+        op[4..8].copy_from_slice(&bgr(shading.colour()));
+        op[8..].copy_from_slice(&shading.pattern.to_le_bytes());
+        push_sprm(&mut out, 0xCA71, &[10]);
+        out.extend_from_slice(&op);
+    }
     if let Some(v) = props.style_id {
         push_sprm(&mut out, 0x4A30, &v.to_le_bytes());
     }
@@ -3370,6 +3387,57 @@ mod tests {
         // part of its instruction, not of the result Word displays.
         assert_eq!(fields[2].result, "yes");
         assert_eq!(fields[3].result, "7");
+    }
+
+    #[test]
+    fn character_shading_round_trips() {
+        let body = [Paragraph::styled(
+            vec![
+                Run::new("plain "),
+                Run::styled(
+                    "yellow",
+                    CharProps {
+                        shading: Some(Shading::fill((255, 255, 0))),
+                        ..CharProps::default()
+                    },
+                ),
+                Run::styled(
+                    "auto",
+                    CharProps {
+                        shading: Some(Shading {
+                            pattern: 0,
+                            foreground: None,
+                            background: None,
+                        }),
+                        ..CharProps::default()
+                    },
+                ),
+            ],
+            ParaProps::default(),
+        )];
+        let bytes = write_document(&body);
+        let doc = crate::parse(&bytes).expect("parse back");
+        let spans = &doc.paragraphs_rich()[0].runs;
+        assert_eq!(spans[0].props.shading, None, "no shading by default");
+        // A character's fill is `Shd`'s background colour: `cvFore` stays
+        // automatic, exactly as Word writes it.
+        assert_eq!(
+            spans[1].props.shading,
+            Some(Shading {
+                pattern: 0,
+                foreground: None,
+                background: Some((255, 255, 0))
+            }),
+            "{spans:?}"
+        );
+        assert_eq!(
+            spans[2].props.shading,
+            Some(Shading {
+                pattern: 0,
+                foreground: None,
+                background: None
+            })
+        );
     }
 
     #[test]

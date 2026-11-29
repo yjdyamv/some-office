@@ -5,7 +5,7 @@
 //! The files are produced from scratch by `office_doc::write_document` and
 //! `office_xls::write_minimal`; `tools/roundtrip.ps1` opens them in Word and
 //! Excel to prove the bytes are valid, not merely self-consistent.
-use office_doc::fmt::{CharProps, ParaProps};
+use office_doc::fmt::{CharProps, ParaProps, Shading};
 use office_doc::write::{write_document, Paragraph, Run};
 
 fn main() {
@@ -52,6 +52,31 @@ fn main() {
     let doc = write_document(&paras);
     std::fs::write("samples/written-formatted.doc", &doc).unwrap();
     println!("samples/written-formatted.doc ({} bytes)", doc.len());
+
+    // Character shading: every colour has to land on Word's 16-colour palette,
+    // because Word paints a character's fill from the Word 6/95 record.
+    let shaded = |text: &'static str, rgb: (u8, u8, u8)| {
+        Paragraph::styled(
+            vec![Run::styled(
+                text,
+                CharProps {
+                    shading: Some(Shading::fill(rgb)),
+                    ..CharProps::default()
+                },
+            )],
+            ParaProps::default(),
+        )
+    };
+    let paras = vec![
+        Paragraph::text("plain"),
+        shaded("yellow", (255, 255, 0)),
+        shaded("red", (255, 0, 0)),
+        shaded("gray25", (192, 192, 192)),
+        Paragraph::text("auto"),
+    ];
+    let doc = write_document(&paras);
+    std::fs::write("samples/written-shading.doc", &doc).unwrap();
+    println!("samples/written-shading.doc ({} bytes)", doc.len());
 
     // Enough paragraphs to need several formatting pages, alternating bold.
     let bold = CharProps { bold: Some(true), ..CharProps::default() };

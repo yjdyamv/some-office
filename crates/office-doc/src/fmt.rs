@@ -42,6 +42,9 @@ pub struct CharProps {
     pub caps: Option<bool>,
     pub small_caps: Option<bool>,
     pub highlight: Option<u8>,
+    /// `sprmCShd`: the fill behind the characters, the same shape a
+    /// paragraph's `sprmPShd` carries.
+    pub shading: Option<Shading>,
     pub style_id: Option<u16>,
     /// `sprmCPicLocation`: offset of the picture inside the `Data` stream.
     pub pic_location: Option<u32>,
@@ -71,6 +74,7 @@ impl CharProps {
             caps,
             small_caps,
             highlight,
+            shading,
             style_id,
             spacing,
             scale,
@@ -377,7 +381,7 @@ impl TableBorders {
 }
 
 /// The Office 97 palette, as `ico` indices used by `Shd80` and `Brc80`.
-const ICO_COLOURS: [(u8, u8, u8); 8] = [
+const ICO_COLOURS: [(u8, u8, u8); 16] = [
     (0, 0, 0),
     (0, 0, 255),
     (0, 255, 255),
@@ -386,12 +390,21 @@ const ICO_COLOURS: [(u8, u8, u8); 8] = [
     (255, 0, 0),
     (255, 255, 0),
     (255, 255, 255),
+    (0, 0, 128),
+    (0, 128, 128),
+    (0, 128, 0),
+    (128, 0, 128),
+    (128, 0, 0),
+    (128, 128, 0),
+    (128, 128, 128),
+    (192, 192, 192),
 ];
 
-/// `ico` 1..=8 to RGB: black, blue, cyan, green, magenta, red, yellow, white.
+/// `ico` 1..=16 to RGB: the eight bright colours, then the eight dark ones
+/// (dark blue, teal, green, violet, dark red, dark yellow, gray 50%, gray 25%).
 fn ico_colour(ico: u8) -> Option<(u8, u8, u8)> {
     match ico {
-        1..=8 => Some(ICO_COLOURS[ico as usize - 1]),
+        1..=16 => Some(ICO_COLOURS[ico as usize - 1]),
         _ => None,
     }
 }
@@ -740,6 +753,17 @@ pub fn apply_char_sprms(props: &mut CharProps, grpprl: &[u8]) {
             0x2A48 => props.iss = v.first().copied(),
             0x0855 => props.spec = v.first().map(|b| *b != 0),
             0x2A0C => props.highlight = v.first().copied(),
+            0xCA71 => props.shading = Some(read_shd(v)),
+            0x4866 => {
+                // The Word 6/95 twin names the fill as a palette index in
+                // bits 5..10 (what Word writes for a character's fill).
+                let word = n2(v);
+                props.shading = Some(Shading {
+                    pattern: word & 0x1F,
+                    foreground: None,
+                    background: ico_colour(((word >> 5) & 0x1F) as u8),
+                });
+            }
             0x6A03 => props.pic_location = Some(n4(v)),
             0x2A53 => props.double_strike = bit(v),
             0x4A30 => props.style_id = Some(n2(v)),

@@ -2269,7 +2269,7 @@ para sprm 0xc64e len=8  [ff,00,00,00, 08,01,00,00]     BrcTop：cv=红、宽 8�
 
 Office 97 的每个文件同时写两份：现代记录（`0xC64D`..）和 Word 6/95 的旧记
 录（`0x442D` `Shd80`、`0x6424`..`0x6429` `Brc80`）。旧记录只能写调色板索引
-`ico`（1 黑、2 蓝、3 青、4 绿、5 品红、6 红、7 黄、8 白），所以我们的写入器
+`ico`（1 黑、2 蓝、3 青、4 绿、5 品红、6 红、7 黄、8 白，9–16 是深蓝、深青、深绿、深紫、深红、深黄、50% 灰、25% 灰），所以我们的写入器
 在两个方向上都做了映射（`fmt::colour_ico` / `ico_colour`）。**旧编号从
 `0x6424` 起**（`0x6424` 上、`0x6425` 左、`0x6426` 下、`0x6427` 右、
 `0x6428` between、`0x6429` bar），不是「现代编号减 `0x20`」那种整齐关系。
@@ -2717,3 +2717,89 @@ tablesOfContents=1
 （`->` 是把制表符换掉的结果：条目 + 制表位 + 页码。）
 
 单测：`write::tests::a_table_of_contents_is_a_field_with_cached_entries`。
+
+### 14.31 字符底纹（`sprmCShd` / `sprmCShd80`）
+
+```rust
+use office_doc::fmt::{CharProps, ParaProps, Shading};
+use office_doc::write::{write_document, Paragraph, Run};
+
+let body = [Paragraph::styled(
+    vec![
+        Run::new("plain "),
+        Run::styled(
+            "yellow",
+            CharProps {
+                shading: Some(Shading::fill((255, 255, 0))),
+                ..CharProps::default()
+            },
+        ),
+    ],
+    ParaProps::default(),
+)];
+let bytes = write_document(&body);
+```
+
+读回来是 `CharProps::shading`（`fmt::Shading`，和段落底纹同一个结构；字符底纹
+的颜色落在 `background` 里，`foreground` 由 Word 写成「自动」，所以判色请用
+`Shading::colour()`）。
+
+#### 14.31.1 两条记录，顺序不能反
+
+字符底纹和段落底纹一样写两份：旧式 `sprm 0x4866`（`Shd80`，2 字节）在前，
+现代 `sprm 0xCA71`（`Shd`，10 字节，`spra` 6 所以操作数自带长度字节 `0x0A`）
+在后 —— 这正是 Word 自己的顺序。
+
+```text
+sprm 0x4866 = [e0 00]                                  黄色
+sprm 0xCA71 var[10] = [00 00 00 ff | ff ff 00 00 | 00 00]
+                       cvFore=0xFF000000   cvBack      ipat
+```
+
+旧记录的调色板索引在 **bits 5..10**（黄 7 → `0x00E0`、红 6 → `0x00C0`、
+绿 4 → `0x0080`、蓝 2 → `0x0040`、25% 灰 16 → `0x0200`）；注意这和段落
+`Shd80`（`0x442D`）的 `icoFore<<6 | icoBack<<11` 不是同一套位序，两者都是
+量出来的，别互相套用。
+
+#### 14.31.2 Word 画字符底纹时看的是旧记录
+
+这一条最容易翻车：把 `sprmCShd` 的 `cvBack` 写成任意 RGB，Word 的
+`Range.Shading.BackgroundPatternColor` 仍然回「自动」；改成同时写旧记录
+（调色板索引）才有颜色。最初调色板表只有 8 色，写 (192,192,192) 时索引算成
+0（自动），Word 就当成没有底纹 —— 补到 16 色（9–16 是深蓝、深青、深绿、深紫、
+深红、深黄、50% 灰、25% 灰）之后一切正常。
+
+所以：**任何颜色都要能在 16 色调色板里找到位置**。现代记录的作用是保真
+（我们自己读回拿到精确 RGB），不是给 Word 看的。
+
+#### 14.31.3 读回来别读成段落底纹
+
+```powershell
+$p = $doc.Paragraphs.Item(2).Range
+$p.Shading.BackgroundPatternColor              # 段落底纹：永远是 -16777216
+$doc.Range($p.Start, $p.End - 1).Shading.BackgroundPatternColor   # 字符底纹：正确
+```
+
+`Paragraphs.Item(i).Range` 含段落标记，读到的就是**段落**底纹。要验证字符底纹
+必须把段落标记排除在外（`End - 1`）。
+
+`tools/check_shading.ps1 samples/written-shading.doc`（真 Word 2016）：
+
+```text
+app path: C:\Program Files\Microsoft Office\Root\Office16
+1: text=[plain] shading=-16777216
+2: text=[yellow] shading=65535
+3: text=[red] shading=255
+4: text=[gray25] shading=12632256
+5: text=[auto] shading=-16777216
+```
+
+#### 14.31.4 字符边框：Word 不写在 CHPX 里
+
+`Range.Borders.Enable = $true` 之后，那段文字的 CHPX 只多出
+`sprm 0x6865 = [04 01 00 00]` 和 `sprm 0xCA72 var[8] = [00 00 00 ff 04 01 00 00]`
+—— 后者的尾 4 字节与前者相同（是日期 `Dttm`，不是 `Brc`），按 `Brc` 解出来
+四边 `dg` 全 0。也就是说 Word 把「给一段文字加框」当成了段落边框（§14.23），
+字符级边框这个功能没有对应的 CHPX 记录可写，我们也不做。
+
+单测：`write::tests::character_shading_round_trips`。

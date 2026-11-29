@@ -538,6 +538,9 @@ fn para_inner(para: &office_doc::fmt::Paragraph) -> String {
             Some(2) => css.push_str("vertical-align:sub;font-size:smaller;"),
             _ => {}
         }
+        if let Some((r, g, b)) = p.shading.and_then(|s| s.colour()) {
+            css.push_str(&format!("background-color:#{r:02X}{g:02X}{b:02X};"));
+        }
         let mut open = String::new();
         let mut close = String::new();
         if p.bold == Some(true) {
