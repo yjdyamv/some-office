@@ -979,6 +979,33 @@ let bytes = write_document_with_footnotes(&body, &documents);
 5. **`ccpEdn` 是整段尾注故事的长度**，`PlcfendTxt` 的末 CP 落在故事末尾 + 2（与
    脚注完全同形）。
 
+#### 尾注的自定义标记
+
+与脚注同一套办法：`Documents::endnote_marks(&[Option<char>])` 给每条尾注一个标记
+（`None` = 自动编号）。自定义的那条把字面字符写进正文对应位置，也在尾注故事该条
+的开头写同一个字符；它的 `FRD` 写 `fAuto = 0`，自动编号的仍写 `fAuto = 1`。
+
+```rust
+let marks = [Some('*'), None];
+let documents = Documents::default().endnotes(&endnotes).endnote_marks(&marks);
+```
+
+Word 2016 对 `samples/written-endnote-marks.doc` 的读回：
+
+```text
+paras=3 footnotes=0 endnotes=2
+  para: [WRITER-DOC-005 custom endnote.*]
+  para: [WRITER-DOC-006 numbered endnote.]
+  endnote 1: [star endnote] ref=[*]
+  endnote 2: [numbered endnote] ref=[]
+```
+
+读侧对称：`Doc::endnote_auto`（每条一个 `FRD` 位）与 `Doc::endnote_marks()`；
+样本 `samples/ms/endnote-custom.doc`（Word 2016 自造，一条 `*`、一条自动）读回
+`endnote_auto = [false, true]`、`endnote_marks() = [Some('*'), None]`。
+单测 `write::tests::custom_endnote_marks_ride_in_the_text` 与
+`lib::tests::reads_custom_endnote_marks_from_the_sample` 钉住这两条。
+
 #### 实测（`examples/hdrdump.rs` 现在也打这两张 PLC）
 
 ```text

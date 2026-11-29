@@ -359,6 +359,9 @@ pub struct Doc {
     /// for the endnote marks in the main text. Empty when the file has no
     /// endnotes.
     pub endnote_slots: Vec<u32>,
+    /// One `FRD` word per endnote, from `PlcfendRef`: bit 0 is `fAuto`. Empty
+    /// when the file has no endnotes.
+    pub endnote_auto: Vec<bool>,
     /// `PlcfendTxt` cut points, relative to the start of the endnote story.
     /// Empty when the file has no endnotes.
     pub endnote_text_slots: Vec<u32>,
@@ -603,6 +606,7 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
             footnote_slots: Vec::new(),
             footnote_text_slots: Vec::new(),
             endnote_slots: Vec::new(),
+            endnote_auto: Vec::new(),
             endnote_text_slots: Vec::new(),
             lists: Vec::new(),
             list_overrides: Vec::new(),
@@ -675,6 +679,14 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
     // Pairs 46 and 47 hold the endnote cut points; pairs 4 and 5 are the
     // annotation PLCs and reading those made the endnote story come out empty.
     let endnote_slots = plcfndref(&table, u32_at(0x9A + 46 * 8), u32_at(0x9A + 46 * 8 + 4));
+    let endnote_auto: Vec<bool> = plcfndref_frd(
+        &table,
+        u32_at(0x9A + 46 * 8),
+        u32_at(0x9A + 46 * 8 + 4),
+    )
+    .into_iter()
+    .map(|frd| frd & 1 != 0)
+    .collect();
     let endnote_text_slots = plcfhdd(&table, u32_at(0x9A + 47 * 8), u32_at(0x9A + 47 * 8 + 4));
     // Pairs 73 and 74 are `PlfLst` (the definitions, with the `LVL` array right
     // after the PLC) and `PlfLfo` (the override table that `sprmPIlfo` indexes).
@@ -732,6 +744,7 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
         footnote_auto,
         footnote_text_slots,
         endnote_slots,
+        endnote_auto,
         endnote_text_slots,
         lists,
         list_overrides,
@@ -1588,6 +1601,25 @@ impl Doc {
             .collect()
     }
 
+    /// Each endnote's reference mark, in order: `None` for auto-numbered notes,
+    /// the literal character for custom ones. Same rule as
+    /// [`Doc::footnote_marks`], read through `PlcfendRef`.
+    pub fn endnote_marks(&self) -> Vec<Option<char>> {
+        let main: Vec<char> = self.story(Story::Main).chars().collect();
+        let auto = &self.endnote_auto;
+        (0..auto.len())
+            .map(|i| {
+                if auto[i] {
+                    None
+                } else {
+                    self.endnote_slots
+                        .get(i)
+                        .and_then(|cp| main.get(*cp as usize).copied())
+                }
+            })
+            .collect()
+    }
+
     /// Every `HYPERLINK` field in the main text, as `(url, display text)`.
     ///
     /// Word stores a hyperlink as a field, not a record: the instruction sits
@@ -2209,6 +2241,20 @@ mod tests {
         let bytes = crate::write::write_document(&body);
         let d = parse(&bytes).unwrap();
         assert_eq!(d.hyperlinks(), vec![("https://example.com/page".to_string(), "the site".to_string())]);
+    }
+
+    #[test]
+    fn reads_custom_endnote_marks_from_the_sample() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms");
+        let path = format!("{dir}/endnote-custom.doc");
+        if !std::path::Path::new(&path).exists() {
+            return;
+        }
+        let d = open(&path).expect("parse the custom-mark endnote sample");
+        assert_eq!(d.endnote_auto, vec![false, true]);
+        assert_eq!(d.endnote_marks(), vec![Some('*'), None]);
+        let story = d.story(Story::Endnote);
+        assert!(story.starts_with("* star endnote"), "story was {story:?}");
     }
 
     #[test]

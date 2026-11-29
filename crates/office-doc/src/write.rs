@@ -683,6 +683,12 @@ pub struct Documents<'a> {
     /// (`samples/ms/footnote-custom.doc`, written by Word, reads back `*` as a
     /// custom note and a second note as auto-numbered).
     pub note_marks: &'a [Option<char>],
+    /// Give the endnotes custom reference marks, parallel to `endnotes`.
+    ///
+    /// Same rules as [`Documents::note_marks`]: the literal character goes in
+    /// the body and at the head of the note's story, and the note's `FRD` has
+    /// `fAuto = 0`.
+    pub endnote_marks: &'a [Option<char>],
     /// Each endnote's own paragraphs, in the order their marks appear.
     ///
     /// Endnotes use the same `0x02` mark as footnotes: only the PLC pair and
@@ -729,6 +735,7 @@ impl<'a> Documents<'a> {
             notes: &[],
             note_marks: &[],
             endnotes: &[],
+            endnote_marks: &[],
             page: None,
             sections: &[],
             lists: &[],
@@ -784,6 +791,12 @@ impl<'a> Documents<'a> {
     /// Give the footnotes custom reference marks, parallel to `notes`.
     pub fn note_marks(mut self, marks: &'a [Option<char>]) -> Self {
         self.note_marks = marks;
+        self
+    }
+
+    /// Give the endnotes custom reference marks, parallel to `endnotes`.
+    pub fn endnote_marks(mut self, marks: &'a [Option<char>]) -> Self {
+        self.endnote_marks = marks;
         self
     }
 
@@ -868,6 +881,7 @@ pub fn write_document_and(paragraphs: &[Paragraph], extras: &Documents<'_>) -> V
         extras.notes,
         extras.note_marks,
         extras.endnotes,
+        extras.endnote_marks,
         extras.page,
         extras.lists,
         extras.comments,
@@ -890,6 +904,8 @@ struct Builder<'a> {
     /// Custom reference marks, parallel to `notes` (`None` per auto-numbered note).
     note_marks: &'a [Option<char>],
     endnotes: &'a [Vec<Paragraph>],
+    /// Custom reference marks, parallel to `endnotes`.
+    endnote_marks: &'a [Option<char>],
     page: Option<PageSetup>,
     /// The sections, empty for a one-section document.
     sections: &'a [SectionSpec<'a>],
@@ -948,7 +964,7 @@ pub fn write_document_all(
     endnotes: &[Vec<Paragraph>],
 ) -> Vec<u8> {
     write_document_all_with(
-        paragraphs, slots, notes, &[], endnotes, None, &[], &[], &[], &[], None, None,
+        paragraphs, slots, notes, &[], endnotes, &[], None, &[], &[], &[], &[], None, None,
     )
 }
 
@@ -984,6 +1000,7 @@ pub fn write_document_sections_all(
         notes,
         note_marks: &[],
         endnotes,
+        endnote_marks: &[],
         page: None,
         title_page,
         facing_pages,
@@ -999,6 +1016,7 @@ pub fn write_document_all_with(
     notes: &[Vec<Paragraph>],
     note_marks: &[Option<char>],
     endnotes: &[Vec<Paragraph>],
+    endnote_marks: &[Option<char>],
     page: Option<PageSetup>,
     lists: &[ListSpec],
     comments: &[CommentSpec],
@@ -1022,6 +1040,7 @@ pub fn write_document_all_with(
         notes,
         note_marks,
         endnotes,
+        endnote_marks,
         page,
         summary,
         doc_summary,
@@ -1130,6 +1149,15 @@ impl Builder<'_> {
     let note_mark = |i: usize| -> Option<char> { self.note_marks.get(i).copied().flatten() };
     for (i, cp) in ref_cps.iter().enumerate() {
         if let Some(mark) = note_mark(i) {
+            let at = (*cp as usize) * 2;
+            utf16[at..at + 2].copy_from_slice(&(mark as u16).to_le_bytes());
+        }
+    }
+    // A custom-marked endnote follows the footnote rule: the literal character
+    // replaces the `0x02` placeholder in the body and leads its story entry.
+    let endnote_mark = |i: usize| -> Option<char> { self.endnote_marks.get(i).copied().flatten() };
+    for (i, cp) in end_cps.iter().enumerate() {
+        if let Some(mark) = endnote_mark(i) {
             let at = (*cp as usize) * 2;
             utf16[at..at + 2].copy_from_slice(&(mark as u16).to_le_bytes());
         }
@@ -1260,12 +1288,19 @@ impl Builder<'_> {
     // length (one past the last cut point). `samples/ms/endnote2.doc` (Word
     // 2016, one note) reads `PlcfendTxt` as `[0, 12, 15]` with `ccpEdn = 13`.
     let mut edn_cps: Vec<u32> = Vec::new();
+    let mut edn_auto: Vec<bool> = Vec::new();
     let mut ccp_edn = 0u32;
     if !self.endnotes.is_empty() {
         let story_start = utf16.len() as u32 / 2;
-        for note in self.endnotes {
+        for (i, note) in self.endnotes.iter().enumerate() {
             edn_cps.push(utf16.len() as u32 / 2 - story_start);
-            push_story(&FOOTNOTE_MARK.to_string(), &mut utf16, &mut spans, &mut para_ends);
+            match endnote_mark(i) {
+                Some(mark) => push_story(&mark.to_string(), &mut utf16, &mut spans, &mut para_ends),
+                None => {
+                    push_story(&FOOTNOTE_MARK.to_string(), &mut utf16, &mut spans, &mut para_ends)
+                }
+            }
+            edn_auto.push(endnote_mark(i).is_none());
             lay_out(note, &mut utf16, &mut spans, &mut para_ends, &mut next_picture, &picture_offsets);
         }
         let closing = utf16.len() as u32 / 2 - story_start;
@@ -1626,8 +1661,11 @@ impl Builder<'_> {
             table.extend_from_slice(&cp.to_le_bytes());
         }
         table.extend_from_slice(&sed_end.to_le_bytes());
-        for _ in 0..end_cps.len() {
-            table.extend_from_slice(&1u16.to_le_bytes());
+        for auto in &edn_auto {
+            // Same `FRD` as the footnote pair: bit 0 is `fAuto`, which Word
+            // clears for a custom mark (the mark character itself rides in the
+            // body text and at the head of the note's story).
+            table.extend_from_slice(&(u16::from(*auto)).to_le_bytes());
         }
         table.len() as u32 - end_ref_at
     } else {
@@ -3043,6 +3081,31 @@ mod tests {
         let described = doc.footnote_text_slots.windows(2).all(|w| w[0] < w[1]);
         assert!(described, "slots must increase: {:?}", doc.footnote_text_slots);
         assert!(hdd > 0, "a footnote document carries a separator story");
+    }
+
+    #[test]
+    fn custom_endnote_marks_ride_in_the_text() {
+        // The endnote pair takes the same `FRD` bits as the footnote pair.
+        let body = vec![
+            Paragraph::text(format!("Starred.{ENDNOTE_MARK}")),
+            Paragraph::text(format!("Numbered.{ENDNOTE_MARK}")),
+        ];
+        let endnotes = vec![
+            vec![Paragraph::text("star endnote")],
+            vec![Paragraph::text("numbered endnote")],
+        ];
+        let marks = [Some('*'), None];
+        let documents = Documents::default().endnotes(&endnotes).endnote_marks(&marks);
+        let bytes = write_document_with_footnotes(&body, &documents);
+        let doc = crate::parse(&bytes).unwrap();
+        let main = doc.story(crate::Story::Main);
+        assert!(main.starts_with("Starred.*"), "body was {main:?}");
+        assert!(main.contains(&FOOTNOTE_MARK.to_string()), "the auto note keeps 0x02");
+        let story = doc.story(crate::Story::Endnote);
+        assert!(story.starts_with("*star endnote"), "story was {story:?}");
+        assert!(story.contains(&format!("{FOOTNOTE_MARK}numbered endnote")));
+        assert_eq!(doc.endnote_auto, vec![false, true]);
+        assert_eq!(doc.endnote_marks(), vec![Some('*'), None]);
     }
 
     #[test]

@@ -258,6 +258,26 @@ fn main() {
         println!("samples/written-notes-header.doc ({} bytes)", doc.len());
     }
 
+    // Two endnotes, one with a custom `*` mark and one auto-numbered, which
+    // mirrors `samples/ms/endnote-custom.doc`.
+    {
+        use office_doc::write::{Documents, Paragraph, ENDNOTE_MARK, write_document_with_footnotes};
+        let body = vec![
+            Paragraph::text(format!("WRITER-DOC-005 custom endnote.{ENDNOTE_MARK}")),
+            Paragraph::text(format!("WRITER-DOC-006 numbered endnote.{ENDNOTE_MARK}")),
+            Paragraph::text("No note on this paragraph."),
+        ];
+        let endnotes = vec![
+            vec![Paragraph::text("star endnote")],
+            vec![Paragraph::text("numbered endnote")],
+        ];
+        let marks = [Some('*'), None];
+        let documents = Documents::default().endnotes(&endnotes).endnote_marks(&marks);
+        let doc = write_document_with_footnotes(&body, &documents);
+        std::fs::write("samples/written-endnote-marks.doc", &doc).unwrap();
+        println!("samples/written-endnote-marks.doc ({} bytes)", doc.len());
+    }
+
     // A document with two Word comments, each anchored at a `COMMENT_MARK`.
     {
         use office_doc::write::{write_document_and, CommentSpec, Documents, Paragraph, COMMENT_MARK};
