@@ -156,6 +156,10 @@ pub const REC_HLINK: u16 = 0x01B8;
 pub const REC_DV: u16 = 0x01BE;
 /// The header of the `Dv` list (`DVal`).
 pub const REC_DVAL: u16 = 0x01B2;
+/// One conditional formatting range (`CondFmt`), followed by its rules.
+pub const REC_CONDFMT: u16 = 0x01B0;
+/// One conditional formatting rule (`CF`).
+pub const REC_CF: u16 = 0x01B1;
 pub const REC_RRDINFO: u16 = 0x0196;
 pub const REC_RRDHEAD: u16 = 0x0138;
 /// RC4 blocks in a `.xls` stream are 1024 bytes.
@@ -749,6 +753,139 @@ pub struct Sheet {
     pub protected: bool,
     /// The hash stored in `PASSWORD`, when the sheet has one.
     pub password_hash: Option<u16>,
+    /// Conditional formatting ranges and their rules (`CondFmt` + `CF`).
+    pub conditional: Vec<ConditionalRange>,
+}
+
+/// One conditional formatting range (`CondFmt`) and the rules over it (`CF`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConditionalRange {
+    /// Top-left and bottom-right corner of the range, 0-based.
+    pub first: (u16, u16),
+    pub last: (u16, u16),
+    pub rules: Vec<ConditionalRule>,
+}
+
+/// What a conditional rule compares (`CF.ct`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuleKind {
+    /// Compare the cell value (`ct = 1`).
+    #[default]
+    CellValue,
+    /// Evaluate a formula (`ct = 2`).
+    Formula,
+}
+
+/// The comparison a cell-value rule makes (`CF.cp`).
+///
+/// The codes are one higher than [`ValidationOperator`]'s because `cp` starts
+/// at 1 (`docs/xls.md` §29).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConditionOperator {
+    #[default]
+    Between,
+    NotBetween,
+    Equal,
+    NotEqual,
+    Greater,
+    Less,
+    GreaterEqual,
+    LessEqual,
+}
+
+impl ConditionOperator {
+    pub fn code(self) -> u8 {
+        match self {
+            ConditionOperator::Between => 1,
+            ConditionOperator::NotBetween => 2,
+            ConditionOperator::Equal => 3,
+            ConditionOperator::NotEqual => 4,
+            ConditionOperator::Greater => 5,
+            ConditionOperator::Less => 6,
+            ConditionOperator::GreaterEqual => 7,
+            ConditionOperator::LessEqual => 8,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            2 => ConditionOperator::NotBetween,
+            3 => ConditionOperator::Equal,
+            4 => ConditionOperator::NotEqual,
+            5 => ConditionOperator::Greater,
+            6 => ConditionOperator::Less,
+            7 => ConditionOperator::GreaterEqual,
+            8 => ConditionOperator::LessEqual,
+            _ => ConditionOperator::Between,
+        }
+    }
+}
+
+/// One conditional formatting rule (`CF`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConditionalRule {
+    pub kind: RuleKind,
+    pub operator: ConditionOperator,
+    /// The value (or formula) the rule tests; empty when the file left it so.
+    pub formula1: String,
+    /// The second bound of a between rule.
+    pub formula2: String,
+    /// What the rule paints when it matches (`DXFN`).
+    pub format: Dxf,
+}
+
+/// A differential format (`DXFN`): only the attributes a rule changes.
+///
+/// `None` in a field means "the file did not change this", which is what makes
+/// a differential format different from an [`Xf`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dxf {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikeout: Option<bool>,
+    /// The text colour.
+    pub colour: Option<(u8, u8, u8)>,
+    pub fill: Option<Fill>,
+    pub border: Option<BoxBorder>,
+}
+
+impl Dxf {
+    /// Make the text bold.
+    pub fn bold(mut self) -> Self {
+        self.bold = Some(true);
+        self
+    }
+
+    /// Make the text italic.
+    pub fn italic(mut self) -> Self {
+        self.italic = Some(true);
+        self
+    }
+
+    /// Colour the text.
+    pub fn colour(mut self, rgb: (u8, u8, u8)) -> Self {
+        self.colour = Some(rgb);
+        self
+    }
+
+    /// Fill the cell.
+    pub fn fill(mut self, fill: Fill) -> Self {
+        self.fill = Some(fill);
+        self
+    }
+
+    /// Fill the cell with one solid colour.
+    pub fn background(mut self, rgb: (u8, u8, u8)) -> Self {
+        self.fill = Some(Fill::solid(rgb));
+        self
+    }
+
+    /// Draw a border.
+    pub fn border(mut self, border: BoxBorder) -> Self {
+        self.border = Some(border);
+        self
+    }
 }
 
 /// The cells a sheet prints, 0-based and inclusive.
@@ -1560,7 +1697,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
             biff8,
         };
         let (cells, furniture) = parse_sheet_cells(&recs[start..], &sst, biff8, &ctx)?;
-        let extras = parse_sheet_extras(&recs, start, biff8, &ctx);
+        let extras = parse_sheet_extras(&recs, start, biff8, &ctx, &palette);
         sheets.push(Sheet {
             name,
             kind,
@@ -1585,6 +1722,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                 .map(|(_, titles)| *titles),
             protected: extras.protected,
             password_hash: extras.password_hash,
+            conditional: extras.conditional,
         });
     }
 
@@ -1605,7 +1743,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                         biff8,
                     };
                     let (cells, furniture) = parse_sheet_cells(&recs[k..], &sst, biff8, &ctx)?;
-                    let extras = parse_sheet_extras(&recs, k, biff8, &ctx);
+                    let extras = parse_sheet_extras(&recs, k, biff8, &ctx, &palette);
                     sheets.push(Sheet {
                         name,
                         kind: SheetKind::from_dt(dt),
@@ -1621,6 +1759,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                         print_titles: None,
                         protected: extras.protected,
                         password_hash: extras.password_hash,
+                        conditional: extras.conditional,
                     });
                 }
             }
@@ -1941,6 +2080,7 @@ struct Extras {
     validations: Vec<Validation>,
     protected: bool,
     password_hash: Option<u16>,
+    conditional: Vec<ConditionalRange>,
 }
 
 fn parse_sheet_extras(
@@ -1948,6 +2088,7 @@ fn parse_sheet_extras(
     start: usize,
     biff8: bool,
     ctx: &formula::Ctx<'_>,
+    palette: &HashMap<u16, (u8, u8, u8)>,
 ) -> Extras {
     // `start` points at the sheet's `BOF`, so we are already one level deep.
     let mut depth = 1i32;
@@ -1959,6 +2100,7 @@ fn parse_sheet_extras(
     let mut print: Option<PrintSetup> = None;
     let mut protected = false;
     let mut password_hash = None;
+    let mut conditional: Vec<ConditionalRange> = Vec::new();
     let mut at = start;
     while at < recs.len() {
         let r = recs[at];
@@ -1968,6 +2110,19 @@ fn parse_sheet_extras(
                 depth -= 1;
                 if depth <= 0 {
                     break;
+                }
+            }
+            REC_CONDFMT => {
+                if let Some((first, last)) = parse_condfmt(r.data) {
+                    conditional.push(ConditionalRange { first, last, rules: Vec::new() });
+                }
+            }
+            // A `CF` belongs to the `CondFmt` in front of it.
+            REC_CF => {
+                let anchor = conditional.last().map_or((0, 0), |range| range.first);
+                let rule = parse_cf(r.data, ctx, anchor, palette);
+                if let (Some(rule), Some(range)) = (rule, conditional.last_mut()) {
+                    range.rules.push(rule);
                 }
             }
             REC_OBJ => {
@@ -2082,7 +2237,15 @@ fn parse_sheet_extras(
                 .unwrap_or_default(),
         })
         .collect();
-    Extras { print, comments, hyperlinks: links, validations, protected, password_hash }
+    Extras {
+        print,
+        comments,
+        hyperlinks: links,
+        validations,
+        protected,
+        password_hash,
+        conditional,
+    }
 }
 
 /// A `Name` record holding `_FilterDatabase` (built-in name 0x0D), decoded into
@@ -2202,6 +2365,177 @@ fn dv_formula(rgce: &[u8], ctx: &formula::Ctx<'_>) -> String {
         return joined.trim_matches('"').to_string();
     }
     formula::decompile(rgce, ctx)
+}
+
+/// One `CondFmt` payload: the range its rules apply to (`docs/xls.md` section 29).
+fn parse_condfmt(data: &[u8]) -> Option<Corners> {
+    // ccf (2), fToughRecalc|nID (2), refBound (8), cref (2), sqref.
+    let r = data.get(4..12)?;
+    let at = |i: usize| u16::from_le_bytes([r[i], r[i + 1]]);
+    Some(((at(0), at(4)), (at(2), at(6))))
+}
+
+/// One `CF` payload.
+fn parse_cf(
+    data: &[u8],
+    ctx: &formula::Ctx<'_>,
+    anchor: (u16, u16),
+    palette: &HashMap<u16, (u8, u8, u8)>,
+) -> Option<ConditionalRule> {
+    let ct = *data.first()?;
+    let cp = *data.get(1)?;
+    let cce1 = u16::from_le_bytes(data.get(2..4)?.try_into().ok()?) as usize;
+    let cce2 = u16::from_le_bytes(data.get(4..6)?.try_into().ok()?) as usize;
+    let (format, used) = parse_dxfn(data.get(6..)?, palette)?;
+    let rgce1 = data.get(6 + used..6 + used + cce1)?;
+    let rgce2 = data.get(6 + used + cce1..6 + used + cce1 + cce2)?;
+    // A rule's `ptgRefN` is an offset from the range's first cell, exactly
+    // like a `Dv` bound's (`docs/xls.md` section 22.3).
+    let local = formula::Ctx {
+        row: anchor.0,
+        col: anchor.1,
+        sheet: ctx.sheet,
+        names: ctx.names,
+        extern_sheets: ctx.extern_sheets,
+        biff8: ctx.biff8,
+    };
+    Some(ConditionalRule {
+        kind: if ct == 2 { RuleKind::Formula } else { RuleKind::CellValue },
+        operator: ConditionOperator::from_code(cp),
+        formula1: dv_formula(rgce1, &local),
+        formula2: dv_formula(rgce2, &local),
+        format,
+    })
+}
+
+/// A `DXFN` at the head of `data`: the attributes it changes and its length.
+fn parse_dxfn(
+    data: &[u8],
+    palette: &HashMap<u16, (u8, u8, u8)>,
+) -> Option<(Dxf, usize)> {
+    // Six bytes of flags, not four: the upper half carries the `ibitAtr*` bits.
+    let mut raw = [0u8; 8];
+    raw[..6].copy_from_slice(data.get(0..6)?);
+    let flags = u64::from_le_bytes(raw);
+    let mut at = 6;
+    let mut dxf = Dxf::default();
+    if flags & 1 << 25 != 0 {
+        // `DXFNum`: ifmt (2), unused (2).
+        at += 4;
+    }
+    if flags & 1 << 26 != 0 {
+        at += dxfn_font(data.get(at..)?, palette, &mut dxf);
+    }
+    if flags & 1 << 27 != 0 {
+        // `DXFAlc`: alignment and rotation, which `Dxf` does not carry.
+        at += 8;
+    }
+    if flags & 1 << 28 != 0 {
+        at += dxfn_border(data.get(at..)?, palette, &mut dxf);
+    }
+    if flags & 1 << 29 != 0 {
+        at += dxfn_fill(data.get(at..)?, palette, &mut dxf)?;
+    }
+    if flags & 1 << 30 != 0 {
+        // `DXFProt`: fLocked (2), fHidden (2).
+        at += 4;
+    }
+    Some((dxf, at))
+}
+
+/// `DXFFntD`: 118 bytes when the font has no name.
+fn dxfn_font(data: &[u8], palette: &HashMap<u16, (u8, u8, u8)>, dxf: &mut Dxf) -> usize {
+    let cch = data.first().copied().unwrap_or(0) as usize;
+    // The name is an `XLUnicodeStringNoCch` living inside `unused1`, which pads
+    // the pair out to 63 bytes. Excel leaves the padding uninitialised.
+    let name_bytes = if cch == 0 { 0 } else { 1 + cch };
+    // cchFont, then `unused1` (63), then `stxp`.
+    let at = 1 + if name_bytes < 63 { 63 } else { name_bytes };
+    let Some(stxp) = data.get(at..at + 16) else {
+        return 118;
+    };
+    let ts = u32::from_le_bytes(stxp[4..8].try_into().unwrap());
+    let bls = i16::from_le_bytes(stxp[8..10].try_into().unwrap());
+    let uls = stxp[12];
+    let icv = data
+        .get(at + 16..at + 20)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .unwrap_or(-1);
+    let ninch = |off: usize| -> u32 {
+        data.get(at + off..at + off + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(u32::MAX)
+    };
+    // A set `*Ninch` bit means "this rule does not touch the attribute".
+    if ninch(24) & 0b10 == 0 {
+        dxf.italic = Some(ts & 0b10 != 0);
+    }
+    if ninch(24) & (1 << 7) == 0 {
+        dxf.strikeout = Some(ts & (1 << 7) != 0);
+    }
+    if ninch(36) & 1 == 0 {
+        dxf.bold = Some(bls >= 700);
+    }
+    if ninch(32) & 1 == 0 {
+        dxf.underline = Some(uls != 0 && uls != 0xFF);
+    }
+    if icv >= 0 {
+        dxf.colour = dxf_colour(icv, palette);
+    }
+    // stxp (16), icvFore (4), reserved (4), five `*Ninch` words, ich, cch, iFnt.
+    at + 16 + 4 + 4 + 5 * 4 + 4 + 4 + 2
+}
+
+/// `DXFBdr`: eight bytes covering four edges.
+fn dxfn_border(data: &[u8], palette: &HashMap<u16, (u8, u8, u8)>, dxf: &mut Dxf) -> usize {
+    let Some(bytes) = data.get(0..8) else {
+        return 8;
+    };
+    let v = u64::from_le_bytes(bytes.try_into().unwrap());
+    let dg = |shift: u32| BorderStyle::from_code(((v >> shift) & 0xF) as u8);
+    let icv = |shift: u32| dxf_colour(((v >> shift) & 0x7F) as i32, palette);
+    let border = BoxBorder {
+        left: Border { style: dg(0), colour: icv(16) },
+        right: Border { style: dg(4), colour: icv(23) },
+        top: Border { style: dg(8), colour: icv(32) },
+        bottom: Border { style: dg(12), colour: icv(39) },
+        ..BoxBorder::default()
+    };
+    if border.is_set() {
+        dxf.border = Some(border);
+    }
+    8
+}
+
+/// `DXFPat`: four bytes packing the pattern and its two colours.
+fn dxfn_fill(
+    data: &[u8],
+    palette: &HashMap<u16, (u8, u8, u8)>,
+    dxf: &mut Dxf,
+) -> Option<usize> {
+    let v = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?);
+    let fls = ((v >> 10) & 0x3F) as u8;
+    let fore = dxf_colour(((v >> 16) & 0x7F) as i32, palette);
+    let back = dxf_colour(((v >> 23) & 0x7F) as i32, palette);
+    // Excel stores a plain fill colour in the background index with pattern 0.
+    dxf.fill = match (fls, fore, back) {
+        (0, None, Some(back)) => Some(Fill::solid(back)),
+        _ => Some(Fill { pattern: Pattern::from_code(fls), fore, back }),
+    };
+    Some(4)
+}
+
+/// A `DXFN` colour index, which is a palette index like any other.
+fn dxf_colour(icv: i32, palette: &HashMap<u16, (u8, u8, u8)>) -> Option<(u8, u8, u8)> {
+    match icv {
+        i32::MIN..=-1 => None,
+        0 | 0x40 => None,
+        n if (1..8).contains(&n) => BUILTIN_COLOURS.get(n as usize).copied(),
+        n => palette
+            .get(&(n as u16))
+            .copied()
+            .or_else(|| DEFAULT_PALETTE.get((n - 8) as usize).copied()),
+    }
 }
 
 /// An `XLUnicodeString` at the head of `data`: the text and the byte count of
@@ -3079,6 +3413,46 @@ mod tests {
             parse_with_password(&bytes, "wrong-password"),
             Err(Error::WrongPassword)
         ));
+    }
+
+    #[test]
+    fn reads_conditional_formats_from_the_sample() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/condfmt.xls");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let wb = parse(&bytes).expect("parse");
+        let ranges = &wb.sheets[0].conditional;
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].first, (0, 0));
+        assert_eq!(ranges[0].last, (5, 0));
+        let rule = &ranges[0].rules[0];
+        assert_eq!(rule.kind, RuleKind::CellValue);
+        assert_eq!(rule.operator, ConditionOperator::Equal);
+        assert_eq!(rule.formula1, "40");
+        assert_eq!(rule.format.bold, Some(true));
+        assert_eq!(rule.format.fill, Some(Fill::solid((255, 255, 0))));
+        let second = &ranges[1].rules[0];
+        assert_eq!(second.kind, RuleKind::Formula);
+        assert_eq!(second.formula1, "A1>30");
+        assert_eq!(second.format.colour, Some((255, 0, 0)));
+    }
+
+    #[test]
+    fn reads_a_border_only_condition_from_the_sample() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/cfv-bdr.xls");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let wb = parse(&bytes).expect("parse");
+        let rule = &wb.sheets[0].conditional[0].rules[0];
+        let border = rule.format.border.expect("a border");
+        assert_eq!(border.left.style, BorderStyle::Thin);
+        assert_eq!(border.left.colour, Some((255, 0, 0)));
+        assert_eq!(border.bottom.style, BorderStyle::Thin);
+        assert_eq!(rule.format.bold, None);
     }
 
     #[test]

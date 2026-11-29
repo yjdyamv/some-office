@@ -1743,3 +1743,183 @@ $ cargo run -q -p officedump --example meta -- samples/written-xls-metadata.resa
 
 标题、作者、修订号、应用程序、公司、经理全部原样保留；Excel 只补了自己维护的最后
 作者与两个时间戳。
+
+## 29. 条件格式（`CondFmt` + `CF` + `DXFN`）
+
+一张表上的条件格式是两条记录：`CondFmt`（0x01B0）说「哪些格子」，`CF`（0x01B1）
+说「什么条件、画成什么样」。一个范围可以挂多条规则（`CondFmt.ccf`），所以
+`CondFmt` 后面紧跟 `ccf` 条 `CF`。
+
+### 29.1 两条记录的字节
+
+`CondFmt` 22 字节：
+
+| 偏移 | 长度 | 字段 |
+| --- | --- | --- |
+| 0 | 2 | `ccf`，这个范围上的规则条数 |
+| 2 | 2 | `fToughRecalc:1 \| nID:15`（Excel 写 2、3、5……） |
+| 4 | 8 | `refBound`：`rwFirst, rwLast, colFirst, colLast`，各 2 字节 |
+| 12 | 2 | `cref`，`sqref` 里的范围个数 |
+| 14 | 8 × `cref` | `sqref` 的范围，布局同 `refBound` |
+
+`CF` 的开头固定 6 字节，后面是 `DXFN`，最后才是两个公式：
+
+| 偏移 | 长度 | 字段 |
+| --- | --- | --- |
+| 0 | 1 | `ct`：1 = 单元格值比较，2 = 公式 |
+| 1 | 1 | `cp`：1 介于、2 不介于、3 等于、4 不等于、5 大于、6 小于、7 ≥、8 ≤ |
+| 2 | 2 | `cce1`，第一个公式的字节数（0 = 没有） |
+| 4 | 2 | `cce2`，第二个公式的字节数 |
+| 6 | 变长 | `DXFN`，要画成什么样 |
+| … | `cce1` | 第一个公式 |
+| … | `cce2` | 第二个公式 |
+
+两条规矩，都是踩出来的：
+
+- **公式规则的 `cp` 是 0**，不是 1。Excel 自己的文件里 `ct=2` 的规则 `cp=0`。
+- **「介于」必须给两个边界**。只给一个时 Excel 不会读，而是直接拒绝打开整份
+  文件（`Workbooks.Open` 抛「无法获取 Workbooks 类的 Open 属性」）。
+
+公式本身和 `.xls` 别处一样是 RPN 词法单元。写出去的引用必须是**相对于范围左上角**
+的 `ptgRefN`/`ptgAreaN`：
+
+```text
+B1:B6 上写 "A1>30" → 4C 00 00 FF C0 1E 1E 00 0D
+                     ptgRefNV, 行偏移 0, 列偏移 -1, ptgInt 30, ptgGT
+```
+
+`FF` 是列偏移 `-1` 的低字节 —— `ptgRefN` 的列是**有符号的 8 位**，按无符号读会
+把 `A1` 读成 `IV1`（第一版就是这样，读回来公式变成 `IV1>30`）。
+
+### 29.2 `DXFN`：48 位标志 + 六个可选块
+
+`DXFN` 以一个 **6 字节（48 位）**小端标志开头，每个属性一位「忽略」标志，置位表示
+「这条规则没改这一项」。六个可选块按固定顺序跟在后面，只有对应的属性位为 0 才出现：
+
+| 位 | 含义 |
+| --- | --- |
+| 0–20 | 21 个属性的忽略位（对齐、换行、缩进、锁定、隐藏、四边框、对角线、图样、前景/背景色、数字格式……） |
+| 21–24 | `unused1` + `reserved1` |
+| 25 | `ibitAtrNum` → 跟 4 字节 `DXFNum` |
+| 26 | `ibitAtrFnt` → 跟 118 字节 `DXFFntD` |
+| 27 | `ibitAtrAlc` → 跟 8 字节 `DXFAlc` |
+| 28 | `ibitAtrBdr` → 跟 8 字节 `DXFBdr` |
+| 29 | `ibitAtrPat` → 跟 4 字节 `DXFPat` |
+| 30 | `ibitAtrProt` → 跟 2 字节 `DXFProt` |
+| 31 | `iReadingOrderNinch` |
+| 32 | `fIfmtUser` |
+| 33 | `unused2` |
+| 34 | `fNewBorder` |
+| 35–46 | `reserved2` |
+| 47 | `fZeroInited` |
+
+三个实际写出的常量（Excel 2016 的样本实测，多置的忽略位没有副作用）：
+
+```text
+只有字体   FF FF 3F 84 02 80
+只有填充   FF FF 3B A0 02 80
+只有边框   FF C3 3F 90 02 80
+字体+填充  FF FF 3B A4 02 80      （前两者按位或）
+```
+
+`DXFFntD` 118 字节，名字为空时：`cchFont`(1) = 0、**63 字节 `unused1`**、`stxp`(16)、
+`icvFore`(4)、`reserved`(4)、`tsNinch`(4)、`fSssNinch`(4)、`fUlsNinch`(4)、
+`fBlsNinch`(4)、`unused2`(4)、`ich`(4)、`cch`(4)、`iFnt`(2)。
+
+`stxp` 里是字号 `twpHeight`、`ts`（bit1 斜体、bit7 删除线）、`bls`（700 粗、400 常规）、
+`sss`、`uls`（1 单下划线）、`bFamily`、`bCharSet`。
+
+注意 **`unused1` 那 63 字节 Excel 写的是未初始化内存** —— 在 `cfv-bold.xls` 里能读出
+`[Content_Types].xml` 的片段。读的时候整段跳过，写的时候写零。
+
+`DXFPat` 4 字节是打包的：
+
+```text
+fls = (v >> 10) & 0x3F
+icvForeground = (v >> 16) & 0x7F
+icvBackground = (v >> 23) & 0x7F
+```
+
+**「纯填充色」的 `fls` 是 0、颜色放在 `icvBackground`** —— 不是单元格 XF 里的
+「`fls = 1` + 前景色」。这一点照抄 XF 会画出全黑的格子。
+
+`DXFBdr` 8 字节：四个边的样式各 4 位，颜色各 7 位，中间夹两个对角线标志位：
+
+```text
+dgLeft:4 dgRight:4 dgTop:4 dgBottom:4
+icvLeft:7 icvRight:7 bitDiagDown:1 bitDiagUp:1
+icvTop:7 icvBottom:7 icvDiag:7 dgDiag:4 unused:7
+```
+
+### 29.3 读与写
+
+```rust
+use office_xls::write::{
+    BoxBorder, ConditionOperator, ConditionalSpec, Dxf, SheetData, write_workbook,
+};
+
+let rules = [
+    // 大于 40 的格子：加粗 + 黄底。
+    ConditionalSpec::compare(
+        (0, 0),
+        (5, 0),
+        ConditionOperator::Greater,
+        "40",
+        Dxf::default().bold().background((255, 255, 0)),
+    ),
+    // 公式为真：红字。
+    ConditionalSpec::formula((0, 1), (5, 1), "A1>30", Dxf::default().colour((255, 0, 0))),
+    // 介于 1 和 50：细线框。
+    ConditionalSpec::between(
+        (7, 0),
+        (7, 2),
+        "1",
+        "50",
+        Dxf::default().border(BoxBorder::thin_box()),
+    ),
+];
+let sheet = SheetData::new("Conditions", &cells).with_conditional(&rules);
+let bytes = write_workbook(&[sheet]);
+```
+
+真 Excel 打开后每条规则都在，显示效果也对：
+
+```text
+$ powershell -File tools/check_cf.ps1
+app path: C:\Program Files\Microsoft Office\Root\Office16
+formatConditions=3
+cell A1: type=1 operator=5 formula1=[=40] fill=65535 bold=True
+cell B1: type=1 operator= formula1=[=A1>30] fill=0 bold=
+A5 displayed: interior=65535 bold=True colour=0
+B5 displayed: interior=16777215 bold=False colour=255
+```
+
+`Interior.Color` 读到的是底色，**要看 `DisplayFormat`** 才是条件格式生效后的样子：
+A5 是 50（> 40）所以黄底加粗，B5 是 50（> 30）所以红字。
+
+读回来：
+
+```text
+$ cargo run -q -p officedump --example cfread -- samples/ms/condfmt.xls
+sheet conditional=3
+  range (0,0)..(5,0) rules=1
+    CellValue Greater f1=[40] bold=Some(true) italic=Some(false) fill=Some(Fill { pattern: Solid, fore: Some((255, 255, 0)), back: None })
+  range (0,1)..(5,1) rules=1
+    Formula Between f1=[A1>30] f2=[] bold=None italic=Some(false) colour=Some((255, 0, 0))
+  range (7,0)..(7,2) rules=1
+    CellValue Between f1=[1] f2=[50] border=true
+```
+
+`Dxf` 的每个字段都是 `Option`：`None` 表示「文件没改这一项」，和「明确设成不加粗」
+是两回事 —— 读 `tsNinch`/`fBlsNinch` 这些忽略位就是为了区分它们。
+
+### 29.4 不写条件格式的情况
+
+只设数字格式或只设对齐的条件格式，Excel 2010 以后**不会**在 `.xls` 里留下
+`CondFmt`/`CF` —— 保存后那两条记录直接消失（要保存得用 `CondFmt12` 的 XML 扩展）。
+所以本库只写字体、填充、边框这三类。
+
+单测：`write::tests::conditional_formats_round_trip`、
+`write::tests::a_workbook_without_conditions_has_no_condfmt_records`、
+`lib::tests::reads_conditional_formats_from_the_sample`、
+`lib::tests::reads_a_border_only_condition_from_the_sample`。

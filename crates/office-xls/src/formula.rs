@@ -192,6 +192,96 @@ pub fn shift_relative(rgce: &[u8], dr: i32, dc: i32) -> Vec<u8> {
     out
 }
 
+/// Turn every *relative* reference in `rgce` into its `N` form, with offsets
+/// from `anchor`.
+///
+/// A conditional format and a data validation bound both store references
+/// relative to one cell, so Excel writes `ptgRefN`/`ptgAreaN` there rather
+/// than an absolute coordinate (`docs/xls.md` section 22.3). The compiled
+/// tokens always carry absolute coordinates, so every 2-D reference is
+/// rewritten; a `$` in the formula text is not preserved.
+pub fn to_relative(rgce: &[u8], anchor: (u16, u16)) -> Vec<u8> {
+    let mut out = rgce.to_vec();
+    let mut i = 0usize;
+    while i < out.len() {
+        let b = out[i];
+        let (len, refs): (usize, &[(usize, usize)]) = if b < 0x20 {
+            match b {
+                0x17 => {
+                    if i + 2 > out.len() {
+                        break;
+                    }
+                    let cch = out[i + 1] as usize;
+                    let wide = i + 2 < out.len() && out[i + 2] & 0x01 != 0;
+                    (3 + cch * if wide { 2 } else { 1 }, &[])
+                }
+                0x1E => (3, &[]),        // ptgInt
+                0x1F => (9, &[]),        // ptgNum
+                0x1C | 0x1D => (2, &[]), // ptgErr / ptgBool
+                0x19 => (4, &[]),        // ptgAttr
+                _ => (1, &[]),
+            }
+        } else {
+            match b & 0x1F {
+                // ptgRef / ptgArea, any class (2D value, reference, array).
+                0x04 => (5, &[(1usize, 5usize)]),
+                0x05 => (9, &[(1, 5), (5, 9)]),
+                0x0C => (5, &[(1, 5)]),           // already `N`
+                0x0D => (9, &[(1, 5), (5, 9)]),   // already `N`
+                0x1A => (7, &[]),                 // ptgRef3d
+                0x1B => (11, &[]),                // ptgArea3d
+                0x06..=0x09 => {
+                    let cce = match read_u16(&out, i + 3) {
+                        Some(v) => v as usize,
+                        None => break,
+                    };
+                    (5 + cce, &[])
+                }
+                0x00 => (8, &[]),
+                0x01 => (3, &[]),
+                0x02 => (4, &[]),
+                0x03 => (5, &[]),
+                0x0A => (5, &[]),
+                0x0B => (9, &[]),
+                0x19 => (7, &[]),
+                0x1C => (7, &[]),
+                0x1D => (11, &[]),
+                _ => (1, &[]),
+            }
+        };
+        // A plain `ptgRef`/`ptgArea` whose parts are relative becomes the `N`
+        // variant; the rest stay as they are.
+        let plain = matches!(b & 0x1F, 0x04 | 0x05);
+        let mut convert = plain && !refs.is_empty();
+        if convert {
+            for (_, end) in refs {
+                if i + end > out.len() {
+                    convert = false;
+                    break;
+                }
+            }
+        }
+        if convert {
+            out[i] |= 0x08;
+            for (start, end) in refs {
+                let row = u16::from_le_bytes([out[i + start], out[i + start + 1]]) & 0x3FFF;
+                let col = u16::from_le_bytes([out[i + end - 2], out[i + end - 1]]) & 0xFF;
+                let dr = row as i32 - anchor.0 as i32;
+                let dc = col as i32 - anchor.1 as i32;
+                let r = ((dr as i16 as u16) & 0x3FFF).to_le_bytes();
+                out[i + start] = r[0];
+                out[i + start + 1] = r[1];
+                // `0xC000` marks both halves relative; only the low byte is offset.
+                let c = (((dc as u8) as u16) | 0xC000).to_le_bytes();
+                out[i + end - 2] = c[0];
+                out[i + end - 1] = c[1];
+            }
+        }
+        i += len.max(1);
+    }
+    out
+}
+
 /// `iftab` → function name. Unknown ids come back as `None` and render as
 /// `FUNC(id)` so a wrong guess can never masquerade as a real function.
 pub fn func_name(iftab: u16) -> Option<&'static str> {
@@ -625,9 +715,11 @@ pub fn decompile(rgce: &[u8], ctx: &Ctx) -> String {
                     }
                 };
                 let (row, col) = if id == 0x8C {
+                    // `ptgRefN` stores both halves as unsigned offsets, so a
+                    // column of `0xFF` is one to the left, not column 255.
                     (
                         (ctx.row as i32 + rw as i16 as i32).clamp(0, 65535) as u16,
-                        (ctx.col as i32 + (grbit & 0xFF) as i32).clamp(0, 255) as u16,
+                        (ctx.col as i32 + (grbit & 0xFF) as u8 as i8 as i32).clamp(0, 255) as u16,
                     )
                 } else {
                     (rw, grbit & 0xFF)
@@ -682,11 +774,11 @@ pub fn decompile(rgce: &[u8], ctx: &Ctx) -> String {
                         "{}:{}",
                         cell_name(
                             (ctx.row as i32 + a.0 as i16 as i32).clamp(0, 65535) as u16,
-                            (ctx.col as i32 + a.1 as i32).clamp(0, 255) as u16
+                            (ctx.col as i32 + a.1 as u8 as i8 as i32).clamp(0, 255) as u16
                         ),
                         cell_name(
                             (ctx.row as i32 + b.0 as i16 as i32).clamp(0, 65535) as u16,
-                            (ctx.col as i32 + b.1 as i32).clamp(0, 255) as u16
+                            (ctx.col as i32 + b.1 as u8 as i8 as i32).clamp(0, 255) as u16
                         )
                     )
                 } else {

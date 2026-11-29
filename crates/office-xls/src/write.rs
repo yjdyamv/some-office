@@ -19,7 +19,8 @@
 //! ```
 
 use crate::{
-    AutoFilter, CachedValue, Cell, CellValue, ErrorStyle, Font, REC_AUTOFILTERINFO, REC_BOF,
+    AutoFilter, CachedValue, ErrorStyle, Font,
+    REC_AUTOFILTERINFO, REC_BOF,
     REC_BOOLERR, REC_BOUNDSHEET, REC_EXTERNSHEET, REC_NAME, REC_SUPBOOK,
     PrintArea, PrintSetup, PrintTitles, REC_BOTTOMMARGIN, REC_DV, REC_DVAL, REC_EOF, REC_FOOTER, REC_HEADER, REC_LEFTMARGIN,
     REC_RIGHTMARGIN, REC_SETUP, REC_TOPMARGIN, ValidationKind, ValidationOperator,
@@ -28,7 +29,10 @@ use crate::{
 
 // Re-exported so callers of `XfSpec` can name the types it takes without
 // reaching into the crate root.
-pub use crate::{Align, Border, BorderStyle, BoxBorder, Fill, Pattern, VAlign};
+pub use crate::{
+    Align, Border, BorderStyle, BoxBorder, Cell, CellValue, ConditionOperator, Dxf, Fill, Pattern,
+    RuleKind, VAlign,
+};
 
 /// The corners of a range, in the order `ptgArea3d` stores them.
 trait Area {
@@ -491,6 +495,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         filter: None,
         protection: None,
         print: None,
+        conditional: &[],
     }])
 }
 
@@ -771,6 +776,80 @@ impl<'a> ValidationSpec<'a> {
     }
 }
 
+/// One conditional formatting rule over a range (`docs/xls.md` §29).
+#[derive(Clone, Debug)]
+pub struct ConditionalSpec<'a> {
+    /// The range the rule covers, 0-based.
+    pub first: (u16, u16),
+    pub last: (u16, u16),
+    pub kind: RuleKind,
+    pub operator: ConditionOperator,
+    /// The value, bound or formula the rule tests.
+    pub formula1: &'a str,
+    /// The second bound of a between rule.
+    pub formula2: &'a str,
+    /// What the rule paints when it matches.
+    pub format: Dxf,
+}
+
+impl<'a> ConditionalSpec<'a> {
+    /// A rule that compares the cell with `value`.
+    pub fn compare(
+        first: (u16, u16),
+        last: (u16, u16),
+        operator: ConditionOperator,
+        value: &'a str,
+        format: Dxf,
+    ) -> Self {
+        ConditionalSpec {
+            first,
+            last,
+            kind: RuleKind::CellValue,
+            operator,
+            formula1: value,
+            formula2: "",
+            format,
+        }
+    }
+
+    /// A rule that paints the cells holding a value between `from` and `to`.
+    pub fn between(
+        first: (u16, u16),
+        last: (u16, u16),
+        from: &'a str,
+        to: &'a str,
+        format: Dxf,
+    ) -> Self {
+        ConditionalSpec {
+            first,
+            last,
+            kind: RuleKind::CellValue,
+            operator: ConditionOperator::Between,
+            formula1: from,
+            formula2: to,
+            format,
+        }
+    }
+
+    /// A rule that paints the cells where `formula` is true.
+    pub fn formula(
+        first: (u16, u16),
+        last: (u16, u16),
+        formula: &'a str,
+        format: Dxf,
+    ) -> Self {
+        ConditionalSpec {
+            first,
+            last,
+            kind: RuleKind::Formula,
+            operator: ConditionOperator::Between,
+            formula1: formula,
+            formula2: "",
+            format,
+        }
+    }
+}
+
 pub struct SheetData<'a> {
     pub name: &'a str,
     pub cells: &'a [Cell],
@@ -796,6 +875,8 @@ pub struct SheetData<'a> {
     /// The password the sheet is protected with; `None` leaves it open
     /// (`docs/xls.md` §27).
     pub protection: Option<&'a str>,
+    /// Conditional formatting rules (`docs/xls.md` §29).
+    pub conditional: &'a [ConditionalSpec<'a>],
 }
 
 impl<'a> SheetData<'a> {
@@ -813,6 +894,7 @@ impl<'a> SheetData<'a> {
             filter: None,
             protection: None,
             print: None,
+            conditional: &[],
         }
     }
 
@@ -842,6 +924,12 @@ impl<'a> SheetData<'a> {
     /// Add data validation rules to this sheet.
     pub fn with_validations(mut self, validations: &'a [ValidationSpec<'a>]) -> Self {
         self.validations = validations;
+        self
+    }
+
+    /// Add conditional formatting rules to this sheet.
+    pub fn with_conditional(mut self, conditional: &'a [ConditionalSpec<'a>]) -> Self {
+        self.conditional = conditional;
         self
     }
 
@@ -1011,11 +1099,25 @@ pub fn write_workbook_with<'a>(
             add_colour(c, &mut palette);
         }
     }
+    // A conditional format paints with the same palette (`docs/xls.md` §29).
+    for sheet in sheets {
+        for spec in sheet.conditional {
+            let format = &spec.format;
+            let borders = format.border.map(|b| [b.left, b.right, b.top, b.bottom, b.diagonal]);
+            for c in [format.colour, format.fill.and_then(|f| f.fore), format.fill.and_then(|f| f.back)]
+                .into_iter()
+                .chain(borders.into_iter().flatten().map(|b| b.colour))
+                .flatten()
+            {
+                add_colour(c, &mut palette);
+            }
+        }
+    }
 
     // --- one substream per sheet --------------------------------------------
     let mut substreams = Vec::new();
     for (i, sheet) in sheets.iter().enumerate() {
-        substreams.push(sheet_substream(sheet, &texts, &maps[i]));
+        substreams.push(sheet_substream(sheet, &texts, &maps[i], &palette));
     }
 
     // --- globals, whose BOUNDSHEET must point at the sheet substream --------
@@ -1115,7 +1217,12 @@ pub fn write_workbook_with<'a>(
 }
 
 /// The records of one sheet substream: `BOF` … `EOF`.
-fn sheet_substream<'a>(sheet: &SheetData<'a>, texts: &[&'a str], map: &[u16]) -> Vec<u8> {
+fn sheet_substream<'a>(
+    sheet: &SheetData<'a>,
+    texts: &[&'a str],
+    map: &[u16],
+    palette: &[(u8, u8, u8)],
+) -> Vec<u8> {
     // --- sheet substream ----------------------------------------------------
     let mut out = Vec::new();
     bof(&mut out, 0x0010);
@@ -1370,8 +1477,182 @@ fn sheet_substream<'a>(sheet: &SheetData<'a>, texts: &[&'a str], map: &[u16]) ->
     if let Some(print) = sheet.print {
         write_print(&mut out, print);
     }
+    for spec in sheet.conditional {
+        write_conditional(&mut out, spec, palette);
+    }
     rec(&mut out, REC_EOF, &[]);
     out
+}
+
+/// A `CondFmt` and the one `CF` that belongs to it (`docs/xls.md` §29).
+fn write_conditional(out: &mut Vec<u8>, spec: &ConditionalSpec<'_>, palette: &[(u8, u8, u8)]) {
+    let mut header = Vec::with_capacity(22);
+    header.extend_from_slice(&1u16.to_le_bytes()); // ccf: one rule
+    header.extend_from_slice(&2u16.to_le_bytes()); // fToughRecalc = 0, nID = 2
+    let corners = |out: &mut Vec<u8>| {
+        out.extend_from_slice(&spec.first.0.to_le_bytes());
+        out.extend_from_slice(&spec.last.0.to_le_bytes());
+        out.extend_from_slice(&spec.first.1.to_le_bytes());
+        out.extend_from_slice(&spec.last.1.to_le_bytes());
+    };
+    corners(&mut header);
+    header.extend_from_slice(&1u16.to_le_bytes()); // cref
+    corners(&mut header);
+    rec(out, crate::REC_CONDFMT, &header);
+
+    let rgce1 = conditional_tokens(spec.formula1, spec.first);
+    let rgce2 = conditional_tokens(spec.formula2, spec.first);
+    let dxf = dxf_bytes(&spec.format, palette);
+    let mut body = Vec::with_capacity(6 + dxf.len() + rgce1.len() + rgce2.len());
+    body.push(if spec.kind == RuleKind::Formula { 2 } else { 1 });
+    // A formula rule has no comparison, so `cp` is 0 (`docs/xls.md` §29).
+    body.push(if spec.kind == RuleKind::Formula { 0 } else { spec.operator.code() });
+    body.extend_from_slice(&(rgce1.len() as u16).to_le_bytes());
+    body.extend_from_slice(&(rgce2.len() as u16).to_le_bytes());
+    body.extend_from_slice(&dxf);
+    body.extend_from_slice(&rgce1);
+    body.extend_from_slice(&rgce2);
+    rec(out, crate::REC_CF, &body);
+}
+
+/// A rule's text as a token array, with its references made relative to the
+/// range's first cell the way Excel stores them.
+fn conditional_tokens(text: &str, anchor: (u16, u16)) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let rgce = crate::compile::compile(text).unwrap_or_default();
+    crate::formula::to_relative(&rgce, anchor)
+}
+
+/// A colour's index in the sheet palette, or the "automatic" index.
+fn dxf_icv(colour: Option<(u8, u8, u8)>, palette: &[(u8, u8, u8)]) -> u16 {
+    match colour {
+        Some(c) => {
+            FIRST_PALETTE_INDEX + palette.iter().position(|p| *p == c).unwrap_or_default() as u16
+        }
+        None => 0x40,
+    }
+}
+
+/// `DXFN`: a six-byte flag word followed by only the blocks it needs.
+fn dxf_bytes(format: &Dxf, palette: &[(u8, u8, u8)]) -> Vec<u8> {
+    // Every attribute starts out "not changed"; a block clears its own bits.
+    let mut flags: u64 = 0x003F_FFFF;
+    let mut body = Vec::new();
+    let font = format.bold.is_some()
+        || format.italic.is_some()
+        || format.underline.is_some()
+        || format.strikeout.is_some()
+        || format.colour.is_some();
+    if font {
+        flags |= 1 << 26;
+        body.extend_from_slice(&dxf_font(format, palette));
+    }
+    if let Some(border) = format.border {
+        flags |= 1 << 28;
+        // A set `gl*Ninch` bit means "this edge is untouched", so all four go.
+        flags &= !(0b1111 << 10);
+        body.extend_from_slice(&dxf_border(&border, palette));
+    }
+    if let Some(fill) = format.fill {
+        flags |= 1 << 29;
+        flags &= !(1 << 18); // icvBNinch
+        // A solid fill keeps its colour in the background slot, so the
+        // foreground stays "automatic" and ignored, exactly as Excel writes it.
+        if fill.fore.is_some() && fill.pattern != Pattern::Solid {
+            flags &= !(1 << 17); // icvFNinch
+        }
+        body.extend_from_slice(&dxf_fill(&fill, palette));
+    }
+    flags |= 1 << 31; // iReadingOrderNinch
+    flags |= 1 << 33; // unused2
+    flags |= 1 << 47; // fZeroInited
+    let mut out = flags.to_le_bytes()[..6].to_vec();
+    out.extend_from_slice(&body);
+    out
+}
+
+/// `DXFFntD`: 118 bytes when the name is empty, which is what a rule uses.
+fn dxf_font(format: &Dxf, palette: &[(u8, u8, u8)]) -> Vec<u8> {
+    let mut ts = 0u32;
+    let mut ts_ninch = 0xFFFF_FFFCu32; // italic is stated, the rest ignored
+    if let Some(italic) = format.italic {
+        ts_ninch &= !0b10;
+        if italic {
+            ts |= 0b10;
+        }
+    }
+    if let Some(strikeout) = format.strikeout {
+        ts_ninch &= !(1 << 7);
+        if strikeout {
+            ts |= 1 << 7;
+        }
+    }
+    let (bls, bls_ninch) = match format.bold {
+        Some(true) => (700i16, 0u32),
+        Some(false) => (400, 0),
+        None => (-1, 1),
+    };
+    let (uls, uls_ninch) = match format.underline {
+        Some(true) => (1u8, 0u32),
+        Some(false) => (0, 0),
+        None => (0xFF, 1),
+    };
+    let icv = match format.colour {
+        Some(_) => dxf_icv(format.colour, palette) as i32,
+        None => -1,
+    };
+    let mut out = Vec::with_capacity(118);
+    out.push(0); // cchFont: no name
+    out.extend_from_slice(&[0u8; 63]); // unused1, which pads the name field
+    out.extend_from_slice(&(-1i32).to_le_bytes()); // twpHeight
+    out.extend_from_slice(&ts.to_le_bytes());
+    out.extend_from_slice(&bls.to_le_bytes());
+    out.extend_from_slice(&(-1i16).to_le_bytes()); // sss
+    out.push(uls);
+    out.extend_from_slice(&[0u8; 3]); // bFamily, bCharSet, unused
+    out.extend_from_slice(&icv.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    out.extend_from_slice(&ts_ninch.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // fSssNinch
+    out.extend_from_slice(&uls_ninch.to_le_bytes());
+    out.extend_from_slice(&bls_ninch.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // unused2
+    out.extend_from_slice(&0u32.to_le_bytes()); // ich
+    out.extend_from_slice(&0u32.to_le_bytes()); // cch
+    out.extend_from_slice(&1u16.to_le_bytes()); // iFnt
+    out
+}
+
+/// `DXFBdr`: eight bytes covering four edges.
+fn dxf_border(border: &BoxBorder, palette: &[(u8, u8, u8)]) -> Vec<u8> {
+    let dg = |b: Border| u64::from(b.style.code());
+    let icv = |b: Border| u64::from(dxf_icv(b.colour, palette));
+    let v = dg(border.left)
+        | dg(border.right) << 4
+        | dg(border.top) << 8
+        | dg(border.bottom) << 12
+        | icv(border.left) << 16
+        | icv(border.right) << 23
+        | icv(border.top) << 32
+        | icv(border.bottom) << 39;
+    v.to_le_bytes().to_vec()
+}
+
+/// `DXFPat`: four bytes, with a solid colour held in the background index.
+fn dxf_fill(fill: &Fill, palette: &[(u8, u8, u8)]) -> Vec<u8> {
+    let (fls, fore) = if fill.pattern == Pattern::Solid {
+        // Excel stores a plain fill as "no pattern, colour in the background".
+        (0u32, None)
+    } else {
+        (u32::from(fill.pattern.code()), fill.fore)
+    };
+    let back = if fill.pattern == Pattern::Solid { fill.fore } else { fill.back };
+    let v = fls << 10
+        | u32::from(dxf_icv(fore, palette)) << 16
+        | u32::from(dxf_icv(back, palette)) << 23;
+    v.to_le_bytes().to_vec()
 }
 
 /// `SETUP`, the four margin records and the header/footer.
@@ -2148,6 +2429,60 @@ mod style_tests {
         assert_eq!(found[1].first, (2, 0));
         assert_eq!(found[1].formula1, "1");
         assert_eq!(found[1].formula2, "10");
+    }
+
+    #[test]
+    fn conditional_formats_round_trip() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(50.0) }];
+        let rules = [
+            ConditionalSpec::compare(
+                (0, 0),
+                (5, 0),
+                ConditionOperator::Greater,
+                "40",
+                Dxf::default().bold().background((255, 255, 0)),
+            ),
+            ConditionalSpec::formula((0, 1), (5, 1), "A1>30", Dxf::default().colour((255, 0, 0))),
+            ConditionalSpec::between(
+                (7, 0),
+                (7, 2),
+                "1",
+                "50",
+                Dxf::default().border(BoxBorder::thin_box()),
+            ),
+        ];
+        let bytes =
+            write_workbook(&[SheetData::new("C", &cells).with_conditional(&rules)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let found = &wb.sheets[0].conditional;
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0].first, (0, 0));
+        assert_eq!(found[0].last, (5, 0));
+        let first = &found[0].rules[0];
+        assert_eq!(first.operator, ConditionOperator::Greater);
+        assert_eq!(first.formula1, "40");
+        assert_eq!(first.format.bold, Some(true));
+        assert_eq!(first.format.fill, Some(Fill::solid((255, 255, 0))));
+        let second = &found[1].rules[0];
+        assert_eq!(second.kind, RuleKind::Formula);
+        assert_eq!(second.formula1, "A1>30");
+        assert_eq!(second.format.colour, Some((255, 0, 0)));
+        assert_eq!(second.format.bold, None);
+        let third = &found[2].rules[0];
+        assert_eq!(third.operator, ConditionOperator::Between);
+        assert_eq!(third.formula1, "1");
+        assert_eq!(third.formula2, "50");
+        assert_eq!(third.format.border.map(|b| b.left.style), Some(BorderStyle::Thin));
+        assert_eq!(third.format.fill, None);
+    }
+
+    #[test]
+    fn a_workbook_without_conditions_has_no_condfmt_records() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let bytes = write_workbook(&[SheetData::new("N", &cells)]);
+        assert!(!bytes.windows(2).any(|w| w == [0xB0, 0x01] || w == [0xB1, 0x01]));
+        let wb = crate::parse(&bytes).expect("parse back");
+        assert!(wb.sheets[0].conditional.is_empty());
     }
 
     #[test]

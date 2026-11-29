@@ -920,6 +920,47 @@ fn main() {
         println!("samples/written-protected.xls ({} bytes)", xls.len());
     }
 
+    // Conditional formatting: a bold yellow cell-value rule, a red formula
+    // rule and a thin box (docs/xls.md §29).
+    {
+        let cells: Vec<Cell> = (0..6u16)
+            .flat_map(|row| {
+                let value = 10.0 + 10.0 * f64::from(row);
+                [
+                    Cell { row, col: 0, xf: 0, value: CellValue::Number(value) },
+                    Cell { row, col: 1, xf: 0, value: CellValue::Number(value) },
+                ]
+            })
+            .collect();
+        use office_xls::write::{ConditionOperator, ConditionalSpec, Dxf};
+        let rules = [
+            ConditionalSpec::compare(
+                (0, 0),
+                (5, 0),
+                ConditionOperator::Greater,
+                "40",
+                Dxf::default().bold().background((255, 255, 0)),
+            ),
+            ConditionalSpec::formula(
+                (0, 1),
+                (5, 1),
+                "A1>30",
+                Dxf::default().colour((255, 0, 0)),
+            ),
+            ConditionalSpec::between(
+                (7, 0),
+                (7, 2),
+                "1",
+                "50",
+                Dxf::default().border(office_xls::BoxBorder::thin_box()),
+            ),
+        ];
+        let sheet = office_xls::write::SheetData::new("Conditions", &cells).with_conditional(&rules);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-cf.xls", &xls).unwrap();
+        println!("samples/written-cf.xls ({} bytes)", xls.len());
+    }
+
     // Several sheets in one workbook, each with its own cells, formats and
     // furniture (docs/xls.md §17).
     let first = [
