@@ -413,6 +413,25 @@ fn main() {
         println!("samples/written-charspace.doc ({} bytes)", doc.len());
     }
 
+    // Custom tab stops, one per alignment, with a leader on one of them.
+    {
+        use office_doc::fmt::{ParaProps, TabAlignment, TabLeader, TabStop};
+        use office_doc::write::{write_document, Paragraph};
+        let tabs = vec![
+            TabStop::new(1440, TabAlignment::Left),
+            TabStop::new(2880, TabAlignment::Centre),
+            TabStop::new(4320, TabAlignment::Right).leader(TabLeader::Dots),
+            TabStop::new(5760, TabAlignment::Decimal),
+        ];
+        let body = vec![Paragraph {
+            props: ParaProps { tabs, ..ParaProps::default() },
+            ..Paragraph::text("	left	centre	right	1.5")
+        }];
+        let doc = write_document(&body);
+        std::fs::write("samples/written-tabs.doc", &doc).unwrap();
+        println!("samples/written-tabs.doc ({} bytes)", doc.len());
+    }
+
     // A document carrying File > Properties metadata in both property sets.
     {
         use office_doc::write::{write_document_and, Documents, Paragraph};

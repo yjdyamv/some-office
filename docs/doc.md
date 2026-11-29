@@ -2041,3 +2041,97 @@ run [kerned] spacing=0 scaling=100 position=0 kerning=12
 
 单测：`write::tests::character_spacing_scaling_position_and_kerning_round_trip`、
 读侧由 `crates/officedump/examples/charsp.rs` 对 Word 样本与写出样本双向对拍。
+
+### 14.22 制表位（`sprmPChgTabsPapx`）
+
+```rust
+use office_doc::fmt::{ParaProps, TabAlignment, TabLeader, TabStop};
+use office_doc::write::{write_document, Paragraph};
+
+let tabs = vec![
+    TabStop::new(1440, TabAlignment::Left),                          // 1"
+    TabStop::new(2880, TabAlignment::Centre),                        // 2"
+    TabStop::new(4320, TabAlignment::Right).leader(TabLeader::Dots), // 3"
+    TabStop::new(5760, TabAlignment::Decimal),                       // 4"
+];
+let body = [Paragraph {
+    props: ParaProps { tabs, ..Default::default() },
+    ..Paragraph::text("\tleft\tcentre\tright\t1.5")
+}];
+let bytes = write_document(&body);
+```
+
+`ParaProps::tabs` 是一个 `Vec<TabStop>`（位置用缇，`TabStop::new` 加
+`.leader(..)`）。空列表表示「只用默认制表位」。
+
+#### 14.22.1 操作数长什么样
+
+`sprmPChgTabsPapx`（0xC60D）的 `spra` 是 6，所以操作数自带一字节长度；这
+一字节同时就是 `PChgTabsPapxOperand.cb`：
+
+```text
+cb | cTabsDel | rgdxaDel[cTabsDel] | cTabsAdd | rgdxaAdd[cTabsAdd] | rgtbdAdd[cTabsAdd]
+```
+
+- `rgdxaDel` 每一项是 2 字节（`XAS`，要**忽略**的默认制表位，即「删掉」）；
+- `rgdxaAdd` 每一项也是 2 字节（要添加的制表位，缇）；
+- `rgtbdAdd` 紧跟在**整个**位置数组之后，每项 1 字节 `TBD`：
+  `jc`（低 3 位：0 左、1 中、2 右、3 小数点、4 竖线、5 列表）+ `tlc`（高位：
+  0 无、1 点、2 短划线、3 线、4 粗线、5 中点）。
+
+Word 自己写的四段制表位（`samples/ms/tabs.doc`，`papxhex` 的 `grpprl`）：
+
+```text
+00 00                                   istd 0 (Normal)
+0d c6                                   sprmPChgTabsPapx
+0e                                      cb = 14
+00                                      cTabsDel = 0
+04                                      cTabsAdd = 4
+a0 05  40 0b  e0 10  80 16             1440, 2880, 4320, 5760 缇
+00 01 0a 03                             TBD: 左 / 中 / 右+点 / 小数点
+67 64 9c 4d 35 00 00                    sprmPPropRMark 的尾巴 + 补零
+```
+
+#### 14.22.2 两个必须记住的坑
+
+1. **`PapxInFkp.cb` 计的是 2 字节字，不是字节。** 读侧把它当字节用会静默截断
+   任何一条稍长的 `grpprl`——前面的 `sprm` 照常生效，尾巴整段丢失（制表位
+   就是这么「消失」的）。写侧同理：`grpprl` 必须是偶数长度，奇数时 Word 补
+   一个 `00`（一个不完整的 `sprm` 头，读者循环到它就停）。
+2. **`TabStops` 的 COM 集合不能直接 `foreach`**：在 PowerShell 里
+   `foreach ($t in $doc.Paragraphs.Item(1).ParagraphFormat.TabStops)` 一条都
+   枚举不出来（连 Word 自己的文件也是 0），必须
+   `$stops = ...TabStops; for ($i = 1; $i -le $stops.Count; $i++) { $stops.Item($i) }`。
+
+#### 14.22.3 验证
+
+`cargo run -q -p officedump --example tabsdump`（Word 样本与我们写出的样本
+读到的东西完全相同）：
+
+```text
+samples/ms/tabs.doc:
+  [	one	two	three]
+    Left Space at 1440 twips
+    Centre Space at 2880 twips
+    Right Dots at 4320 twips
+    Decimal Space at 5760 twips
+  [	A	B	C]
+    Left Dashes at 720 twips
+```
+
+真 Word 2016（`tools/check_tabs.ps1`，位置是磅，`alignment` 是
+`wdTabAlignment`、`leader` 是 `wdTabLeader`）：
+
+```text
+tabs=10
+  tab position=72 alignment=0 leader=0
+  tab position=144 alignment=1 leader=0
+  tab position=216 alignment=2 leader=1
+  tab position=288 alignment=3 leader=0
+```
+
+（后 6 条是默认制表位网格：Word 在最后一个自定义制表位之后继续按默认间隔
+补，只读也要知道它们会出现。）
+
+单测：`write::tests::tab_stops_round_trip`、
+`write::tests::a_long_grpprl_keeps_its_tail`（钉住 `PapxInFkp.cb` 那个 bug）。

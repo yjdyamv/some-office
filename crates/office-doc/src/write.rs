@@ -12,7 +12,7 @@
 //! emits one CHPX page, one PAPX page, a one-style `STSH` and a one-section
 //! `PlcfSed`.
 
-use crate::fmt::{CharProps, ParaProps};
+use crate::fmt::{CharProps, ParaProps, TabStop};
 
 /// A single picture, stored in the `Data` stream and referenced from a `CHPX`
 /// through `sprmCPicLocation`.
@@ -2235,6 +2235,26 @@ fn lvl_record(marker: &Marker) -> Vec<u8> {
 }
 
 /// Encode paragraph properties (the `istd` is written separately).
+/// Write `sprmPChgTabsPapx`: drop nothing, then add `tabs`.
+///
+/// The operand is `cb`, then a list of stops to ignore, then a list to add.
+/// Each added entry is a position (`XAS`, twips) plus one `TBD` byte holding
+/// `jc` in the low three bits and `tlc` above them.
+fn update_tabs(out: &mut Vec<u8>, tabs: &[TabStop]) {
+    let mut operand = vec![0u8]; // cTabsDel: no default stop is suppressed
+    operand.push(tabs.len() as u8);
+    for tab in tabs {
+        operand.extend_from_slice(&tab.position.to_le_bytes());
+    }
+    for tab in tabs {
+        operand.push(tab.tbd());
+    }
+    // `spra == 6`: the operand carries its own length byte.
+    out.extend_from_slice(&0xC60Du16.to_le_bytes());
+    out.push(operand.len() as u8);
+    out.extend_from_slice(&operand);
+}
+
 fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     let mut out = Vec::new();
     // Always state the alignment. A document whose stylesheet carries no
@@ -2273,6 +2293,9 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     if let Some(v) = props.outline_level {
         push_sprm(&mut out, 0x2640, &[v]);
     }
+    if !props.tabs.is_empty() {
+        update_tabs(&mut out, &props.tabs);
+    }
     if let Some(spacing) = props.line_spacing {
         let (line, multiple) = spacing.lspd();
         let mut operand = [0u8; 4];
@@ -2286,6 +2309,12 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
         out.extend_from_slice(&0xD608u16.to_le_bytes());
         out.push(op.len() as u8);
         out.extend_from_slice(&op);
+    }
+    // `PapxInFkp.cb` counts 2-byte words, not bytes, so a `grpprl` of odd
+    // length loses its last byte. Word pads with a single zero — an
+    // incomplete `sprm` header that a reader simply stops at.
+    if out.len() % 2 == 1 {
+        out.push(0);
     }
     out
 }
@@ -3105,6 +3134,48 @@ mod tests {
         assert_eq!(found, want);
         // The exact rule really is the negative half of `dyaLine`.
         assert_eq!(LineSpacing::Exactly(360).lspd(), (0u16.wrapping_sub(360), 0));
+    }
+
+    #[test]
+    fn tab_stops_round_trip() {
+        use crate::fmt::{TabAlignment, TabLeader, TabStop};
+        let tabs = vec![
+            TabStop::new(1440, TabAlignment::Left),
+            TabStop::new(2880, TabAlignment::Centre),
+            TabStop::new(4320, TabAlignment::Right).leader(TabLeader::Dots),
+            TabStop::new(5760, TabAlignment::Decimal),
+        ];
+        let body = [Paragraph::styled(
+            vec![Run::new("one	two	three	four")],
+            ParaProps { tabs: tabs.clone(), ..ParaProps::default() },
+        )];
+        let bytes = write_document(&body);
+        let doc = crate::parse(&bytes).expect("parse back");
+        assert_eq!(doc.paragraphs_rich()[0].props.tabs, tabs);
+        // A paragraph without tab stops must stay without them.
+        let plain = write_document(&[Paragraph::text("no tabs")]);
+        let plain = crate::parse(&plain).expect("parse back");
+        assert!(plain.paragraphs_rich()[0].props.tabs.is_empty());
+    }
+
+    #[test]
+    fn a_long_grpprl_keeps_its_tail() {
+        // `PapxInFkp.cb` counts 2-byte words. Reading it as bytes truncated
+        // every `grpprl` past a few `sprm`s, which lost a paragraph's tab
+        // stops while its leading properties still applied.
+        use crate::fmt::{TabAlignment, TabStop};
+        let body = [Paragraph::styled(
+            vec![Run::new("x")],
+            ParaProps {
+                tabs: vec![TabStop::new(1440, TabAlignment::Left)],
+                dya_after: Some(240),
+                ..ParaProps::default()
+            },
+        )];
+        let doc = crate::parse(&write_document(&body)).expect("parse back");
+        let props = &doc.paragraphs_rich()[0].props;
+        assert_eq!(props.tabs.len(), 1);
+        assert_eq!(props.dya_after, Some(240));
     }
 
     #[test]

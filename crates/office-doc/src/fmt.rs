@@ -80,6 +80,102 @@ impl CharProps {
     }
 }
 
+/// Which side of a tab stop the text lands on (`jc` in a `TBD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAlignment {
+    Left,
+    Centre,
+    Right,
+    Decimal,
+    Bar,
+    List,
+}
+
+impl TabAlignment {
+    pub fn code(self) -> u8 {
+        match self {
+            TabAlignment::Left => 0,
+            TabAlignment::Centre => 1,
+            TabAlignment::Right => 2,
+            TabAlignment::Decimal => 3,
+            TabAlignment::Bar => 4,
+            TabAlignment::List => 5,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code & 0x7 {
+            1 => TabAlignment::Centre,
+            2 => TabAlignment::Right,
+            3 => TabAlignment::Decimal,
+            4 => TabAlignment::Bar,
+            5 => TabAlignment::List,
+            // 0 is left, and 6/7 are undefined: Word draws those as left.
+            _ => TabAlignment::Left,
+        }
+    }
+}
+
+/// What fills the gap before a tab stop (`tlc` in a `TBD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabLeader {
+    Space,
+    Dots,
+    Dashes,
+    Lines,
+    Heavy,
+    MiddleDot,
+}
+
+impl TabLeader {
+    pub fn code(self) -> u8 {
+        match self {
+            TabLeader::Space => 0,
+            TabLeader::Dots => 1,
+            TabLeader::Dashes => 2,
+            TabLeader::Lines => 3,
+            TabLeader::Heavy => 4,
+            TabLeader::MiddleDot => 5,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code & 0x7 {
+            1 => TabLeader::Dots,
+            2 => TabLeader::Dashes,
+            3 => TabLeader::Lines,
+            4 => TabLeader::Heavy,
+            5 => TabLeader::MiddleDot,
+            _ => TabLeader::Space,
+        }
+    }
+}
+
+/// A custom tab stop: where it sits and how the text around it behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabStop {
+    /// Position from the left margin, twips.
+    pub position: i16,
+    pub alignment: TabAlignment,
+    pub leader: TabLeader,
+}
+
+impl TabStop {
+    pub fn new(position: i16, alignment: TabAlignment) -> Self {
+        TabStop { position, alignment, leader: TabLeader::Space }
+    }
+
+    pub fn leader(mut self, leader: TabLeader) -> Self {
+        self.leader = leader;
+        self
+    }
+
+    /// The byte a `TBD` carries: `jc` in the low three bits, `tlc` above them.
+    pub fn tbd(self) -> u8 {
+        (self.leader.code() << 3) | self.alignment.code()
+    }
+}
+
 /// `sprmPDyaLine`: how far apart the lines of a paragraph sit.
 ///
 /// Word packs a value and a rule into one `LSPD` (MS-DOC 2.9.126): a negative
@@ -162,6 +258,9 @@ pub struct ParaProps {
     pub outline_level: Option<u8>,
     /// `sprmPDyaLine`: line spacing, a multiple of a line or a fixed height.
     pub line_spacing: Option<LineSpacing>,
+    /// `sprmPChgTabs`: the custom tab stops, in ascending order. An empty
+    /// list means "the default grid only".
+    pub tabs: Vec<TabStop>,
 }
 
 impl ParaProps {
@@ -187,6 +286,9 @@ impl ParaProps {
             outline_level,
             line_spacing
         );
+        if !other.tabs.is_empty() {
+            self.tabs.clone_from(&other.tabs);
+        }
     }
 }
 
@@ -229,6 +331,33 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
 /// | 3    | 4 bytes                                  |
 /// | 6    | 1 length byte, then that many bytes      |
 /// | 7    | 3 bytes                                  |
+/// Read a `PChgTabsPapxOperand` (without its leading `cb`): a list of tab
+/// stops to drop, then a list to add. Only the additions matter to a reader —
+/// dropping a stop just suppresses the default grid at that position.
+fn read_tabs(data: &[u8]) -> Vec<TabStop> {
+    let Some(&dropped) = data.first() else { return Vec::new() };
+    let mut at = 1 + dropped as usize * 2;
+    let Some(&added) = data.get(at) else { return Vec::new() };
+    at += 1;
+    let mut positions = Vec::with_capacity(added as usize);
+    for _ in 0..added {
+        let (Some(lo), Some(hi)) = (data.get(at), data.get(at + 1)) else { break };
+        positions.push(u16::from_le_bytes([*lo, *hi]) as i16);
+        at += 2;
+    }
+    // The `TBD` bytes follow the whole position array, one per stop.
+    let mut tabs = Vec::with_capacity(positions.len());
+    for (i, position) in positions.into_iter().enumerate() {
+        let tbd = data.get(at + i).copied().unwrap_or(0);
+        tabs.push(TabStop {
+            position,
+            alignment: TabAlignment::from_code(tbd),
+            leader: TabLeader::from_code(tbd >> 3),
+        });
+    }
+    tabs
+}
+
 fn operand_len(sprm: u16, data: &[u8], pos: usize) -> Option<usize> {
     match (sprm >> 13) & 0x7 {
         0 | 1 => Some(1),
@@ -371,6 +500,7 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
             0x8411 => props.dxa_left_first = Some(s2(v)),
             0xA413 => props.dya_before = Some(n2(v)),
             0xA414 => props.dya_after = Some(n2(v)),
+            0xC60D => props.tabs = read_tabs(v),
             0x2416 => props.in_table = bit(v),
             0x2417 => props.ttp = bit(v),
             0xD608 => props.col_widths = tdef_table(v),
@@ -483,7 +613,11 @@ pub fn papx_page(page: &[u8]) -> Vec<ParaRun> {
                 let (payload_at, cb) = if cb == 0 {
                     (off + 2, page.get(off + 1).copied().unwrap_or(0) as usize * 2)
                 } else {
-                    (off + 1, cb as usize)
+                    // `cb` counts 2-byte words, not bytes: reading it as bytes
+                    // truncates every `grpprl` longer than a few `sprm`s, which
+                    // silently drops the tail (a paragraph's tab stops, say)
+                    // while the leading properties still apply.
+                    (off + 1, cb as usize * 2)
                 };
                 if let Some(body) = page.get(payload_at..payload_at + cb) {
                     if let Some(istd) = u16_at(body, 0) {
