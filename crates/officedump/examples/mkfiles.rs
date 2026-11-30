@@ -1245,6 +1245,30 @@ line two").author("amy"),
         println!("samples/written-radar.xls ({} bytes)", xls.len());
     }
 
+    // Two sheets, the second one hidden: Excel keeps its tab but does not
+    // show it (`BOUNDSHEET.hsState = 1`).
+    {
+        let cells = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("on the visible sheet".to_string()),
+        }];
+        let hidden_cells = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("on the hidden sheet".to_string()),
+        }];
+        let sheets = [
+            office_xls::write::SheetData::new("Visible", &cells),
+            office_xls::write::SheetData::new("Hidden", &hidden_cells).hidden(),
+        ];
+        let xls = office_xls::write::write_workbook(&sheets);
+        std::fs::write("samples/written-hidden-sheets.xls", &xls).unwrap();
+        println!("samples/written-hidden-sheets.xls ({} bytes)", xls.len());
+    }
+
     // A worksheet with pictures: the image itself goes into the workbook's
     // drawing group, the sheet keeps a frame over a range of cells.
     if let Ok(png) = std::fs::read("samples/pixel.png") {

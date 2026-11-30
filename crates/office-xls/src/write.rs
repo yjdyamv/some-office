@@ -611,6 +611,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         comments: &[],
         charts: &[],
         pictures: &[],
+        hidden: false,
     }])
 }
 
@@ -998,6 +999,8 @@ pub struct SheetData<'a> {
     pub charts: &'a [ChartSpec<'a>],
     /// Embedded pictures (`docs/xls.md` §34).
     pub pictures: &'a [PictureSpec<'a>],
+    /// Keep the sheet's tab but hide it (`BOUNDSHEET.hsState = 1`).
+    pub hidden: bool,
 }
 
 impl<'a> SheetData<'a> {
@@ -1019,7 +1022,15 @@ impl<'a> SheetData<'a> {
             comments: &[],
             charts: &[],
             pictures: &[],
+            hidden: false,
         }
+    }
+
+    /// Hide the sheet: Excel keeps the tab in the sheet list but does not show
+    /// it. A hidden sheet can still be unhidden from Excel's own menu.
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
     }
 
     /// Put an AutoFilter over `first..=last`, so every column gets a dropdown.
@@ -1346,7 +1357,7 @@ pub fn write_workbook_with<'a>(
     for sheet in sheets {
         let mut bs = Vec::new();
         bs.extend_from_slice(&0u32.to_le_bytes()); // lbPlyPos, patched below
-        bs.push(0); // visibility: visible
+        bs.push(u8::from(sheet.hidden)); // visibility: 0 visible, 1 hidden
         bs.push(0); // dt: worksheet
         bs.push(sheet.name.chars().count() as u8); // cch
         bs.push(0x01); // fHighByte: UTF-16
@@ -3973,6 +3984,40 @@ here");
         let read = crate::picture::pictures(&stream);
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].at, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_hidden_sheet_says_so_in_its_boundsheet() {
+        let cell = |text: &str| Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text(text.to_string()),
+        };
+        let cells = [cell("here")];
+        let other = [cell("there")];
+        let sheets = [
+            SheetData::new("Shown", &cells),
+            SheetData::new("Hidden", &other).hidden(),
+        ];
+        let bytes = write_workbook(&sheets);
+        let wb = crate::parse(&bytes).expect("parse");
+        assert_eq!(wb.sheets.len(), 2);
+        assert!(!wb.sheets[0].hidden, "the first sheet keeps its tab");
+        assert!(wb.sheets[1].hidden, "the second sheet is hidden");
+
+        // The flag lives in the fourth byte of `BOUNDSHEET`, next to the type.
+        let stream = office_cfb::Cfb::parse(bytes)
+            .unwrap()
+            .stream("Workbook")
+            .unwrap()
+            .to_vec();
+        let visibilities: Vec<u8> = crate::records(&stream)
+            .iter()
+            .filter(|r| r.kind == REC_BOUNDSHEET)
+            .map(|r| r.data[4])
+            .collect();
+        assert_eq!(visibilities, vec![0, 1]);
     }
 
     #[test]

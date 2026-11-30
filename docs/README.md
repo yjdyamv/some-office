@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 333 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 335 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -169,7 +169,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .ppt 文字格式 | ✅ `StyleTextPropAtom`：粗/斜/下划线/字号/颜色/对齐，`html` 输出内联样式；微软样本与 WPS 样本都对拍通过 |
 | .ppt 占位符继承 | ✅ 主母版 `TextMasterStyleAtom`（`recInstance` 定类型、按缩进级别查表），run 未写的属性从母版补（`你好.ppt` 标题 44pt、正文 28/24/20/18 阶梯） |
 | 图片 | ✅ 读：.ppt `Pictures` 流、.doc `Data` 流（sprmCPicLocation）、.xls 绘图组（`office_xls::picture`）→ PNG/JPEG/GIF/BMP/TIFF/EMF/WMF 原样导出；写：.doc 内联图片、.ppt 图片形状、.xls 浮动图片（Word/PowerPoint/Excel 已验证） |
-| .xls 多工作表 | ✅ 读：`Workbook::sheets`；写：`write_workbook(&[SheetData])`，各表共享 SST/XF、各自持有列宽行高与冻结，真 Excel 读回验证（xls.md §17） |
+| .xls 多工作表 | ✅ 读：`Workbook::sheets`（含 `Sheet::hidden`）；写：`write_workbook(&[SheetData])`，各表共享 SST/XF、各自持有列宽行高与冻结，`SheetData::hidden()` 隐藏标签页，真 Excel 读回验证（xls.md §17、§17.1） |
 | .xls 表格外观 | ✅ 读：合并单元格 / 列宽 / 行高 / 冻结窗格（`Sheet::furniture`）；写：`write_with_layout` 生成 `MERGEDCELLS`/`COLINFO`/`ROW`/`PANE`，真 Excel 读回验证（xls.md §16） |
 | .xls 字体 | ✅ 读：`Workbook::fonts` / `palette` / `font(xf)`；写：`XfSpec` 绑数字格式与字体，真 Excel 读回验证（xls.md §18） |
 | .xls 边框与对齐 | ✅ 读：`Xf` 的 `align`/`valign`/`wrap`/`indent`/`border`；写：`BoxBorder` + `BorderStyle`，真 Excel 读回验证（xls.md §19） |

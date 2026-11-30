@@ -771,6 +771,37 @@ sheets: 3
 `C:\Program Files\Microsoft Office\Root\Office16`（WPS 会自称 Microsoft Excel），
 并且要把路径转成绝对路径再 `Workbooks.Open`（相对路径会报「找不到文件」）。
 
+### 17.1 隐藏工作表
+
+`BOUNDSHEET` 的第 5 个字节是 `hsState`：`0` 可见、`1` 隐藏、`2` 深隐藏（`xlSheetVeryHidden`，
+只能在 VBA 里改回来）。写侧 `SheetData::hidden()`，读侧 `Sheet::hidden`：
+
+```rust
+let sheets = [
+    SheetData::new("Visible", &cells),
+    SheetData::new("Hidden", &cells).hidden(),
+];
+```
+
+`write_workbook` 把 `hidden` 写进 `BOUNDSHEET` 的 `hsState` 字节（`0`/`1`），
+其余记录（`SST`、`XF`、子流偏移）都不变 —— 隐藏不影响 `lbPlyPos` 与 `ixti`。
+
+真 Excel 2016 读回 `samples/written-hidden-sheets.xls`（`tools/check_hidden_sheets.ps1`；
+`written-hidden.xls` 与 `check_hidden.ps1` 是「隐藏行/列」那个样本，别混）：
+
+```
+sheets: 2
+  Visible: visible=-1 a1=on the visible sheet
+  Hidden: visible=0 a1=on the hidden sheet
+```
+
+`Visible` 是 `XlSheetVisibility`：`-1` = `xlSheetVisible`、`0` = `xlSheetHidden`、
+`2` = `xlSheetVeryHidden`。隐藏的表照样能读格子（上面 `a1=` 两行都有内容），
+只是标签页不显示。
+
+单测：`write::style_tests::a_hidden_sheet_says_so_in_its_boundsheet`（顺带断言
+`BOUNDSHEET` 第 5 字节是 `[0, 1]`）、`tests::reads_a_hidden_sheet_from_the_written_sample`。
+
 ## 18. 单元格字体（`FONT` / `XF.ifnt` / `PALETTE`）
 
 ### 18.1 记录

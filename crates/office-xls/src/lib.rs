@@ -773,6 +773,8 @@ pub struct Sheet {
     pub password_hash: Option<u16>,
     /// Conditional formatting ranges and their rules (`CondFmt` + `CF`).
     pub conditional: Vec<ConditionalRange>,
+    /// `BOUNDSHEET.hsState != 0`: Excel keeps the tab but hides it.
+    pub hidden: bool,
 }
 
 /// One conditional formatting range (`CondFmt`) and the rules over it (`CF`).
@@ -1521,7 +1523,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
     let mut codepage = 1252u16;
     let mut date_1904 = false;
     let mut sst: Vec<String> = Vec::new();
-    let mut boundsheets: Vec<(u32, SheetKind, String)> = Vec::new();
+    let mut boundsheets: Vec<(u32, SheetKind, String, bool)> = Vec::new();
     let mut formats: HashMap<u16, String> = HashMap::new();
     let mut xfs: Vec<Xf> = Vec::new();
     // Raw `icv` indices of each XF's five borders, resolved once the palette is
@@ -1737,7 +1739,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
         recs.iter().enumerate().map(|(k, r)| (r.offset, k)).collect();
 
     let mut sheets = Vec::new();
-    for (off, kind, name) in boundsheets {
+    for (off, kind, name, hidden) in boundsheets {
         let start = index_of.get(&(off as usize)).copied().unwrap_or(0);
         let ctx = FormulaCtx {
             row: 0,
@@ -1753,6 +1755,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
             name,
             kind,
             offset: off,
+            hidden,
             cells,
             furniture,
             comments: extras.comments,
@@ -1799,6 +1802,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                         name,
                         kind: SheetKind::from_dt(dt),
                         offset: r.offset as u32,
+                        hidden: false,
                         cells,
                         furniture,
                         comments: extras.comments,
@@ -1926,13 +1930,14 @@ fn parse_font(data: &[u8], biff8: bool) -> Option<Font> {
     })
 }
 
-fn parse_boundsheet(data: &[u8], biff8: bool) -> Option<(u32, SheetKind, String)> {
+fn parse_boundsheet(data: &[u8], biff8: bool) -> Option<(u32, SheetKind, String, bool)> {
     if data.len() < 7 {
         return None;
     }
     let offset = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    // byte 4 = visibility, byte 5 = sheet type (0x00 worksheet, 0x01 macro,
-    // 0x02 chart, 0x06 VBA module)
+    // byte 4 = visibility (0 visible, 1 hidden, 2 very hidden), byte 5 = sheet
+    // type (0x00 worksheet, 0x01 macro, 0x02 chart, 0x06 VBA module)
+    let hidden = data[4] != 0;
     let kind = match data[5] {
         0x00 => SheetKind::Worksheet,
         0x01 => SheetKind::MacroSheet,
@@ -1961,7 +1966,7 @@ fn parse_boundsheet(data: &[u8], biff8: bool) -> Option<(u32, SheetKind, String)
         let cch = *data.get(6)? as usize;
         Some(decode_cp1252(data.get(7..7 + cch)?))
     };
-    Some((offset, kind, name?))
+    Some((offset, kind, name?, hidden))
 }
 
 /// Reads a BIFF8 string pool spread over SST + CONTINUE segments. When a
@@ -3700,6 +3705,16 @@ mod tests {
     /// Two charts on one sheet: the writer's own output must read back with
     /// both titles, and a series name must not be mistaken for a title (the
     /// text frame `0x104F` is what tells them apart, §33).
+    #[test]
+    fn reads_a_hidden_sheet_from_the_written_sample() {
+        let Some(wb) = sample_file("written-hidden-sheets.xls") else { return };
+        assert_eq!(wb.sheets.len(), 2);
+        assert_eq!(wb.sheets[0].name, "Visible");
+        assert!(!wb.sheets[0].hidden);
+        assert_eq!(wb.sheets[1].name, "Hidden");
+        assert!(wb.sheets[1].hidden, "the second sheet is hidden");
+    }
+
     #[test]
     fn reads_labels_and_their_format_from_the_written_sample() {
         let Some(wb) = sample_file("written-chart-labels.xls") else { return };
