@@ -912,6 +912,44 @@ fn main() {
         println!("samples/written-fields.doc ({} bytes)", doc.len());
     }
 
+    // One field per instruction the writer maps to a `wdField*` code, so Word
+    // can be asked what `Field.Type` it reads (`docs/doc.md` §14.14.2).
+    {
+        let specs: &[(&str, &str)] = &[
+            ("PAGE", "7"),
+            ("NUMPAGES", "9"),
+            ("NUMWORDS", "123"),
+            ("DATE", "2024-01-01"),
+            ("TIME", "12:00"),
+            ("FILENAME", "ftypes.doc"),
+            ("TITLE", "a title"),
+            ("AUTHOR", "me"),
+            ("SEQ Chapter", "3"),
+            ("REF Chapter", "3"),
+            ("STYLEREF \"Heading 1\"", "Heading text"),
+            ("IF 1 = 1 \"yes\" \"no\"", "yes"),
+            ("= 2 * 3", "6"),
+            ("AUTONUM", "4"),
+            ("AUTONUMLGL", "iv"),
+            ("AUTONUMOUT", "IV"),
+            ("LISTNUM", "1"),
+            ("QUOTE \"said\"", "said"),
+            ("DOCPROPERTY \"Title\"", "prop"),
+            ("SYMBOL 0x41", "A"),
+            ("NOSUCHFIELD x", "cached"),
+        ];
+        let paragraphs: Vec<Paragraph> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, (code, cached))| {
+                Paragraph::text(format!("{}. {}\r", i + 1, office_doc::write::field(code, cached)))
+            })
+            .collect();
+        let doc = write_document(&paragraphs);
+        std::fs::write("samples/written-fieldtypes.doc", &doc).unwrap();
+        println!("samples/written-fieldtypes.doc ({} bytes)", doc.len());
+    }
+
     // Sheet furniture: a merged title, two column widths, two row heights and
     // frozen panes (docs/xls.md §15.4).
     let cells = [

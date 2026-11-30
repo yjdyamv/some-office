@@ -545,6 +545,44 @@ WPS     0b 00 | 00 00 | 61 24 03 03 24 03 31 24 00 cbUPX 11, istd 0, 三个 sprm
   （Corner 2 / Top 4 / Right 6 / Left 8 / Bottom 0），但 `Bottom` 的 0 与无关
   记录撞车，且只改它 Excel 也不认 —— 只能当「没有图区框」时的兜底。
 
+## 10.5 `.doc` 域的类型码：手抄的表错了四个常用域
+
+`PlcffldMom` 里每个开始标记的高字节是 [MS-DOC] §2.9.90 `flt`。写入器原来
+手抄了一张二十来行的表，其中四个常用域的数字是错的 —— 而错的类型码不会让 Word
+报错，只是把域**当成另一个域**：
+
+| 指令 | 正确 `flt` | 旧表 | 旧值其实是 |
+| --- | --- | --- | --- |
+| `IF` | 7 | 8 | `INDEX` |
+| `STYLEREF` | 10 | 90 | `LISTNUM` |
+| `INCLUDETEXT` | 68 | 79 | `AUTOTEXT` |
+| `AUTONUMOUT` | 52 | 56 | `LINK` |
+| `AUTONUMLGL` | 53 | 55 | `IMPORT` |
+
+彻底的办法是不再手抄：`tools/tmp_fieldtypes.ps1` 让 Word 自己
+`Documents.Add()` 后对 1..96 号 `wdField*` 逐个 `Fields.Add`，再读回新域的
+`Code.Text` 与 `Field.Type`，于是拿到「Word 写的指令 ↔ Word 报的类型码」的真值表
+（84 条可插入，其余号 Word 报「参数无效」）。它和[MS-DOC] 的 `flt` 表逐条一致，
+也与公开的 `WdFieldType` 枚举一致，所以错的是我们那张手抄表，不是规范。
+
+有几个码规范表里没有，Word 照样报，于是也收进表里：`XE`=4、`TC`=9、`RD`=11、
+`TA`=74、`PRIVATE`=77、`DISPLAYNFC`=86、`CITATION`=96。
+
+验证分两层：单测 `write::tests::field_type_codes_are_what_word_writes` 钉住差异码；
+`cargo run --example mkfiles` 生成 `samples/written-fieldtypes.doc`（21 个域各一段），
+`tools/check_fieldtypes.ps1` 用真 Word 读回：
+
+```text
+fields=21 paragraphs=21
+  type=33 code=[PAGE] result=[7]
+  type=7 code=[IF 1 = 1 "yes" "no"] result=[yes]
+  type=10 code=[STYLEREF "Heading 1"] result=[Heading text]
+  type=52 code=[AUTONUMOUT] result=[IV]
+  type=0 code=[NOSUCHFIELD x] result=[cached]
+```
+
+最后一行是设计意图：没收录的指令写 0，Word 报 `wdFieldEmpty`，但缓存结果照样显示。
+
 ## 11. PowerPoint 的隐含校验：`TextSpecialInfoAtom` 的字符数
 
 写入器生成的文件一度被 PowerPoint 一律判为「Office 检测到文件有问题」，而我们的读取器能完整读回、`Document`/`PersistDirectory`/`UserEditAtom` 与真文件逐字节一致。定位过程（`docs/ppt.md` §9.3）：用 COM 让 PowerPoint 写出**同样文字**的对照文件 `samples/ms/same.ppt`，再 diff 两者最后一个 `Slide` 的子树 —— 唯一差异是：

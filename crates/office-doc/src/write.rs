@@ -240,9 +240,22 @@ fn push_story(
     }
 }
 
-/// The `wdField*` code Word stores for a field, from the first word of its
+/// The `flt` code Word stores for a field, from the first word of its
 /// instruction. Unknown instructions get zero, which Word reports as an empty
 /// field but still shows the cached result for.
+///
+/// The numbers are [MS-DOC] §2.9.90 `flt`, and were checked against Word 2016
+/// itself: `tools/tmp_fieldtypes.ps1` asks Word to insert one field of every
+/// `wdField*` type and prints the `Field.Type` it reports, which matches this
+/// table for every instruction both lists. The values that look surprising are
+/// the ones the earlier hand-written table got wrong: `IF` is 7 (not 8, which is
+/// `INDEX`), `STYLEREF` is 10 (not 90, which is `LISTNUM`), `INCLUDETEXT` is 68
+/// (79 is `AUTOTEXT`), and the `AUTONUM` family is 52/53/54
+/// (`AUTONUMOUT`/`AUTONUMLGL`/`AUTONUM`).
+///
+/// A handful of codes Word writes are not in the published table (`XE` 4, `TC`
+/// 9, `RD` 11, `TA` 74, `PRIVATE` 77, `DISPLAYNFC` 86, `CITATION` 96); Word
+/// reports those types back, so they are listed too.
 fn field_type_code(instruction: &[char]) -> u8 {
     let word: String = instruction
         .iter()
@@ -255,26 +268,96 @@ fn field_type_code(instruction: &[char]) -> u8 {
         .to_uppercase();
     match word.as_str() {
         "REF" => 3,
-        "IF" => 8,
+        "XE" => 4,
+        "FTNREF" => 5,
+        "SET" => 6,
+        "IF" => 7,
+        "INDEX" => 8,
+        "TC" => 9,
+        "STYLEREF" => 10,
+        "RD" => 11,
         "SEQ" => 12,
         "TOC" => 13,
+        "INFO" => 14,
+        "TITLE" => 15,
+        "SUBJECT" => 16,
+        "AUTHOR" => 17,
+        "KEYWORDS" => 18,
+        "COMMENTS" => 19,
+        "LASTSAVEDBY" => 20,
+        "CREATEDATE" => 21,
+        "SAVEDATE" => 22,
+        "PRINTDATE" => 23,
+        "REVNUM" => 24,
+        "EDITTIME" => 25,
         "NUMPAGES" => 26,
+        "NUMWORDS" => 27,
+        "NUMCHARS" => 28,
         "FILENAME" => 29,
+        "TEMPLATE" => 30,
         "DATE" => 31,
         "TIME" => 32,
         "PAGE" => 33,
+        "=" => 34,
         "QUOTE" => 35,
+        "INCLUDE" => 36,
         "PAGEREF" => 37,
+        "ASK" => 38,
+        "FILLIN" => 39,
+        "DATA" => 40,
+        "NEXT" => 41,
+        "NEXTIF" => 42,
+        "SKIPIF" => 43,
+        "MERGEREC" => 44,
+        "DDE" => 45,
+        "DDEAUTO" => 46,
+        "GLOSSARY" => 47,
         "PRINT" => 48,
+        "EQ" => 49,
+        "GOTOBUTTON" => 50,
         "MACROBUTTON" => 51,
+        "AUTONUMOUT" => 52,
+        "AUTONUMLGL" => 53,
         "AUTONUM" => 54,
-        "AUTONUMLGL" => 55,
-        "AUTONUMOUT" => 56,
+        "IMPORT" => 55,
+        "LINK" => 56,
         "SYMBOL" => 57,
-        "INCLUDETEXT" => 79,
+        "EMBED" => 58,
+        "MERGEFIELD" => 59,
+        "USERNAME" => 60,
+        "USERINITIALS" => 61,
+        "USERADDRESS" => 62,
+        "BARCODE" => 63,
+        "DOCVARIABLE" => 64,
+        "SECTION" => 65,
+        "SECTIONPAGES" => 66,
+        "INCLUDEPICTURE" => 67,
+        "INCLUDETEXT" => 68,
+        "FILESIZE" => 69,
+        "FORMTEXT" => 70,
+        "FORMCHECKBOX" => 71,
+        "NOTEREF" => 72,
+        "TOA" => 73,
+        "TA" => 74,
+        "MERGESEQ" => 75,
+        "PRIVATE" => 77,
+        "AUTOTEXT" => 79,
+        "COMPARE" => 80,
+        "ADDIN" => 81,
+        "FORMDROPDOWN" => 83,
+        "ADVANCE" => 84,
         "DOCPROPERTY" => 85,
+        "DISPLAYNFC" => 86,
+        "CONTROL" => 87,
         "HYPERLINK" => 88,
-        "STYLEREF" => 90,
+        "AUTOTEXTLIST" => 89,
+        "LISTNUM" => 90,
+        "HTMLCONTROL" => 91,
+        "BIDIOUTLINE" => 92,
+        "ADDRESSBLOCK" => 93,
+        "GREETINGLINE" => 94,
+        "SHAPE" => 95,
+        "CITATION" => 96,
         _ => 0,
     }
 }
@@ -3653,6 +3736,35 @@ mod tests {
         // part of its instruction, not of the result Word displays.
         assert_eq!(fields[2].result, "yes");
         assert_eq!(fields[3].result, "7");
+    }
+
+    #[test]
+    fn field_type_codes_are_what_word_writes() {
+        // `tools/tmp_fieldtypes.ps1` asks Word to insert one field of every
+        // `wdField*` type and prints `Field.Type`; these are the ones the map
+        // got wrong before that measurement, plus the four in the docs.
+        let code = |instruction: &str| {
+            let chars: Vec<char> = instruction.chars().collect();
+            super::field_type_code(&chars)
+        };
+        assert_eq!(code(" PAGE \\u{14}1\\u{15}"), 33);
+        assert_eq!(code(" /\\u{14}1\\u{15}"), 0, "a bare expression is not an = field");
+        assert_eq!(code(" = 2 * 3 \\u{14}6\\u{15}"), 34);
+        assert_eq!(code(" IF \\u{13} PAGE \\u{14}7\\u{15} > 5 \\u{14}yes\\u{15}"), 7);
+        assert_eq!(code(" INDEX \\u{14}1\\u{15}"), 8);
+        assert_eq!(code(" STYLEREF \"Heading 1\" \\u{14}One\\u{15}"), 10);
+        assert_eq!(code(" AUTONUMOUT \\u{14}I.\\u{15}"), 52);
+        assert_eq!(code(" AUTONUMLGL \\u{14}I.\\u{15}"), 53);
+        assert_eq!(code(" AUTONUM \\u{14}1\\u{15}"), 54);
+        assert_eq!(code(" INCLUDETEXT \"a.docx\" \\u{14}x\\u{15}"), 68);
+        assert_eq!(code(" AUTOTEXT \"note\" \\u{14}x\\u{15}"), 79);
+        assert_eq!(code(" LISTNUM \\u{14}1\\u{15}"), 90);
+        // Case and extra words: only the first word counts.
+        assert_eq!(code(" numpages \\u{14}2\\u{15}"), 26);
+        assert_eq!(code(" DOCPROPERTY \"Title\" \\u{14}T\\u{15}"), 85);
+        // An instruction the table does not list stays zero, which Word reports
+        // as `wdFieldEmpty` but still shows the cached result for.
+        assert_eq!(code(" NOSUCHFIELD \\u{14}x\\u{15}"), 0);
     }
 
     #[test]

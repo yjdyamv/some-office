@@ -1439,8 +1439,50 @@ cp 81 entry 0x8015 [\u{15}for more.]
 
 高字节写错（一律 `0x80`）时，Word 会把域报成 `wdFieldEmpty`（`Type = -1`）：代码与结果
 分得开，但 `TOC` 不会被当成目录、超链接也不会变成可点的链接。写入器按指令的第一个词查
-一张 `wdField*` 表（`PAGE`/`NUMPAGES`/`HYPERLINK`/`PAGEREF`/`TOC`/`IF`/`SEQ`/`REF`/
-`DATE`/`TIME`/`DOCPROPERTY`/`SYMBOL`/`AUTONUM*` 等），查不到就写 0。
+一张 `wdField*` 表（`crates/office-doc/src/write.rs` 的 `field_type_code`，84 条），
+查不到就写 0。
+
+#### 类型码表：[MS-DOC] 的 `flt`，并用 Word 逐条钉过
+
+高字节不是随便一个字节：它是 [MS-DOC] §2.9.90 `flt` 枚举（与 `WdFieldType` /
+`wtypes.h` 的 `wdField*` 同一套数字）。写入器的表在
+`crates/office-doc/src/write.rs` 的 `field_type_code`，**每一行都对过两个来源**：
+
+1. `tools/tmp_fieldtypes.ps1` 让 Word 自己插入 1..96 号域，读回 `Field.Type` 和它
+   写下的指令文本 —— Word 的回答与 `flt` 表逐条一致（`IF`=7、`INDEX`=8、
+   `STYLEREF`=10、`AUTONUM`=54、`=`=34、`HYPERLINK`=88…）；
+2. `tools/check_fieldtypes.ps1 samples/written-fieldtypes.doc` 再用真 Word 读回
+   写入器产出的域，确认写入的码没被 Word 改判。
+
+当初手抄的那张表错了四个常用域，症状是 Word 把域认成**另一个域**（不是
+`wdFieldEmpty`，而是错得有理有据）：
+
+| 指令 | 正确的 `flt` | 旧表写的 | 旧值真正属于 |
+| --- | --- | --- | --- |
+| `IF` | 7 | 8 | `INDEX` |
+| `STYLEREF` | 10 | 90 | `LISTNUM` |
+| `INCLUDETEXT` | 68 | 79 | `AUTOTEXT` |
+| `AUTONUMOUT` | 52 | 56 | `LINK` |
+| `AUTONUMLGL` | 53 | 55 | `IMPORT` |
+
+公开的 `flt` 表里没有的几个码，Word 照样会报，所以也收了：`XE`=4、`TC`=9、
+`RD`=11、`TA`=74、`PRIVATE`=77、`DISPLAYNFC`=86、`CITATION`=96（`Field.Type`
+实测）。
+
+`tools/check_fieldtypes.ps1 samples/written-fieldtypes.doc` 的输出（21 条，节选）：
+
+```text
+fields=21 paragraphs=21
+  type=33 code=[PAGE] result=[7]
+  type=7 code=[IF 1 = 1 "yes" "no"] result=[yes]
+  type=10 code=[STYLEREF "Heading 1"] result=[Heading text]
+  type=52 code=[AUTONUMOUT] result=[IV]
+  type=53 code=[AUTONUMLGL] result=[iv]
+  ...
+  type=0 code=[NOSUCHFIELD x] result=[cached]
+```
+
+单测 `write::tests::field_type_codes_are_what_word_writes` 把这几个曾经错的码钉住。
 
 域字符本身还要带 `sprmCFSpec`（`0x0855` = 1），**开始**那个再带一条
 `sprmCPicLocation`（`0x6A03`）= 0（Word 自己就这么写；给分隔符也加上它没有好处）。
