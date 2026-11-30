@@ -951,6 +951,20 @@ fn main() {
         println!("samples/written-transitions.ppt ({} bytes)", bytes.len());
     }
 
+    // Slides hidden from the show: PowerPoint keeps the pages but skips them.
+    {
+        let slides = vec![
+            SlideSpec::new("Shown").with_body(&["played in the show"]),
+            SlideSpec::new("Hidden").with_body(&["kept in the file, skipped"]).hidden(),
+            SlideSpec::new("Hidden and fading")
+                .with_transition(Transition::new(TransitionKind::Fade))
+                .hidden(),
+        ];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-hidden-slide.ppt", &bytes).unwrap();
+        println!("samples/written-hidden-slide.ppt ({} bytes)", bytes.len());
+    }
+
     // A sheet with a hidden column and a hidden row.
     {
         let cells = vec![

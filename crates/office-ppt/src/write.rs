@@ -35,6 +35,8 @@ pub struct SlideSpec {
     pub notes: String,
     /// The transition PowerPoint plays when this slide appears.
     pub transition: Option<Transition>,
+    /// Hide the slide: it stays in the deck but is skipped in a show.
+    pub hidden: bool,
 }
 
 impl SlideSpec {
@@ -45,7 +47,16 @@ impl SlideSpec {
             pictures: Vec::new(),
             notes: String::new(),
             transition: None,
+            hidden: false,
         }
+    }
+
+    /// Hide the slide. PowerPoint keeps the page (and its notes) in the file
+    /// but skips it in a slide show; the flag lives in the slide-show atom
+    /// byte 10, bit 2 (`docs/ppt.md` §9.27).
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
     }
 
     /// Give the slide a transition (`docs/ppt.md` §9.26).
@@ -347,13 +358,14 @@ pub fn write_presentation_with(
         } else {
             0x100 + index as u32
         };
-        let slide = slide_record_with_transition(
+        let slide = slide_record_full(
             cluster,
             LAYOUT_SLIDE_ID,
             notes_ref,
             7,
             &shapes,
             spec.transition,
+            spec.hidden,
         );
         // The cluster issued one id per shape, plus the group's own id.
         per_object.push(next - base);
@@ -811,8 +823,8 @@ pub fn slide_record_with_notes(
 /// Measured on PowerPoint 2016's own files: `slideTime` (ms) first, then
 /// `soundIdRef`, then `effectDirection`, `effectType`, a constant 1 and the
 /// flags byte where bit 2 means "advance on its own" (`docs/ppt.md` §9.26).
-fn slide_show_info(transition: Option<Transition>) -> [u8; 16] {
-    match transition {
+fn slide_show_info(transition: Option<Transition>, hidden: bool) -> [u8; 16] {
+    let mut out = match transition {
         Some(transition) => transition.atom(),
         // No transition: the atom still has its constant byte, so a slide that
         // gains one later looks like PowerPoint's own file.
@@ -821,7 +833,11 @@ fn slide_show_info(transition: Option<Transition>) -> [u8; 16] {
             out[10] = 1;
             out
         }
+    };
+    if hidden {
+        out[10] |= 0x04;
     }
+    out
 }
 
 /// Like [`slide_record_with_notes`], plus a slide transition.
@@ -833,12 +849,32 @@ pub fn slide_record_with_transition(
     shapes: &[Vec<u8>],
     transition: Option<Transition>,
 ) -> Vec<u8> {
+    slide_record_full(cluster, master, notes, flags, shapes, transition, false)
+}
+
+/// Like [`slide_record_with_transition`], plus the "hidden" flag: PowerPoint
+/// then skips the slide in a show (docs/ppt.md §9.27).
+pub fn slide_record_full(
+    cluster: u16,
+    master: u32,
+    notes: u32,
+    flags: u16,
+    shapes: &[Vec<u8>],
+    transition: Option<Transition>,
+    hidden: bool,
+) -> Vec<u8> {
     let atom = slide_atom_full(0x10, [0; 8], master, notes, flags);
     let mut body = ppt(2, 0, RT_SLIDE_ATOM, &atom);
-    // PowerPoint writes its transition atom right after the slide atom; a
-    // slide with no transition simply has none.
-    if transition.is_some() {
-        body.extend_from_slice(&ppt(0, 0, RT_SLIDE_SHOW_INFO_ATOM, &slide_show_info(transition)));
+    // PowerPoint writes its slide-show atom right after the slide atom. A
+    // slide without a transition has none, but a hidden slide still needs one
+    // (that is where the flag lives).
+    if transition.is_some() || hidden {
+        body.extend_from_slice(&ppt(
+            0,
+            0,
+            RT_SLIDE_SHOW_INFO_ATOM,
+            &slide_show_info(transition, hidden),
+        ));
     }
     body.extend_from_slice(&container(RT_PPDRAWING, &[dg_container(cluster, shapes)]));
     // Every real slide carries the slide-show flags after its drawing.
@@ -2730,12 +2766,40 @@ mod generated_tests {
         let stream = stream(&bytes);
         let atoms = transition_atoms(&stream);
         assert_eq!(atoms.len(), 2, "only two slides asked for a transition");
-        assert_eq!(atoms[0], slide_show_info(Some(Transition::new(TransitionKind::Fade))));
-        let dissolve = slide_show_info(Some(Transition::new(TransitionKind::Dissolve).after(2500)));
+        assert_eq!(atoms[0], slide_show_info(Some(Transition::new(TransitionKind::Fade)), false));
+        let dissolve =
+            slide_show_info(Some(Transition::new(TransitionKind::Dissolve).after(2500)), false);
         assert_eq!(atoms[1], dissolve);
         assert_eq!(&atoms[1][0..4], &2500u32.to_le_bytes(), "slideTime in ms");
         assert_eq!(atoms[1][9], 5, "dissolve");
         assert_eq!(atoms[1][11], 0x04, "advance on its own");
+    }
+
+    /// A hidden slide still carries the show atom — that is where the flag
+    /// lives — even when it asks for no transition at all.
+    #[test]
+    fn hidden_slides_say_so_in_the_slide_show_atom() {
+        let slides = [
+            SlideSpec::new("shown"),
+            SlideSpec::new("hidden").hidden(),
+            SlideSpec::new("hidden and fading")
+                .with_transition(Transition::new(TransitionKind::Fade))
+                .hidden(),
+        ];
+        let bytes = write_presentation(&slides).unwrap();
+        let read = crate::parse(&bytes).unwrap();
+        assert!(!read.slides[0].hidden, "the first slide plays");
+        assert!(read.slides[1].hidden, "the second slide is skipped");
+        assert!(read.slides[2].hidden, "and so is the third");
+        assert!(read.slides[2].transition.is_some(), "it still has its transition");
+
+        let stream = stream(&bytes);
+        let atoms = transition_atoms(&stream);
+        assert_eq!(atoms.len(), 2, "the plain slide has no atom at all");
+        assert_eq!(atoms[0][10], 0x05, "manual advance plus hidden");
+        assert_eq!(atoms[0][9], 0, "no effect");
+        assert_eq!(atoms[1][10], 0x05, "hidden as well, with an effect");
+        assert_eq!(atoms[1][9], 6, "fade");
     }
 
     /// The notes shape states no run properties, so the 12 pt the reader

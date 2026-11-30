@@ -319,6 +319,9 @@ pub struct Slide {
     pub notes: Vec<TextRun>,
     /// The transition PowerPoint plays when this slide appears.
     pub transition: Option<Transition>,
+    /// PowerPoint keeps the slide in the deck but skips it in a show
+    /// (`SlideShowSlideInfoAtom` byte 10, bit 2).
+    pub hidden: bool,
 }
 
 /// How a slide comes onto the screen.
@@ -890,7 +893,23 @@ fn build_slide(data: &[u8], rec: Record, index: usize, persist_id: Option<u32>) 
         pictures,
         notes: Vec::new(),
         transition: transition_of(data, rec),
+        hidden: hidden_of(data, rec),
     }
+}
+
+/// The slide is hidden: `SlideShowSlideInfoAtom` byte 10 bit 2.
+///
+/// The same atom carries the transition, and PowerPoint writes it even for a
+/// slide with no transition at all — so this is a flag of its own, not a
+/// property of the transition (`docs/ppt.md` §9.27).
+fn hidden_of(data: &[u8], rec: Record) -> bool {
+    for child in records(data, rec.offset + 8, rec.offset + 8 + rec.len) {
+        if child.kind == RT_SLIDE_SHOW_INFO {
+            let payload = child.payload(data);
+            return payload.len() >= 11 && payload[10] & 0x04 != 0;
+        }
+    }
+    false
 }
 
 /// The slide's transition atom, if it has one.
@@ -1819,6 +1838,16 @@ mod tests {
         // placeholder was handed to slide 1.
         let pres = crate::open("../../samples/written-transitions.ppt").expect("open");
         assert!(pres.slides.iter().all(|s| s.notes.is_empty()));
+    }
+
+    /// A hidden slide is flagged in the show atom, not in its transition:
+    /// PowerPoint skips it (`SlideShowTransition.Hidden` = -1).
+    #[test]
+    fn reads_a_hidden_slide_from_the_written_sample() {
+        let pres = crate::open("../../samples/written-hidden-slide.ppt").expect("open");
+        let hidden: Vec<bool> = pres.slides.iter().map(|s| s.hidden).collect();
+        assert_eq!(hidden, vec![false, true, true], "{:?}", pres.slides.len());
+        assert_eq!(pres.slides[2].transition.map(|t| t.kind), Some(TransitionKind::Fade));
     }
 
     /// `TextMasterStyleAtom.recInstance` is a `TextTypeEnum`, so instance 2 is

@@ -1654,8 +1654,8 @@ notes_atoms_share_the_slide_id, notes_text_takes_its_style_from_the_master}`、
 偏移 4   soundIdRef     u32
 偏移 8   effectDirection u8
 偏移 9   effectType     u8
-偏移 10  常量 1
-偏移 11  flags          u8    bit 2（0x04）= 自动换片
+偏移 10  flags          u8    bit 0 = 等点击，bit 2（0x04）= 隐藏幻灯片
+偏移 11  flags2         u8    bit 2（0x04）= 自动换片
 偏移 12  reserved       4 B
 ```
 
@@ -1708,6 +1708,48 @@ slide 2      offset 40582    persist Some(6) runs 2 notes 0 transition Dissolve 
 当成了第一页的备注，`officedump info` 于是显示「notes 1 of 4」。现在
 `is_notes_master` 按高位把母版排除（母版的 `slideIdRef` 是 `0x8000_0000`，页
 是 `0x100 + n`）。单测 `tests::the_notes_master_is_not_a_slide_s_notes`。
+
+### 9.26.1 隐藏幻灯片
+
+「隐藏幻灯片」（放幻灯片时不放这一页）没有自己的记录，它是同一条
+`SlideShowSlideInfoAtom` 的 **偏移 10 的 bit 2**。实测四组 donor（`tools/tmp_hide2.ps1`，
+同一张幻灯片只改 `SlideShowTransition.Hidden` 与 `AdvanceOnTime`）：
+
+```text
+                        偏移0-3        [8]  [9]  [10]  [11]
+淡入，等点击            00 00 00 00     00   06   01    00
+淡入，隐藏              00 00 00 00     00   06   05    00     ← 0x01 | 0x04
+淡入，5 秒后自动        88 13 00 00     00   06   01    04
+淡入，5 秒后自动，隐藏  88 13 00 00     00   06   05    04
+```
+
+无切换的幻灯片被隐藏时 PowerPoint 也会补一条这个原子（`[8]=02, [9]=00, [10]=05`），
+所以「有原子」并不等于「有切换」。
+
+```rust
+let slide = SlideSpec::new("Hidden").with_body(&["kept, not played"]).hidden();
+let slide = SlideSpec::new("Hidden and fading")
+    .with_transition(Transition::new(TransitionKind::Fade))
+    .hidden();
+```
+
+读侧 `Slide::hidden`；`officedump info` 不打印这个标志（`transition` 那一列照旧）。
+
+真 PowerPoint 2016 读回 `samples/written-hidden-slide.ppt`（`tools/check_hidden_slide.ps1`）：
+
+```text
+slides: 3
+  slide 1: hidden=0  effect=0     title=[played in the show]
+  slide 2: hidden=-1 effect=257   title=[kept in the file, skipped]
+  slide 3: hidden=-1 effect=1793  title=[Hidden and fading]
+```
+
+`transaction.Hidden` 是 `MsoTriState`：`0` = `msoFalse`、`-1` = `msoTrue`。
+第二页的 `effect=257`（`ppEffectCut`）是 PowerPoint 对 `effectType = 0` 的解释 ——
+页面上没有切换时它报「剪切」，这与「隐藏」互不影响。
+
+单测 `write::generated_tests::hidden_slides_say_so_in_the_slide_show_atom`、
+`tests::reads_a_hidden_slide_from_the_written_sample`。
 
 ## 9.27 文档属性（`SummaryInformation`）
 
