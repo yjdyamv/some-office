@@ -44,6 +44,15 @@ pub const REC_SCATTER: u16 = 0x101B;
 pub const REC_SCATTER_OLD: u16 = 0x103A;
 /// `RadarChart`, measured: an `xlRadar` chart carries this and no `0x1018`.
 pub const REC_RADAR: u16 = 0x103E;
+/// The chart area's frame: `u16` flags then `x1, y1, dx, dy` (chart units).
+pub const REC_CHART_AREA_FRAME: u16 = 0x1041;
+/// The plot area's frame, same layout as [`REC_CHART_AREA_FRAME`].
+pub const REC_PLOT_AREA_FRAME: u16 = 0x1025;
+/// An `FrtHeaderOld` whose payload carries `x` and an ordinal that names the
+/// preset legend position — but only for the copies whose ordinal is not zero
+/// (see [`LegendPos`]; the four *bottom* families store 0, which the file also
+/// uses for records that mean nothing here).
+pub const REC_LEGEND_ORDINAL: u16 = 0x089D;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
 /// The value axis' fixed numbers (`ValueAxis`).
 pub const REC_VALUE_AXIS: u16 = 0x101F;
@@ -99,6 +108,11 @@ pub struct Chart {
     pub categories: Option<CellRange>,
     /// Whether the chart draws a legend (a `Legend` record, `0x1015`).
     pub legend: bool,
+    /// Where the legend sits; `None` when the chart has no legend.
+    ///
+    /// Excel stores no position field: the preset position is implied by the
+    /// geometry of the frames ([`LegendPos::classify`]), so this is derived.
+    pub legend_pos: Option<LegendPos>,
     /// The number format the data labels show (`0x1051` with the "has format"
     /// flag and a custom `ifmt`). Excel records nothing for a *built-in*
     /// format (`0.00` is ifmt 2), so this stays `None` for those.
@@ -110,6 +124,95 @@ pub struct Chart {
     pub value_axis: Option<AxisScale>,
     /// Offset of this chart's `BOF` record in the workbook stream.
     pub offset: u32,
+}
+
+/// The five preset legend positions Excel offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegendPos {
+    Bottom,
+    Corner,
+    Top,
+    Right,
+    Left,
+}
+
+impl LegendPos {
+    pub fn name(self) -> &'static str {
+        match self {
+            LegendPos::Bottom => "bottom",
+            LegendPos::Corner => "corner",
+            LegendPos::Top => "top",
+            LegendPos::Right => "right",
+            LegendPos::Left => "left",
+        }
+    }
+
+    /// The ordinal Excel 2016 writes into a `0x089D` payload for this position
+    /// (`Bottom` stores zero, which is not distinguishable from unrelated
+    /// records — hence the reader does not rely on it).
+    fn ordinal(self) -> u32 {
+        match self {
+            LegendPos::Bottom => 0,
+            LegendPos::Corner => 2,
+            LegendPos::Top => 4,
+            LegendPos::Right => 6,
+            LegendPos::Left => 8,
+        }
+    }
+
+    /// The ordinal a `0x089D` payload carries for this position, read back.
+    fn from_ordinal(ordinal: u32) -> Option<Self> {
+        [
+            LegendPos::Corner,
+            LegendPos::Top,
+            LegendPos::Right,
+            LegendPos::Left,
+        ]
+        .into_iter()
+        .find(|p| p.ordinal() == ordinal && ordinal != 0)
+    }
+
+    /// Classify a legend by where its frame sits inside the chart area's frame.
+    ///
+    /// Both frames are `x, y, dx, dy` in chart units (`1/4000` of the chart
+    /// area): the chart area's `dx/dy` are *offsets* from its own `x/y`, the
+    /// legend's are the same kind of rectangle. Checked against every
+    /// Excel-authored chart in `samples/` (16 of 16).
+    pub fn classify(area: [i32; 4], legend: [i32; 4]) -> Self {
+        let (ax1, ay1) = (area[0], area[1]);
+        let (ax2, ay2) = (ax1 + area[2], ay1 + area[3]);
+        let (lx, ly, ldx, ldy) = (legend[0], legend[1], legend[2], legend[3]);
+        if lx > ax2 {
+            return if ly < ay1 { LegendPos::Corner } else { LegendPos::Right };
+        }
+        if lx + ldx < ax1 {
+            return LegendPos::Left;
+        }
+        if ly + ldy < ay1 {
+            return LegendPos::Top;
+        }
+        if ly > ay2 {
+            return LegendPos::Bottom;
+        }
+        // A legend the frames put *inside* the chart area: Excel only does that
+        // for a top legend whose box overlaps the plot.
+        if ly < ay1 {
+            LegendPos::Top
+        } else {
+            LegendPos::Right
+        }
+    }
+
+    /// Read a frame (`x, y, dx, dy`, little-endian `i32`) at `at`.
+    fn frame(data: &[u8], at: usize) -> Option<[i32; 4]> {
+        let d = data.get(at..at + 16)?;
+        let mut out = [0i32; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let w = u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().ok()?);
+            *slot = w as i32;
+        }
+        Some(out)
+    }
 }
 
 /// A rectangular cell range a chart points at.
@@ -235,7 +338,10 @@ impl Chart {
             s.push_str(&format!(" cats={}", r.a1()));
         }
         if self.legend {
-            s.push_str(" legend");
+            match self.legend_pos {
+                Some(pos) => s.push_str(&format!(" legend={}", pos.name())),
+                None => s.push_str(" legend"),
+            }
         }
         if self.data_labels {
             s.push_str(" labels");
@@ -311,6 +417,9 @@ pub fn parse_with_formats(
     let mut depth = 0usize;
     let mut framed = false;
     let mut bar_transpose = None;
+    let mut area_frame: Option<[i32; 4]> = None;
+    let mut legend_frame: Option<[i32; 4]> = None;
+    let mut legend_ordinal: Option<LegendPos> = None;
     let (mut line, mut pie, mut donut, mut scatter, mut area) = (false, false, false, false, false);
     let mut radar = false;
     for rec in &recs[start..] {
@@ -319,7 +428,20 @@ pub fn parse_with_formats(
             REC_BEGIN => depth += 1,
             REC_END => depth = depth.saturating_sub(1),
             REC_TITLE_FRAME => framed = true,
-            REC_LEGEND => chart.legend = true,
+            REC_LEGEND => {
+                chart.legend = true;
+                // The text object's `x, y, dx, dy` lead the payload; the flag
+                // word follows the rectangle.
+                legend_frame = LegendPos::frame(rec.data, 0);
+            }
+            REC_CHART_AREA_FRAME => area_frame = LegendPos::frame(rec.data, 2),
+            REC_LEGEND_ORDINAL => {
+                // `FrtHeader` (8 bytes) then `x: i32, ordinal: u32`.
+                if let Some(d) = rec.data.get(12..20) {
+                    let ordinal = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+                    legend_ordinal = LegendPos::from_ordinal(ordinal).or(legend_ordinal);
+                }
+            }
             REC_VALUE_AXIS => chart.value_axis = AxisScale::parse(rec.data),
             REC_DATA_LABELS => chart.data_labels = true,
             // A link to cells: id 1 is the series values, id 2 the categories,
@@ -394,6 +516,14 @@ pub fn parse_with_formats(
     } else {
         ChartKind::Other
     });
+    if chart.legend {
+        chart.legend_pos = match (area_frame, legend_frame) {
+            (Some(area), Some(legend)) => Some(LegendPos::classify(area, legend)),
+            // A legend record without frames: our own older templates and a few
+            // donors leave them out. `<kind>-legend` templates are right-placed.
+            _ => Some(legend_ordinal.unwrap_or(LegendPos::Right)),
+        };
+    }
     chart
 }
 
@@ -496,6 +626,45 @@ mod tests {
         assert!(chart.legend && chart.data_labels);
         assert!(chart.summary().contains("legend"));
         assert!(chart.summary().contains("labels"));
+    }
+
+    #[test]
+    fn the_legend_position_is_where_its_frame_sits_in_the_chart_area() {
+        // Frames taken from `tools/legend-charts.xls` (a donor built by driving
+        // Excel's `Legend.Position`), one chart per preset.
+        let area_bottom = [340, 791, 3555, 2507];
+        let area_top = [340, 1040, 3555, 2507];
+        let area_left = [504, 791, 3391, 2756];
+        let area_right = [340, 791, 3385, 2756];
+        let area_corner = [340, 853, 3385, 2569];
+        assert_eq!(LegendPos::classify(area_bottom, [2003, 3813, 0, 124]), LegendPos::Bottom);
+        assert_eq!(LegendPos::classify(area_top, [2003, 684, 0, 124]), LegendPos::Top);
+        assert_eq!(LegendPos::classify(area_left, [29, 2284, 82, 62]), LegendPos::Left);
+        assert_eq!(LegendPos::classify(area_right, [3883, 2284, 82, 62]), LegendPos::Right);
+        assert_eq!(LegendPos::classify(area_corner, [3883, 684, 82, 62]), LegendPos::Corner);
+        // A legend framed *inside* the chart area only happens with a top
+        // legend whose box overlaps the plot.
+        assert_eq!(LegendPos::classify(area_top, [2200, 900, 300, 200]), LegendPos::Top);
+        assert_eq!(LegendPos::classify(area_right, [2200, 2000, 300, 200]), LegendPos::Right);
+    }
+
+    #[test]
+    fn a_legend_record_alone_reads_as_the_right_position() {
+        // The ordinal in `0x089D` is the other hint, and `Bottom` stores zero
+        // there — the same value unrelated records carry — so only the non-zero
+        // ordinals are trusted, and only when no frames are there to classify.
+        let mut payload = vec![0u8; 20];
+        payload[12..16].copy_from_slice(&2296i32.to_le_bytes());
+        payload[16..20].copy_from_slice(&8u32.to_le_bytes());
+        let recs = [
+            Record { offset: 0, kind: REC_LEGEND, data: &[0u8; 20] },
+            Record { offset: 0, kind: REC_LEGEND_ORDINAL, data: &payload },
+            Record { offset: 0, kind: REC_EOF, data: &[] },
+        ];
+        let chart = parse(&recs, 0);
+        assert!(chart.legend);
+        assert_eq!(chart.legend_pos, Some(LegendPos::Left));
+        assert!(chart.summary().contains("legend=left"));
     }
 
     #[test]

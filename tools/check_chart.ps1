@@ -37,7 +37,11 @@ try {
             $ax = $ch.Axes(2)
             $scale = "axis=[" + $ax.MinimumScale + ".." + $ax.MaximumScale + "/" + $ax.MajorUnit + "]"
         } catch { $scale = "axis=<none>" }
-        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " legendentries=" + $count + " [" + $entries + "] " + $scale)
+        $pos = ""
+        if ($ch.HasLegend) {
+            try { $pos = " legendpos=" + $ch.Legend.Position } catch { $pos = " legendpos=<none>" }
+        }
+        Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " legendentries=" + $count + " [" + $entries + "]" + $pos + " " + $scale)
         if ($ch.HasTitle) { Write-Host ("  title=[" + $ch.ChartTitle.Text + "]") }
         $sc = $ch.SeriesCollection()
         Write-Host ("  series=" + $sc.Count)

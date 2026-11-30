@@ -2429,7 +2429,7 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 
 ### 33.10 图例与数据标签
 
-读侧只给「有没有」两个布尔（`Chart.legend` / `Chart.data_labels`）——同一 donor
+读侧的「有没有」是两个布尔（`Chart.legend` / `Chart.data_labels`）——同一 donor
 出两张只差 `HasLegend` / `SeriesCollection(1).HasDataLabels` 的图，记录集合
 相减只剩两条：
 
@@ -2437,6 +2437,35 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 |---|---|
 | `0x1015` `Legend` | `HasLegend = $true` |
 | `0x100C` `DataLabels` | 系列带数据标签 |
+
+#### 图例位置：文件里没有这个字段
+
+`Legend.Position` 是 COM 的枚举（`xlTop`/`xlLeft`…，读回来还有 `-4161` 这种
+「自定义」值），但**图表子流里没有任何一处单独存位置**。位置是**几何**推出来
+的：`Legend`（`0x1015`）的 20 字节以文本对象的框 `x, y, dx, dy` 开头（单位是
+图区宽高的 1/4000），`ChartArea` 的框在 `0x1041`（`u16` 标志 + 同样四个数，
+`dx/dy` 是相对自身 `x/y` 的**宽高**）。**按图例框落在图区框的哪一边切**就是
+预设位置：
+
+```rust
+Chart::legend_pos  // Option<LegendPos>，LegendPos::{Bottom,Corner,Top,Right,Left}
+LegendPos::classify(area, legend)  // [x, y, dx, dy] 各 4 个 i32
+```
+
+规则：`x` 越过图区右边 → `y` 在顶边之上是 `Corner`、否则 `Right`；整块在图区
+左边之外 → `Left`；底边在图区顶边之上 → `Top`；`y` 越过图区底边 → `Bottom`；
+落在图区内部的（只有「顶置但框压到绘图区」会发生）按 `y` 判 `Top`/`Right`。
+
+这条判据在 `samples/ms/chart-legends.xls`（Excel 用
+`$ch.Legend.Position = -4107 / 2 / -4160 / -4131 / -4152` 建的五张图 + 一张默认
+图）上 6/6 命中，判出来的名字就是图标题里的 `LEG-<position>`；`samples/ms/charts.xls`
+的五张图、我们自己的四个模板也都是 `Right`。
+
+另一个「像是位置」的字段是 `0x089D`（60 字节的 `FrtHeaderOld`）里的
+`ordinal`：Excel 2016 给 `Corner`/`Top`/`Right`/`Left` 分别写 2/4/6/8，而
+`Bottom` 写 0——**和无关记录里的 0 撞车**，所以它只能当兜底：只有当图例记录在、
+图区框不在时才用它，否则一律 `Right`（我们自己的模板就没有哪怕一条 `0x089D`）。
+README 以前写的「不读图例位置」到此为止。
 
 写侧画图例：`ChartSpec::legend()`。图例不能凭空插进无图例的模板——它是
 
@@ -2461,6 +2490,15 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 `haslegend=True legendentries=1 axis=[0..70/10]`，与 Excel 自己写的 donor
 （`count=1`）一致；`LegendEntry.Name` 在两边都读回空串（Excel 不在那里求值），
 所以条目名是借系列名文本验证的。
+
+**图例位置只能读，不能写**。模板里的图例框是切 donor 时那一份的几何：柱形、
+折线、条形的图例在右边，饼图、圆环图在**角落**（Excel 自己建图时的默认值），
+这正是上面 `legend_pos` 判出来的东西——写入器不提供「把图例挪到顶部」的开关，
+因为那要同时改 `0x1015`/`0x104F`/`0x1041`/`0x1025` 一整组框和若干
+`0x089D`/`0x089E`/`0x08A7` 扩展记录，改一半 Excel 会退回「自定义位置」
+（`Legend.Position` 读回 `-4161`，不是任何预设值；实测单改 `Legend` 的框或
+只改 `0x089D` 的序号都是这个结果）。要别的预设位置，得另切一份那个位置的
+donor——与「按类型切模板」是同一套办法。
 
 #### 数据标签的数字格式（`0x1051` 的 8 字节形式）
 
@@ -2526,6 +2564,8 @@ chart 2: type=57 hastitle=True haslegend=True … title=[WRITER-LABEL-FORMAT]
 `$ch.HasLegend = $legend`。
 
 单测：`chart::tests::legend_and_data_labels_are_presence_flags`、
+`chart::tests::the_legend_position_is_where_its_frame_sits_in_the_chart_area`、
+`chart::tests::a_legend_record_alone_reads_as_the_right_position`、
 `chart::tests::a_data_label_number_format_is_a_chart_link_flag`、
 `write::style_tests::a_chart_can_draw_a_legend`、
 `write::style_tests::a_chart_can_print_its_data_labels`、

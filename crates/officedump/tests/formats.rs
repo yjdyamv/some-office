@@ -768,6 +768,41 @@ fn microsoft_charts_are_typed_from_their_records() {
     }
 }
 
+/// Excel stores no legend position field: the preset is the *geometry* of the
+/// legend's frame inside the chart area's frame. Verified against a donor built
+/// by driving `Legend.Position` through COM, one chart per preset.
+#[test]
+fn microsoft_legends_sit_where_their_frames_put_them() {
+    let p = ms_sample("chart-legends.xls");
+    if !p.exists() {
+        return;
+    }
+    let wb = office_xls::parse(&std::fs::read(&p).unwrap()).unwrap();
+    let positions: Vec<&str> =
+        wb.charts.iter().map(|c| c.legend_pos.map(|p| p.name()).unwrap_or("-")).collect();
+    // The first chart is the one COM created with the legend where Excel puts it
+    // (right); the rest carry the titles "LEG-<position>".
+    assert_eq!(positions, ["right", "corner", "bottom", "top", "left", "right"]);
+    let titled: Vec<(&str, &str)> = wb
+        .charts
+        .iter()
+        .filter_map(|c| {
+            let title = c.title.as_deref()?.strip_prefix("LEG-")?;
+            Some((title, c.legend_pos?.name()))
+        })
+        .collect();
+    assert_eq!(
+        titled,
+        [
+            ("corner", "corner"),
+            ("bottom", "bottom"),
+            ("top", "top"),
+            ("left", "left"),
+            ("right", "right")
+        ]
+    );
+}
+
 /// A chart sheet carries the title, the axis titles and the series names in
 /// `SeriesText` records; only the nesting depth tells them apart.
 #[test]

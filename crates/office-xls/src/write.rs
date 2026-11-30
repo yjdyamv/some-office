@@ -3758,6 +3758,9 @@ here");
         let chart = &wb.charts[0];
         assert!(chart.legend, "the legend record is there");
         assert!(!chart.data_labels);
+        // The template's frames decide it: a pie's donor puts the legend in the
+        // corner, the column donor on the right — Excel's defaults for both.
+        assert_eq!(chart.legend_pos.map(|p| p.name()), Some("corner"));
         // The legend shows the series name; the title is still the framed text.
         assert_eq!(chart.series, ["Sales"]);
         assert_eq!(chart.title.as_deref(), Some("WITH-LEGEND"));

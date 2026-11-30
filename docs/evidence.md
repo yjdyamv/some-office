@@ -518,6 +518,33 @@ WPS     0b 00 | 00 00 | 61 24 03 03 24 03 31 24 00 cbUPX 11, istd 0, 三个 sprm
 `officedump styles samples/ms/styles.doc` 从只有名字变成 `标题 6 [bold]`、
 `标题 [justify=1 size=28pt]` 等一条条带属性。
 
+## 10.4 Excel：图例位置不是一个字段，而是几何
+
+`Legend.Position` 在 COM 上是枚举，但图表子流里**没有对应的位置字段**。做法是
+让 Excel 自己写六张图（`$ch.Legend.Position = -4107 / 2 / -4160 / -4131 /
+-4152` 加一张默认图）存成 `samples/ms/chart-legends.xls`，再逐个 dif 图表子流：
+
+| 图 | `0x1015` 的框 `x, y, dx, dy` | `0x1041` 图区框 | COM 读回 |
+|---|---|---|---|
+| 默认 | 3883, 1945, 82, 69 | 340, 149, 3385, 3335 | `-4152` right |
+| corner | 3883, 684, 82, 62 | 340, 853, 3385, 2569 | `2` corner |
+| bottom | 2003, 3813, 0, 124 | 340, 791, 3555, 2507 | `-4107` bottom |
+| top | 2003, 684, 0, 124 | 340, 1040, 3555, 2507 | `-4160` top |
+| left | 29, 2284, 82, 62 | 504, 791, 3391, 2756 | `-4131` left |
+| right | 3883, 2284, 82, 62 | 340, 791, 3385, 2756 | `-4152` right |
+
+即「图例框在图区框的哪一边」就是位置。`Chart::legend_pos` 用
+`LegendPos::classify(area, legend)` 判，六张全中。
+
+两条被否掉的路（都试过）：
+
+* 只改 `Legend` 的框 → COM 读回 `-4161`（既不是预设也不是原值），说明 Excel
+  不认这一处；只有把 `0x1041`/`0x1025`/`0x1015`/`0x104F` 加
+  `0x089D`/`0x089E`/`0x08A7` 整组框一起换，预设位置才会生效。
+* `0x089D`（`FrtHeaderOld`，60 字节）里的 `ordinal` 确实按预设编码
+  （Corner 2 / Top 4 / Right 6 / Left 8 / Bottom 0），但 `Bottom` 的 0 与无关
+  记录撞车，且只改它 Excel 也不认 —— 只能当「没有图区框」时的兜底。
+
 ## 11. PowerPoint 的隐含校验：`TextSpecialInfoAtom` 的字符数
 
 写入器生成的文件一度被 PowerPoint 一律判为「Office 检测到文件有问题」，而我们的读取器能完整读回、`Document`/`PersistDirectory`/`UserEditAtom` 与真文件逐字节一致。定位过程（`docs/ppt.md` §9.3）：用 COM 让 PowerPoint 写出**同样文字**的对照文件 `samples/ms/same.ppt`，再 diff 两者最后一个 `Slide` 的子树 —— 唯一差异是：
