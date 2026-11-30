@@ -1371,6 +1371,57 @@ pub struct Field { pub code: String, pub result: String }
 单测 `write::tests::every_field_is_read_back_with_its_cached_result` 把三条规则一起
 钉住（普通域、超链接、嵌套 `IF { PAGE }`）。
 
+### 14.14.2 写域：缓存结果要靠 `PlcffldMom`
+
+域字符写在正文里，Word 就能认出「这里有个域」——但**只认代码，不认结果**：
+`{ PAGE }7` 里的 `7` 会被并回代码（`Fields.Item(1).Code.Text` 变成 `" PAGE 7"`，
+`Result.Text` 空），正文里那个位置什么也不显示。
+
+原因不在 CHPX，而在 FIB 的**第 16 对 `fcPlcffldMom`/`lcbPlcffldMom`**：Word 用它列出
+正文里每一个域字符的 CP。实测（把一个 Word 自己写的文件的第 16 对清零）：
+
+```text
+清空前: field 1 type=33 code=[ PAGE ] result=[1]  content=[page 1 done]
+清空后: field 1 type=-1 code=[ PAGE 1] result=[]  content=[page  done]
+```
+
+PLC 的形状是「CP 数组 + 每项 2 字节」：**每个域字符（`0x13`、`0x14`、`0x15`）各占一个
+CP**，末尾再补一个故事结束的 CP（正文即 `ccpText`）。每项的低字节是域字符本身，高字节
+是域的类型：
+
+| 位置 | 高字节 | 例子 |
+| --- | --- | --- |
+| `0x13`（开始） | `wdField*` 类型码 | `PAGE` = 33 (`0x21`)、`HYPERLINK` = 88 (`0x58`)、`TOC` = 13、`PAGEREF` = 37 |
+| `0x14`（分隔） | `0xFF` | 固定 |
+| `0x15`（结束） | `0x80` | 固定 |
+
+实测 Word 2016 写的两个文件（`PAGE` 与 `HYPERLINK` 各一个域）：
+
+```text
+cp 5  entry 0x2113 [\u{13} PAGE \u{14}1\u{15} done]        // 0x21 = 33
+cp 18 entry 0x5813 [\u{13}HYPERLINK "https://example.com"]  // 0x58 = 88
+cp 71 entry 0xff14 [\u{14}the site \u{15}for more.]
+cp 81 entry 0x8015 [\u{15}for more.]
+```
+
+高字节写错（一律 `0x80`）时，Word 会把域报成 `wdFieldEmpty`（`Type = -1`）：代码与结果
+分得开，但 `TOC` 不会被当成目录、超链接也不会变成可点的链接。写入器按指令的第一个词查
+一张 `wdField*` 表（`PAGE`/`NUMPAGES`/`HYPERLINK`/`PAGEREF`/`TOC`/`IF`/`SEQ`/`REF`/
+`DATE`/`TIME`/`DOCPROPERTY`/`SYMBOL`/`AUTONUM*` 等），查不到就写 0。
+
+域字符本身还要带 `sprmCFSpec`（`0x0855` = 1），**开始**那个再带一条
+`sprmCPicLocation`（`0x6A03`）= 0（Word 自己就这么写；给分隔符也加上它没有好处）。
+
+真 Word 2016 读回（`tools/check_toc.ps1`）：
+
+```text
+field 1 type=33 code=[ PAGE ] result=[7]
+content=[page 7]
+```
+
+单测：`write::tests::every_field_character_is_listed_in_plcffldmom`（逐项比对
+`[0x2113, 0xFF14, 0x8015, 0x5813, 0xFF14, 0x8015]`）。
+
 ### 14.15 写列表（项目符号与编号）
 
 列表分两层存：**定义**（每个图标长什么样）和**归属**（哪个段落属于哪个列表的哪一级）。
@@ -2773,9 +2824,12 @@ let doc = write_document(&body);
 1. **`\o` 看的是大纲级别，不是样式名。** 把段落套上名字叫 `Heading 1` 的自定义样式
    并不够 —— 那条样式的 `grupe` 里必须有 `sprmPOutLvl`（`0x2640`，0 基的级别）。
    写样式时顺手给九个内建标题槽各加一条 `sprmPOutLvl`，正是这个原因。
-2. **缓存结果不用自己写。** 我们给空条目（`table_of_contents(&[])`），Word 打开后
-   `doc.Fields.Update()`（或 `TablesOfContents.Item(1).Update()`）就按大纲级别填好
-   条目和页码；自己写死的「缓存条目」Word 会在更新时丢弃，反而看不出对错。
+2. **缓存结果要么交给 Word，要么写对 `PlcffldMom`。** 给空条目
+   （`table_of_contents(&[])`）时，Word 打开后 `doc.Fields.Update()`（或
+   `TablesOfContents.Item(1).Update()`）会按大纲级别填好条目和页码。想一打开就有目录，
+   用 `table_of_contents_with(&[TocEntry::new("Chapter one", 1), …])`：它把每条写成
+   `{ HYPERLINK \l "bookmark" }文字<TAB>{ PAGEREF bookmark \h }页码`，右对齐点线制表位
+   加每级 240 缇缩进（§14.14.2 的 `PlcffldMom` 是前提，否则 Word 会把结果并回代码）。
 
 真 Word 2016 读回（`tools/check_pageflow.ps1 samples/written-toc.doc`）：
 
@@ -2788,7 +2842,17 @@ tablesOfContents=1
 
 （`->` 是把制表符换掉的结果：条目 + 制表位 + 页码。）
 
-单测：`write::tests::a_table_of_contents_is_a_field_with_cached_entries`。
+真 Word 2016 读回带缓存的版本（`tools/check_toc.ps1 samples/written-toc-pages.doc`）：
+
+```text
+fields=7 hyperlinks=3 paragraphs=9
+field 1 type=13 code=[ TOC \o "1-3" \h ] result=[Chapter one\t1|A sub-section\t1|Chapter two\t2]
+field 2 type=88 code=[ HYPERLINK \l "_Toc90000001" ] result=[Chapter one\t1]
+field 3 type=37 code=[ PAGEREF _Toc90000001 \h ] result=[1]
+```
+
+单测：`write::tests::a_table_of_contents_is_a_field_with_cached_entries`、
+`write::tests::a_table_of_contents_keeps_its_cached_entries`。
 
 ### 14.31 字符底纹（`sprmCShd` / `sprmCShd80`）
 

@@ -12,7 +12,10 @@
 //! emits one CHPX page, one PAPX page, a one-style `STSH` and a one-section
 //! `PlcfSed`.
 
-use crate::fmt::{Border, CharProps, ParaProps, Shading, TabStop, TableBorders, colour_ico};
+use crate::fmt::{
+    Border, CharProps, ParaProps, Shading, TabAlignment, TabLeader, TabStop, TableBorders,
+    colour_ico,
+};
 
 /// A single picture, stored in the `Data` stream and referenced from a `CHPX`
 /// through `sprmCPicLocation`.
@@ -237,6 +240,45 @@ fn push_story(
     }
 }
 
+/// The `wdField*` code Word stores for a field, from the first word of its
+/// instruction. Unknown instructions get zero, which Word reports as an empty
+/// field but still shows the cached result for.
+fn field_type_code(instruction: &[char]) -> u8 {
+    let word: String = instruction
+        .iter()
+        .take_while(|ch| !is_field_character(**ch))
+        .take(16)
+        .collect::<String>()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_uppercase();
+    match word.as_str() {
+        "REF" => 3,
+        "IF" => 8,
+        "SEQ" => 12,
+        "TOC" => 13,
+        "NUMPAGES" => 26,
+        "FILENAME" => 29,
+        "DATE" => 31,
+        "TIME" => 32,
+        "PAGE" => 33,
+        "QUOTE" => 35,
+        "PAGEREF" => 37,
+        "PRINT" => 48,
+        "MACROBUTTON" => 51,
+        "AUTONUM" => 54,
+        "AUTONUMLGL" => 55,
+        "AUTONUMOUT" => 56,
+        "SYMBOL" => 57,
+        "INCLUDETEXT" => 79,
+        "DOCPROPERTY" => 85,
+        "HYPERLINK" => 88,
+        "STYLEREF" => 90,
+        _ => 0,
+    }
+}
+
 /// The characters that bracket a field: begin, separator, end.
 fn is_field_character(ch: char) -> bool {
     matches!(ch, '\u{13}' | '\u{14}' | '\u{15}')
@@ -296,6 +338,95 @@ pub fn table_of_contents(entries: &[&str]) -> Vec<Paragraph> {
     paragraphs
 }
 
+/// One cached table-of-contents entry: the text the entry shows, the page
+/// number Word would compute for it, and the bookmark it jumps to.
+#[derive(Clone, Copy, Debug)]
+pub struct TocEntry<'a> {
+    pub text: &'a str,
+    pub page: u32,
+    pub bookmark: Option<&'a str>,
+    /// `0` for a level-one heading, `1` for level two, and so on.
+    pub level: u8,
+}
+
+impl<'a> TocEntry<'a> {
+    pub fn new(text: &'a str, page: u32) -> Self {
+        TocEntry { text, page, bookmark: None, level: 0 }
+    }
+
+    /// Indent the entry one step per level (`240` twips each, like Word).
+    pub fn level(mut self, level: u8) -> Self {
+        self.level = level;
+        self
+    }
+
+    /// The bookmark the entry jumps to; without one the entry points at a
+    /// `_Toc…` name that no bookmark defines, and Word still shows the text.
+    pub fn bookmark(mut self, bookmark: &'a str) -> Self {
+        self.bookmark = Some(bookmark);
+        self
+    }
+}
+
+/// Right-aligned tab stop for a table-of-contents entry: A4 width minus the
+/// default 1800-twip margins.
+const TOC_TAB: i16 = 8306;
+
+/// A table of contents **with its cached entries**, so Word shows the list the
+/// moment the file opens (F9 rebuilds it from the headings).
+///
+/// Each entry is a `HYPERLINK \l` field whose result is the text, a tab, and a
+/// nested `PAGEREF` field carrying the page number — the same nesting Word
+/// writes, which also exercises the nested-field path (`docs/doc.md` §14.14.2).
+pub fn table_of_contents_with(entries: &[TocEntry<'_>]) -> Vec<Paragraph> {
+    // `\o "1-3"` takes heading levels one to three, `\h` makes the entries
+    // hyperlinks.
+    let switch = "TOC \\o \"1-3\" \\h";
+    let mut paragraphs = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let generated;
+        let bookmark = match entry.bookmark {
+            Some(name) => name,
+            None => {
+                generated = format!("_Toc{}", 90_000_001 + index);
+                &generated
+            }
+        };
+        let mut text = String::new();
+        if index == 0 {
+            text.push('\u{13}');
+            text.push(' ');
+            text.push_str(switch);
+            text.push(' ');
+            text.push('\u{14}');
+        }
+        // `{ HYPERLINK \l "bookmark" }text<TAB>{ PAGEREF bookmark \h }page`
+        text.push('\u{13}');
+        text.push_str(&format!(" HYPERLINK \\l \"{bookmark}\" "));
+        text.push('\u{14}');
+        text.push_str(entry.text);
+        text.push('\t');
+        text.push('\u{13}');
+        text.push_str(&format!(" PAGEREF {bookmark} \\h "));
+        text.push('\u{14}');
+        text.push_str(&entry.page.to_string());
+        text.push('\u{15}');
+        text.push('\u{15}');
+        if index + 1 == entries.len() {
+            text.push('\u{15}');
+        }
+        let mut paragraph = Paragraph::text(&text);
+        paragraph.props.tabs =
+            vec![TabStop::new(TOC_TAB, TabAlignment::Right).leader(TabLeader::Dots)];
+        paragraph.props.dxa_left = Some(i16::from(entry.level) * 240);
+        paragraphs.push(paragraph);
+    }
+    if paragraphs.is_empty() {
+        paragraphs.push(Paragraph::text("\u{13} TOC \u{14}\u{15}"));
+    }
+    paragraphs
+}
+
 /// A `HYPERLINK` field: `text` shows as a clickable link to `url` until Word
 /// refreshes it.
 ///
@@ -341,6 +472,13 @@ fn split_special_characters(
             let mut props = props.clone();
             if field {
                 props.spec = Some(true);
+                // Word's own files put `sprmCPicLocation` = 0 on the field
+                // *begin* character only; putting it on the separator makes
+                // Word read the separator as a picture mark and merge the
+                // cached result back into the field code.
+                if char_at(at) == '\u{13}' {
+                    props.pic_location = Some(0);
+                }
             }
             out.push((at, stop.min(end), props));
             at = stop;
@@ -1802,6 +1940,45 @@ impl Builder<'_> {
         (0, 0)
     };
 
+    // ---- PlcffldMom --------------------------------------------------------
+    // Every field character of the main story, one CP each, in order. Word
+    // needs this table to know where a field's result starts: with pair 16
+    // zeroed it keeps the field code and throws the cached result away
+    // (measured on a Word-written PAGE field, `docs/doc.md` §14.14.3).
+    let story: Vec<char> = utf16[..ccp_text as usize * 2]
+        .chunks_exact(2)
+        .map(|unit| {
+            char::from_u32(u32::from(u16::from_le_bytes([unit[0], unit[1]]))).unwrap_or('\0')
+        })
+        .collect();
+    let field_chars: Vec<(u32, char)> = story
+        .iter()
+        .enumerate()
+        .filter(|(_, ch)| is_field_character(**ch))
+        .map(|(index, ch)| (index as u32, *ch))
+        .collect();
+    let (fld_at, fld_len) = if field_chars.is_empty() {
+        (0, 0)
+    } else {
+        let at = table.len() as u32;
+        for (cp, _) in &field_chars {
+            table.extend_from_slice(&cp.to_le_bytes());
+        }
+        table.extend_from_slice(&ccp_text.to_le_bytes());
+        for (cp, ch) in &field_chars {
+            // `fldch` in the low byte. The high byte is the field's type for a
+            // begin mark (`0x21` is `wdFieldPage`), `0xFF` for a separator and
+            // `0x80` for an end; Word reports `wdFieldEmpty` without it.
+            let high = match ch {
+                '\u{13}' => u16::from(field_type_code(&story[*cp as usize + 1..])),
+                '\u{14}' => 0xFF,
+                _ => 0x80,
+            };
+            table.extend_from_slice(&((high << 8) | *ch as u16).to_le_bytes());
+        }
+        (at, table.len() as u32 - at)
+    };
+
     // ---- FIB ---------------------------------------------------------------
     let mut fib = vec![0u8; FIB_LEN];
     fib[0x00..0x02].copy_from_slice(&0xA5ECu16.to_le_bytes()); // wIdent
@@ -1877,6 +2054,10 @@ impl Builder<'_> {
         fib[pair..pair + 4].copy_from_slice(&at.to_le_bytes());
         fib[pair + 4..pair + 8].copy_from_slice(&len.to_le_bytes());
     }
+    // Pair 16 is `fcPlcffldMom`, the field characters of the main story.
+    let fld_pair = 0x9A + 16 * 8;
+    fib[fld_pair..fld_pair + 4].copy_from_slice(&fld_at.to_le_bytes());
+    fib[fld_pair + 4..fld_pair + 8].copy_from_slice(&fld_len.to_le_bytes());
     // Pair 36 is `fcGrpXstAtnOwners`, the comment author names.
     let owners_pair = 0x9A + 36 * 8;
     fib[owners_pair..owners_pair + 4].copy_from_slice(&owners_at.to_le_bytes());
@@ -3409,6 +3590,53 @@ mod tests {
         // part of its instruction, not of the result Word displays.
         assert_eq!(fields[2].result, "yes");
         assert_eq!(fields[3].result, "7");
+    }
+
+    #[test]
+    fn every_field_character_is_listed_in_plcffldmom() {
+        // Word keeps the field code but drops the cached result unless the
+        // FIB pair 16 table lists every field character: the begin mark with
+        // its `wdField*` type, the separator as 0xFF and the end as 0x80.
+        let paragraphs = [
+            Paragraph::text(page_field("7")),
+            Paragraph::text(hyperlink("https://example.com/x", "the site")),
+        ];
+        let bytes = write_document(&paragraphs);
+        let cfb = office_cfb::Cfb::parse(bytes).unwrap();
+        let wd = cfb.stream("WordDocument").unwrap();
+        let u32_at = |i: usize| u32::from_le_bytes([wd[i], wd[i + 1], wd[i + 2], wd[i + 3]]);
+        let at = 0x9A + 16 * 8;
+        let (fc, lcb) = (u32_at(at) as usize, u32_at(at + 4) as usize);
+        assert!(lcb > 0, "pair 16 is empty");
+        let table =
+            cfb.stream(if wd[0x0B] & 0x02 != 0 { "1Table" } else { "0Table" }).unwrap();
+        let plc = &table[fc..fc + lcb];
+        let n = (lcb - 4) / 6;
+        let entries: Vec<u16> = (0..n)
+            .map(|i| {
+                let o = (n + 1) * 4 + i * 2;
+                u16::from_le_bytes([plc[o], plc[o + 1]])
+            })
+            .collect();
+        assert_eq!(entries, [0x2113, 0xFF14, 0x8015, 0x5813, 0xFF14, 0x8015]);
+    }
+
+    #[test]
+    fn a_table_of_contents_keeps_its_cached_entries() {
+        let entries = table_of_contents_with(&[
+            TocEntry::new("Chapter one", 1),
+            TocEntry::new("Chapter two", 2),
+        ]);
+        let paragraphs: Vec<Paragraph> =
+            entries.iter().map(|p| Paragraph::text(p.runs[0].text.clone())).collect();
+        let doc = crate::parse(&write_document(&paragraphs)).unwrap();
+        let fields = doc.fields();
+        assert!(fields[0].code.starts_with("TOC "), "{:?}", fields[0].code);
+        // One paragraph per entry, so the cached result runs them together
+        // with the paragraph marks Word shows between them.
+        assert_eq!(fields[0].result, "Chapter one\t1\rChapter two\t2");
+        assert!(fields[1].code.contains("_Toc90000001"), "{:?}", fields[1].code);
+        assert_eq!(fields[1].result, "Chapter one	1");
     }
 
     #[test]

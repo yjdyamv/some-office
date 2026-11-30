@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 315 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 328 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -162,7 +162,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 脚注尾注 | ✅ .doc 读：`Doc::footnote_slots` / `footnote_text_slots` / `endnote_slots` / `endnote_text_slots`（`PlcffndRef`/`PlcffndTxt`，尾注在 FIB 第 46/47 对的 `PlcfendRef`/`PlcfendTxt`）；写：`write_document_with_footnotes` + `Documents::notes` / `.endnotes`（`FOOTNOTE_MARK` 即 `U+0002`，`ENDNOTE_MARK` 即 `U+0005`，落笔时改写成 `U+0002`），脚注可自定义标记（`Documents::note_marks`，读侧 `Doc::footnote_marks()`），真 Word 读回验证（doc.md §14.8、§14.8.1、§14.9） |
 | 列表 | ✅ .doc 读：`Doc::lists` / `Doc::list_overrides`，`paragraphs_rich()` 每段的 `fmt::Paragraph::list`（`ListKind`/`level`/模板/起始号）；写：`Documents::lists(&[ListSpec])` + 段落的 `ParaProps { ilfo, ilvl }`（`PlfLst`/`PlfLfo`），真 Word 读回验证（doc.md §14.15） |
 | 超链接 | ✅ .doc 读：`Doc::hyperlinks()`（`HYPERLINK` 域）；写：`hyperlink(url, text)`，Word 打开即成可点链接（doc.md §14.14）；.xls 见 `Sheet::hyperlinks` / `SheetData::with_links` |
-| `.doc` 域 | ✅ 读：`Doc::fields()` 列全部域（指令 + 缓存结果，含嵌套 `IF { PAGE }`、`TOC`、`SEQ`），`officedump fields`（doc.md §14.14.1）；写：`field(code, cached)` 手写任意域 |
+| `.doc` 域 | ✅ 读：`Doc::fields()` 列全部域（指令 + 缓存结果，含嵌套 `IF { PAGE }`、`TOC`、`SEQ`），`officedump fields`（doc.md §14.14.1）；写：`field(code, cached)` 手写任意域，缓存结果靠 FIB 第 16 对 `PlcffldMom` 才显示（doc.md §14.14.2） |
 | 文档属性 | ✅ 三种格式共用 `office-oleps`：写 `Documents::summary(Summary)` / `.doc_summary(DocSummary)`、`write_workbook_with`、`write_presentation_with`，读 `Doc::summary` / `Workbook::summary` / `Presentation::summary`（`SummaryInformation` / `DocumentSummaryInformation` 两条流：标题、作者、关键字、模板、修订号、公司、经理、时间、页数/字数；真 Word / Excel / PowerPoint 另存后全部保留，doc.md §14.17、xls.md §28、ppt.md §9.27） |
 | 批注 | ✅ .doc 读：`Doc::comments`（`DocComment { anchor, initials, text }`，`PlcfandRef`/`PlcfandTxt` + `ATRDPre10` + `GrpXstAtnOwners`）；写：`Documents::comments(&[CommentSpec])`，正文用 `COMMENT_MARK`（`U+0006`）标锚点，真 Word 读回验证（doc.md §14.16）；.xls 见 `Sheet::comments`（只读） |
 | 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对），文本样式按 `TextMasterStyleAtom` instance 2 继承；写：`SlideSpec::with_notes` 生成 `Notes` 页，形状不带 run 属性，字号/颜色/对齐全部继承母版，真 PowerPoint 读回验证（ppt.md §9.25、§9.25.1） |
@@ -174,7 +174,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 字体 | ✅ 读：`Workbook::fonts` / `palette` / `font(xf)`；写：`XfSpec` 绑数字格式与字体，真 Excel 读回验证（xls.md §18） |
 | .xls 边框与对齐 | ✅ 读：`Xf` 的 `align`/`valign`/`wrap`/`indent`/`border`；写：`BoxBorder` + `BorderStyle`，真 Excel 读回验证（xls.md §19） |
 | .xls 单元格填充 | ✅ 读：`Xf::fill`（`Pattern` + 前景/背景色，含内建 56 色调色板）；写：`Fill::solid` / 图案填充，真 Excel 读回验证（xls.md §20） |
-| 目录 | ✅ .doc：`table_of_contents(&[&str])` 生成跨段落的 `TOC` 域（`\o "1-3" \h`），Word 打开后 `Fields.Update()` 即按大纲级别填入条目与页码（doc.md §14.30） |
+| 目录 | ✅ .doc：`table_of_contents(&[&str])` 生成跨段落的 `TOC` 域（`\o "1-3" \h`），Word 打开后 `Fields.Update()` 即按大纲级别填入条目与页码；`table_of_contents_with(&[TocEntry])` 直接写好缓存条目（每条 `HYPERLINK \l` + 嵌套 `PAGEREF`，右对齐点线制表位），真 Word 打开即显示（doc.md §14.30） |
 | 书签 | ✅ `.doc` 读：`Doc::bookmarks`（`Bookmark { name, start, end }`，`SttbfBkmk`/`PlcfBkf`/`PlcfBkl` 三个 FIB 对）；写：`Documents::bookmarks(&[BookmarkSpec])`，位置用「段落下标 + 段内字符下标」，不往正文加字符，真 Word 读回验证；文档内跳转用 `hyperlink_to(bookmark, text)`（doc.md §14.18、§14.18.1） |
 | 样式 | ✅ `.doc` 读：`Doc::styles`（`StyleDef { name, para, char }`，下标即 `istd`）；写：`Documents::styles(&[StyleSpec])`（段落样式 `StyleSpec::new`、字符样式 `StyleSpec::character`，run 用 `CharProps::style_id` 加入），调用方样式从 `istd` 15 起，前 15 槽写 Word 的内建样式，真 Word 读回样式名与属性（doc.md §14.19） |
 | .xls 批注与超链接 | ✅ 读：`Sheet::comments`（作者 + 正文，正文在 `OBJ`/`TXO` 里）与 `Sheet::hyperlinks`；写：`SheetData::with_comments(&[CommentSpec])`（`NOTE`/`OBJ`/`TXO` + Escher 批注框，xls.md §32）与 `SheetData::with_links`（`HLINK`），真 Excel 读回验证（xls.md §21、§32） |

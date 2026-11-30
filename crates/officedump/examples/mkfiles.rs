@@ -511,6 +511,35 @@ fn main() {
         println!("samples/written-toc.doc ({} bytes)", doc.len());
     }
 
+    // A table of contents that already carries its entries: the field's result
+    // is the list, each line a `HYPERLINK \l` whose page number is a nested
+    // `PAGEREF` (docs/doc.md §14.14.2).
+    {
+        use office_doc::fmt::{CharProps, ParaProps};
+        use office_doc::write::{
+            Paragraph, Run, TocEntry, table_of_contents_with, write_document,
+        };
+        let heading = |text: &str| Paragraph {
+            runs: vec![Run { text: text.into(), props: CharProps::default(), picture: None }],
+            props: ParaProps { style_id: Some(1), ..ParaProps::default() },
+            mark: '\r',
+        };
+        let mut body = table_of_contents_with(&[
+            TocEntry::new("Chapter one", 1),
+            TocEntry::new("A sub-section", 1).level(1),
+            TocEntry::new("Chapter two", 2),
+        ]);
+        body.push(heading("Chapter one"));
+        body.push(Paragraph::text("first chapter body"));
+        body.push(heading("A sub-section"));
+        body.push(Paragraph::text("the sub-section body"));
+        body.push(heading("Chapter two"));
+        body.push(Paragraph::text("second chapter body"));
+        let doc = write_document(&body);
+        std::fs::write("samples/written-toc-pages.doc", &doc).unwrap();
+        println!("samples/written-toc-pages.doc ({} bytes)", doc.len());
+    }
+
     // Three columns of unequal width.
     {
         use office_doc::write::{Documents, Paragraph, write_document_with_footnotes};
