@@ -962,7 +962,24 @@ fn main() {
             )
             .with_auto_shape(
                 AutoShapeSpec::new(AutoShape::Oval, 150, 90).at(300, 140).colour(0x0000_FF00),
-            )];
+            ),
+        SlideSpec::new("More shapes")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::RoundedRectangle, 140, 90)
+                    .at(40, 160)
+                    .colour(0x00FF_0000),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Triangle, 140, 90)
+                    .at(210, 160)
+                    .colour(0x0000_FF00),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Arrow, 140, 90)
+                    .at(380, 160)
+                    .colour(0x0000_00FF),
+            )
+        ];
         let bytes = write_presentation(&slides).unwrap();
         std::fs::write("samples/written-shapes.ppt", &bytes).unwrap();
         println!("samples/written-shapes.ppt ({} bytes)", bytes.len());

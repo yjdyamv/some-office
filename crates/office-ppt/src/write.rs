@@ -1010,7 +1010,7 @@ pub fn picture_shape(spid: u32, pib: u32, width: i32, height: i32) -> Vec<u8> {
     shape
 }
 
-/// The two auto shapes this crate draws: a filled rectangle and an ellipse.
+/// The auto shapes this crate draws.
 ///
 /// The geometry is **not** a property: PowerPoint keeps it in the `F122`
 /// "shape xml" blob (a zipped DrawingML part), so each preset needs its own
@@ -1019,13 +1019,30 @@ pub fn picture_shape(spid: u32, pib: u32, width: i32, height: i32) -> Vec<u8> {
 pub enum AutoShape {
     Rectangle,
     Oval,
+    RoundedRectangle,
+    Triangle,
+    Arrow,
 }
 
 impl AutoShape {
+    /// The `msoAutoShapeType` PowerPoint reports for the preset.
+    pub fn preset(self) -> u32 {
+        match self {
+            AutoShape::Rectangle => 1,
+            AutoShape::Oval => 9,
+            AutoShape::RoundedRectangle => 5,
+            AutoShape::Triangle => 7,
+            AutoShape::Arrow => 33,
+        }
+    }
+
     fn template(self) -> &'static [u8] {
         match self {
             AutoShape::Rectangle => RECTANGLE_SHAPE_TEMPLATE,
             AutoShape::Oval => OVAL_SHAPE_TEMPLATE,
+            AutoShape::RoundedRectangle => ROUNDED_RECTANGLE_SHAPE_TEMPLATE,
+            AutoShape::Triangle => TRIANGLE_SHAPE_TEMPLATE,
+            AutoShape::Arrow => ARROW_SHAPE_TEMPLATE,
         }
     }
 }
@@ -1034,8 +1051,15 @@ impl AutoShape {
 const RECTANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/rectangle-shape.bin");
 /// `OfficeArtSpContainer` of an ellipse, same source.
 const OVAL_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/oval-shape.bin");
+/// `OfficeArtSpContainer` of a rounded rectangle (`msoShapeRoundedRectangle`).
+const ROUNDED_RECTANGLE_SHAPE_TEMPLATE: &[u8] =
+    include_bytes!("../templates/rounded-rectangle-shape.bin");
+/// `OfficeArtSpContainer` of an isosceles triangle (`msoShapeIsoscelesTriangle`).
+const TRIANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/triangle-shape.bin");
+/// `OfficeArtSpContainer` of a right arrow (`msoShapeRightArrow`).
+const ARROW_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/arrow-shape.bin");
 
-/// An auto shape on a slide: a rectangle or an ellipse.
+/// An auto shape on a slide: a preset geometry, its size, position and fill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoShapeSpec {
     pub kind: AutoShape,
@@ -1067,8 +1091,8 @@ impl AutoShapeSpec {
     }
 }
 
-/// An auto shape: a filled rectangle or ellipse `width` x `height` points,
-/// drawn at the top-left of the template's anchor (docs/ppt.md §9.28).
+/// An auto shape: a filled preset `width` x `height` points, drawn at the
+/// top-left of the template's anchor (docs/ppt.md §9.28).
 ///
 /// The template carries the whole `SpContainer` — `FSP`, the `FOPT` property
 /// table (fill, line, geometry), the `ClientAnchor`, the client data and a
@@ -1093,21 +1117,23 @@ pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
             // The `Sp` record: the shape id, then 4 bytes of flags.
             0xF00A => shape[pos + 8..pos + 12].copy_from_slice(&spid.to_le_bytes()),
             // The property table is a run of `(pid, value)` pairs of 6 bytes;
-            // `0x0181` is the fill foreground colour.
+            // `0x0181` is the fill foreground colour. (The star's table also
+            // carries complex values whose payload sits after the pairs, but
+            // its `0x0181` comes before them, so a fixed 6-byte stride reaches
+            // every preset's colour — see docs/ppt.md §9.28.)
             0xF00B => {
-                let body = pos + 8;
-                for i in 0..inst as usize {
-                    let at = body + i * 6;
-                    if at + 6 > shape.len() {
-                        break;
-                    }
+                let mut at = pos + 8;
+                let stop = (pos + 8 + len).min(shape.len());
+                while at + 6 <= stop {
                     let pid = u16::from_le_bytes([shape[at], shape[at + 1]]);
                     if pid == 0x0181 {
                         if let Some(colour) = colour {
                             shape[at + 2..at + 6].copy_from_slice(&colour.to_le_bytes());
                         }
                     }
+                    at += 6;
                 }
+                let _ = inst;
             }
             // `ClientAnchor` is 8 bytes of 1/8 pt: top, left, right, bottom.
             0xF010 => {
@@ -2070,7 +2096,7 @@ mod tests {
             for child in crate::records(data, start, end) {
                 if child.kind == ESCHER_SP_CONTAINER {
                     let mut ty = 0u16;
-                    let mut anchor = (0i64, 0i64, 0i64, 0i64);
+                    let mut anchor = None;
                     let mut fill = None;
                     for inner in crate::records(data, child.offset + 8, child.offset + 8 + child.len)
                     {
@@ -2083,7 +2109,7 @@ mod tests {
                                     let left = i16::from_le_bytes([p[2], p[3]]) as i64;
                                     let right = i16::from_le_bytes([p[4], p[5]]) as i64;
                                     let bottom = i16::from_le_bytes([p[6], p[7]]) as i64;
-                                    anchor = (left, top, right - left, bottom - top);
+                                    anchor = Some((left, top, right - left, bottom - top));
                                 }
                             }
                             ESCHER_FOPT => {
@@ -2100,8 +2126,8 @@ mod tests {
                             _ => {}
                         }
                     }
-                    if ty == 1 || ty == 3 {
-                        out.push((ty, anchor.0, anchor.1, anchor.2, anchor.3, fill));
+                    if let Some((left, top, width, height)) = anchor {
+                        out.push((ty, left, top, width, height, fill));
                     }
                 }
                 if child.is_container() {
@@ -2117,6 +2143,46 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Every preset has its own `SpContainer`: the geometry lives in the `F122`
+    /// blob, which only the star keeps, so the others are 200-odd bytes each.
+    #[test]
+    fn every_preset_has_its_own_template() {
+        let presets = [
+            (AutoShape::Rectangle, 1u16),
+            (AutoShape::RoundedRectangle, 2),
+            (AutoShape::Oval, 3),
+            (AutoShape::Triangle, 5),
+            (AutoShape::Arrow, 13),
+        ];
+        let mut slide = SlideSpec::new("PRESETS");
+        for (i, (kind, _)) in presets.iter().enumerate() {
+            let spec = AutoShapeSpec::new(*kind, 100, 60)
+                .at(20 + 110 * i as i32, 150)
+                .colour(0x0000_00FF);
+            slide = slide.with_auto_shape(spec);
+        }
+        let bytes = write_presentation(&[slide]).unwrap();
+        let cfb = office_cfb::Cfb::parse(bytes).unwrap();
+        let doc = cfb.stream("PowerPoint Document").unwrap().to_vec();
+        let shapes = auto_shapes_in(&doc);
+        for (i, (kind, ty)) in presets.iter().enumerate() {
+            let want = (
+                *ty,
+                (20 + 110 * i as i32) as i64 * 8,
+                150 * 8,
+                100 * 8,
+                60 * 8,
+                Some(0x0000_00FF),
+            );
+            assert!(shapes.contains(&want), "{kind:?} missing: {shapes:?}");
+        }
+        // The reported `msoAutoShapeType` is what PowerPoint shows in the UI.
+        assert_eq!(
+            presets.iter().map(|(k, _)| k.preset()).collect::<Vec<_>>(),
+            vec![1, 5, 9, 7, 33]
+        );
     }
 
     #[test]

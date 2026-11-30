@@ -1791,7 +1791,7 @@ $ cargo run -q -p officedump --example meta -- samples/written-ppt-metadata.resa
 `slides=1` 是我们自己写的值，PowerPoint 原样保留；`paras=2` 与 `revision="1"` 是它按
 自己的统计重算的。
 
-## 9.28 自动形状（矩形与椭圆）
+## 9.28 自动形状（矩形、椭圆、圆角矩形、三角形、箭头）
 
 形状容器怎么拼，§9.21 已经给出（`FOPT` 102 字节、`ClientAnchor`、`ClientData`）；
 自动形状在此基础上多两件事：**几何图形不在属性表里**，以及**填充色是 `FOPT`
@@ -1816,22 +1816,37 @@ F004 spid=0x3405 type=3 flags=0xa00  parts=F00A F00B F122 F010 F00D
 `drs/shapexml.xml`（DrawingML 的 `<a:prstGeom prst="rect"/>` / `"ellipse"`）。
 `F122` 头部 `ff 01 00 00 40 00 a9 c3 | size u32` 之后才是 `PK`。
 
-于是两份模板：`crates/office-ppt/templates/rectangle-shape.bin`（218 B）与
-`oval-shape.bin`（224 B），各是一个完整 `F004` 记录，写法与
-`picture-shape.bin` 一致（§9.5）。
+于是每种预设一份模板，各是一个完整 `F004` 记录，写法与 `picture-shape.bin`
+一致（§9.5）：
 
-**`F122` 可以省**：把这条记录剪掉、把 `F004` 的长度改成
-`218 - (2107 + 8)` 之后，PowerPoint 2016 仍能打开，并且照样把形状认成
-`AutoShapeType = 1 / 9`（因为几何在 `F122` 里，PowerPoint 打开时会按 `FSP` 的
-`recInstance` 重建）。省掉后文件小 2 KB/形状，也免了往 ZIP 里塞 XML；本项目就是这么做的
-（模板里没有 `F122`）。
+```text
+crates/office-ppt/templates/rectangle-shape.bin          218 B   msoShapeRectangle
+crates/office-ppt/templates/oval-shape.bin               224 B   msoShapeOval
+crates/office-ppt/templates/rounded-rectangle-shape.bin  230 B   msoShapeRoundedRectangle
+crates/office-ppt/templates/triangle-shape.bin           226 B   msoShapeIsoscelesTriangle
+crates/office-ppt/templates/arrow-shape.bin              226 B   msoShapeRightArrow
+```
+
+（`msoShape5pointStar` 也能画，但它**不能**省 `F122`：省掉之后 PowerPoint 读回
+`Type = 5`（freeform，几何全丢）。留着 `F122` 又没法改填充色——ZIP 里的
+`<a:srgbClr>` 与属性表里的 `0x0181` 必须一致，只改后者 PowerPoint 会退回
+freeform。所以本 crate 不提供星形。）
+
+**`F122` 可以省**：把这条记录剪掉、把 `F004` 的长度改对之后，PowerPoint 2016
+仍能打开，并且照样把形状认成 `AutoShapeType = 1 / 9 / 5 / 7 / 33`（因为几何在
+`F122` 里，PowerPoint 打开时会按 `FSP` 的 `recInstance` 重建）。省掉后文件小 2 KB/形状，
+也免了往 ZIP 里塞 XML；本项目就是这么做的（模板里没有 `F122`）。星形是唯一的例外，
+见上。
 
 ```rust
 use office_ppt::write::{AutoShape, AutoShapeSpec, SlideSpec};
 
 let slide = SlideSpec::new("Shapes")
     .with_auto_shape(AutoShapeSpec::new(AutoShape::Rectangle, 200, 90).at(60, 140).colour(0x00FF_0000))
-    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 150, 90).at(300, 140).colour(0x0000_FF00));
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 150, 90).at(300, 140).colour(0x0000_FF00))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::RoundedRectangle, 140, 90).at(40, 300))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Triangle, 140, 90).at(210, 300))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Arrow, 140, 90).at(380, 300));
 ```
 
 `colour` 是 `0x00BBGGRR`（PowerPoint 的 `RGB`），写进 `FOPT` 的 `0x0181`；不给就
@@ -1841,14 +1856,21 @@ let slide = SlideSpec::new("Shapes")
 真 PowerPoint 2016 读回 `samples/written-shapes.ppt`（`tools/check_shapes.ps1`）：
 
 ```text
-slides: 1
+slides: 2
 slide 1: shapes=3
   [矩形 3] type=1 auto=1 l=60   t=140 w=200 h=90 fill=16711680 filltype=1
   [椭圆 4] type=1 auto=9 l=300  t=140 w=150 h=90 fill=65280    filltype=1
+slide 2: shapes=4
+  [rounded]  type=1 auto=5  l=40  t=160 w=140 h=90 fill=16711680 filltype=1
+  [triangle] type=1 auto=7  l=210 t=160 w=140 h=90 fill=65280    filltype=1
+  [arrow]    type=1 auto=33 l=380 t=160 w=140 h=90 fill=255      filltype=1
 ```
 
-`auto=1` / `auto=9` 是 `msoShapeRectangle` / `msoShapeOval`，位置尺寸颜色全对；
+`auto=` 是 `msoShapeRectangle`(1) / `msoShapeOval`(9) / `msoShapeRoundedRectangle`(5) /
+`msoShapeIsoscelesTriangle`(7) / `msoShapeRightArrow`(33)，位置尺寸颜色全对；
 `fill=16711680` 是 `RGB(255,0,0)` 的十进制。
 
-单测 `write::tests::auto_shapes_land_on_the_slide`（直接走查 Escher，断言
-`FSP` 类型、锚点四个边界与 `0x0181` 的填充值）。
+单测 `write::tests::auto_shapes_land_on_the_slide`（走查 Escher，断言 `FSP` 类型、
+锚点四个边界与 `0x0181` 的填充值）与
+`write::tests::every_preset_has_its_own_template`（五种预设各一个，断言
+`AutoShape::preset()` 依次是 `1 / 5 / 9 / 7 / 33`）。
