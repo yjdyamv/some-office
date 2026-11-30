@@ -1097,6 +1097,22 @@ line two").author("amy"),
         println!("samples/written-chart.xls ({} bytes)", xls.len());
     }
 
+    // A worksheet with pictures: the image itself goes into the workbook's
+    // drawing group, the sheet keeps a frame over a range of cells.
+    if let Ok(png) = std::fs::read("samples/pixel.png") {
+        let cells = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("a picture below".to_string()),
+        }];
+        let pictures = [office_xls::write::PictureSpec::new(&png, (2, 1), (3, 2))];
+        let sheet = office_xls::write::SheetData::new("Picture", &cells).with_pictures(&pictures);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-picture.xls", &xls).unwrap();
+        println!("samples/written-picture.xls ({} bytes)", xls.len());
+    }
+
     // Several sheets in one workbook, each with its own cells, formats and
     // furniture (docs/xls.md §17).
     let first = [

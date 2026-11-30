@@ -51,6 +51,7 @@ dependencies = [
 name = "office-xls"
 version = "0.1.0"
 dependencies = [
+ "office-blip",
  "office-cfb",
  "office-crypto",
  "office-enc",

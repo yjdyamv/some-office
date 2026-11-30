@@ -35,6 +35,7 @@ pub mod write;
 pub use write::{write_minimal, write_with_formats};
 pub mod formula;
 pub mod numfmt;
+pub mod picture;
 
 pub use formula::Ctx as FormulaCtx;
 

@@ -15,3 +15,4 @@ office-oleps = { path = "../office-oleps" }
 office-cfb = { path = "../office-cfb" }
 office-enc = { path = "../office-enc" }
 office-crypto = { path = "../office-crypto" }
+office-blip = { path = "../office-blip" }

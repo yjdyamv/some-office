@@ -2435,3 +2435,100 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 
 单测：`chart::tests::value_axis_reads_the_five_numbers_and_their_automatic_bits`、
 `write::style_tests::a_chart_can_pin_its_value_axis`。
+
+## 34. 图片：图在绘图组里，表上只有框
+
+`.xls` 的图片和 `.ppt` 不一样，**没有自己的流**：图像字节存在 `Workbook` 流的
+`MSODRAWINGGROUP`（`0x00EB`）里，工作表那半边只有「框」。一个带一张 16×16
+PNG 的工作簿，Excel 2016 自己写出来是这样：
+
+```
+Workbook 流
+  0x00EB MSODRAWINGGROUP len=715
+    F000                        (DggContainer)
+      F006                      (DggInfo: 24 字节计数器)
+      F001 inst=1               (BStoreContainer: 一个 BLIP 一 条)
+        F007 inst=6             (FBSE: 36 字节头 + F01E)
+          F01E inst=0x6E0       (BLIP: UID16 + 0xFF + 548 字节 PNG)
+      F00B inst=3               (DggInfo 的属性)
+      F11E inst=4               (形状 id 映射)
+  0x00EC MSODRAWING len=204     (工作表的绘图)
+    F002                        (DgContainer)
+      F008 = [02 00 00 00 | 01 04 00 00]   (shapes=2, spidMax=0x401)
+      F003                      (SpgrContainer)
+        F004                    (组形状: F009 + F00A spid=0x400)
+        F004                    (图片: F00A inst=75 + F00B + F010 + F011)
+  0x005D OBJ len=38             (ot=8「图片」)
+```
+
+### 34.1 `F007` 的 36 字节头
+
+```
+btWin32 btMacOS | rgbUid[16] | tag u16 | size u32 | cRef u32 | foDelay u32 | 4 字节 0
+```
+
+`btWin32`/`btMacOS` 同时是 `F007` 的 instance（PNG 6、JPEG 5、BMP 7）；
+`tag` 恒 `0xFF 0x00`；`size` 是**整条 BLIP 记录**的长度（`8 + 17 + 图像`），
+不是图像本身的长度；`cRef` 是引用它的框的个数。
+
+BLIP 记录（`F01E` PNG / `F01D` JPEG / `F01F` BMP）的 body 又是
+`rgbUid[16] + 0xFF + 图像字节`——**同一个 UID 写两遍**（头里一次、BLIP 里
+一次），少一次 Excel 就报「文件有问题」。
+
+### 34.2 图片框的判据
+
+| 记录 | 内容 |
+|---|---|
+| `F00A` inst=**75** | `spid` + flags `0x0A00`（`msoPicture`） |
+| `F00B` | 属性表，含 `pib`（opid `0x4104` = `fBid|0x0104`），值是图在 `F001` 里的**1 基序号** |
+| `F010` | 九个 `u16`：`flags(2) \| colL dxL \| rowT dyT \| colR dxR \| rowB dyB` |
+| `F011` | 长度 0，工作表自己的形状才有（图表框没有） |
+
+`F00B` 的属性表**不是定长对**：opid 的 `0x8000` 位（`FCOMPLEX`）置位时值占
+6 字节（长度 + 保留），否则 4 字节；按 4 步进会错位，`pib` 读成 0。
+
+### 34.3 一张工作表只有一个 `DgContainer`
+
+批注框、图片框、图表框**必须共用一个 `F002`**：`F008` 的 `shapes` 数是全部
+形状加一（组形状），`F003` 声明的长度覆盖所有框，第一条 `MSODRAWING` 只带组
+形状和第一个框，其余每个框各占一条 `MSODRAWING`。给图片单开一个 `F002` 时
+Excel 报 `0x800706BE`（远程过程调用失败）——实测过，两种混排（图片+批注、
+图片+图表）都是这个原因。
+
+对象 id（`OBJ` 的 `body[6..8]`）在整张表内必须唯一：批注从 1 开始，图片接着
+排，图表再接着。
+
+### 34.4 用法
+
+```rust
+let png = std::fs::read("samples/pixel.png")?;
+let pictures = [office_xls::write::PictureSpec::new(&png, (2, 1), (3, 2))];
+let sheet = SheetData::new("Picture", &cells).with_pictures(&pictures);
+```
+
+`at` 是框左上角所在的 `(行, 列)`（0 基），`span` 是跨多少列、多少行。
+`span = (0, 0)` 就是「钉在一个格子里」。
+
+读侧 `office_xls::picture::pictures(&stream)` 按**框**返回 `Picture`：同一张图
+被两个框引用时出两条，没被任何框引用的图排在末尾（`at`/`to` 为 `None`）；
+`at`/`to` 是 `(行, 列)`，`to` 是右下角**所在**的格子（含端点）。
+
+`officedump media` 把 `.xls` 的图片抽出来存成 `image1.png` 这样的文件。
+
+### 34.5 真 Excel 读回
+
+`samples/written-picture.xls`（`tools/check_picture.ps1`）：
+
+```
+app path: C:\Program Files\Microsoft Office\Root\Office16
+shapes=1 comments=0
+shape 图片 2 type=13 tl=$B$3 br=$E$5
+```
+
+`type=13` 是 `msoPicture`；`$B$3`..`$E$5` 正是 `at=(2,1)`、`span=(3,2)`。
+`officedump media` 抽回来的 PNG 与 `samples/pixel.png` 逐字节相同。
+
+单测：`write::style_tests::a_picture_round_trips_through_the_drawing_group`、
+`two_pictures_get_two_frames_and_two_objects`、
+`a_picture_and_a_chart_share_one_container`、
+`a_picture_next_to_a_comment_keeps_both`。

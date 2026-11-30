@@ -610,6 +610,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         conditional: &[],
         comments: &[],
         charts: &[],
+        pictures: &[],
     }])
 }
 
@@ -995,6 +996,8 @@ pub struct SheetData<'a> {
     pub comments: &'a [CommentSpec<'a>],
     /// Embedded charts (`docs/xls.md` §33).
     pub charts: &'a [ChartSpec<'a>],
+    /// Embedded pictures (`docs/xls.md` §34).
+    pub pictures: &'a [PictureSpec<'a>],
 }
 
 impl<'a> SheetData<'a> {
@@ -1015,6 +1018,7 @@ impl<'a> SheetData<'a> {
             conditional: &[],
             comments: &[],
             charts: &[],
+            pictures: &[],
         }
     }
 
@@ -1063,6 +1067,14 @@ impl<'a> SheetData<'a> {
     /// the chart and the cells stay in step.
     pub fn with_charts(mut self, charts: &'a [ChartSpec<'a>]) -> Self {
         self.charts = charts;
+        self
+    }
+
+    /// Float pictures over this sheet. Each one carries the image file itself;
+    /// Excel stores it in the workbook's drawing group and points at it from a
+    /// frame on the sheet.
+    pub fn with_pictures(mut self, pictures: &'a [PictureSpec<'a>]) -> Self {
+        self.pictures = pictures;
         self
     }
 
@@ -1291,10 +1303,16 @@ pub fn write_workbook_with<'a>(
     // group just before the string table, so we do too.
     // Every comment box and every chart frame lives in one workbook-wide
     // drawing, so there is one group for both.
-    let shape_count: usize =
-        sheets.iter().map(|s| s.comments.len() + s.charts.len()).sum();
+    let shape_count: usize = sheets
+        .iter()
+        .map(|s| s.comments.len() + s.charts.len() + s.pictures.len())
+        .sum();
     if shape_count > 0 {
-        write_drawing_group(&mut head, shape_count);
+        let images: Vec<&[u8]> = sheets
+            .iter()
+            .flat_map(|s| s.pictures.iter().map(|p| p.data))
+            .collect();
+        write_drawing_group(&mut head, shape_count, &images);
     }
     if !texts.is_empty() {
         rec(&mut head, REC_SST, &sst);
@@ -1614,13 +1632,14 @@ fn sheet_substream<'a>(
     }
     // Comments come after the cells, with one `OBJ`/`TXO` pair and one
     // `NOTE` per note (`docs/xls.md` §32).
-    if !sheet.comments.is_empty() {
-        write_comments(&mut out, sheet.comments);
-    }
-    // A chart sits in its own substream; what the sheet holds is the frame and
-    // the `Obj` that names it (`docs/xls.md` §33).
-    if !sheet.charts.is_empty() {
-        write_charts(&mut out, sheet.charts);
+    if !sheet.comments.is_empty() || !sheet.pictures.is_empty() || !sheet.charts.is_empty() {
+        // Comment boxes, picture frames and chart frames all live in the
+        // sheet's one drawing (`docs/xls.md` §32, §33, §34).
+        if let Some(tail) =
+            write_sheet_shapes(&mut out, sheet.comments, sheet.pictures, sheet.charts)
+        {
+            out.extend_from_slice(&tail);
+        }
     }
     // A sheet that carries a chart has no `WINDOW2` and no `EOF` of its own:
     // the chart's substream follows the `Obj` directly and its own `EOF` closes
@@ -2102,12 +2121,6 @@ fn comment_note(spec: &CommentSpec<'_>, id: u16) -> Vec<u8> {
 /// body.
 /// A record whose declared length is not `body.len()` — Excel sizes a
 /// container by every frame it holds, even the ones written later.
-fn escher_with_len(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, len: u32) {
-    out.extend_from_slice(&(((inst & 0x0FFF) << 4) | u16::from(ver & 0x0F)).to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&len.to_le_bytes());
-}
-
 fn escher(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, body: &[u8]) {
     out.extend_from_slice(&(((inst & 0x0FFF) << 4) | u16::from(ver & 0x0F)).to_le_bytes());
     out.extend_from_slice(&kind.to_le_bytes());
@@ -2170,34 +2183,9 @@ fn comment_textbox() -> Vec<u8> {
 /// short: that record follows the box's `OBJ`. Readers stitch the drawing back
 /// together from every `MSODRAWING` they meet, so the chunks have to interleave
 /// with the objects exactly as Excel writes them.
-fn comment_drawing(comments: &[CommentSpec<'_>]) -> Vec<Vec<u8>> {
-    let mut boxes = Vec::new();
-    for (i, spec) in comments.iter().enumerate() {
-        boxes.push(comment_box(0x401 + i as u32, spec.row, spec.col));
-    }
-    let mut fdg = Vec::new();
-    fdg.extend_from_slice(&(boxes.len() as u32 + 1).to_le_bytes());
-    fdg.extend_from_slice(&(0x400 + boxes.len() as u32).to_le_bytes());
-    let mut f008 = Vec::new();
-    escher(&mut f008, 0xF008, 0, 1, &fdg);
-    let root = comment_root_sp();
-    let spgr_len = root.len() + boxes.iter().map(|b| b.len() + 8).sum::<usize>();
-    let dg_len = f008.len() + 8 + spgr_len;
-    let mut chunks = Vec::new();
-    let mut first = Vec::new();
-    escher_head(&mut first, 0xF002, 15, 0, dg_len);
-    first.extend_from_slice(&f008);
-    escher_head(&mut first, 0xF003, 15, 0, spgr_len);
-    first.extend_from_slice(&root);
-    first.extend_from_slice(&boxes[0]);
-    chunks.push(first);
-    for rest in boxes.iter().skip(1) {
-        chunks.push(rest.clone());
-    }
-    chunks
-}
-
-fn write_drawing_group(out: &mut Vec<u8>, shapes: usize) {
+/// The workbook-wide drawing group: the `F006` counters, the optional `F001`
+/// picture store, and the two property records Excel always writes.
+fn write_drawing_group(out: &mut Vec<u8>, shapes: usize, images: &[&[u8]]) {
     let shapes = shapes as u32 + 1;
     let mut fdgg = Vec::new();
     fdgg.extend_from_slice(&(0x400 + shapes).to_le_bytes()); // spidMax
@@ -2208,6 +2196,15 @@ fn write_drawing_group(out: &mut Vec<u8>, shapes: usize) {
     fdgg.extend_from_slice(&shapes.to_le_bytes()); // ids used in it
     let mut body = Vec::new();
     escher(&mut body, 0xF006, 0, 0, &fdgg);
+    if !images.is_empty() {
+        // Every picture is a BLIP in one `F001` store; the sheet's frames point
+        // at them by number (`docs/xls.md` §34).
+        let mut store = Vec::new();
+        for image in images {
+            store.extend_from_slice(&blip_entry(image));
+        }
+        escher(&mut body, 0xF001, 0x0F, images.len() as u16, &store);
+    }
     escher(&mut body, 0xF00B, 3, 3, &GROUP_FOPT);
     escher(&mut body, 0xF11E, 0, 4, &GROUP_PROPS);
     let mut payload = Vec::new();
@@ -2215,22 +2212,244 @@ fn write_drawing_group(out: &mut Vec<u8>, shapes: usize) {
     rec(out, REC_MSODRAWINGGROUP, &payload);
 }
 
-/// The sheet's half of the drawing, the per-comment `OBJ`/`TXO` pair, and the
-/// `NOTE` records.
-fn write_comments(out: &mut Vec<u8>, comments: &[CommentSpec<'_>]) {
-    let chunks = comment_drawing(comments);
+/// The identifier Excel stamps on every BLIP it writes; readers ignore it, but
+/// the field is there and copying it keeps the store byte-comparable.
+const BLIP_UID: [u8; 16] = [
+    0x2B, 0x0E, 0xFA, 0x72, 0xBC, 0x1B, 0x93, 0x6D, 0x44, 0x2E, 0xE6, 0xCF, 0x3B, 0x43, 0x35, 0xD2,
+];
+
+/// One `FBSE` (a picture in the store): the 36-byte header Excel writes, then
+/// the BLIP record itself, whose instance says which format the bytes are.
+fn blip_entry(image: &[u8]) -> Vec<u8> {
+    let (bt, instance, kind) = match office_blip::PictureKind::sniff(image) {
+        office_blip::PictureKind::Jpeg => (5u8, 0x046A, 0xF01Du16),
+        office_blip::PictureKind::Bmp => (7, 0x07A8, 0xF01F),
+        _ => (6, 0x06E0, 0xF01E),
+    };
+    // The BLIP repeats the UID and a tag byte in front of the pixels; the
+    // `size` in the header counts the whole BLIP record (`docs/xls.md` §34).
+    let mut pixels = Vec::new();
+    pixels.extend_from_slice(&BLIP_UID);
+    pixels.push(0xFF);
+    pixels.extend_from_slice(image);
+    let mut blip = Vec::new();
+    escher(&mut blip, kind, 0, instance, &pixels);
+    let mut body = Vec::new();
+    body.extend_from_slice(&[bt, 6]); // btWin32, btMacOS: PNG in both
+    body.extend_from_slice(&BLIP_UID);
+    body.extend_from_slice(&[0xFF, 0x00]); // tag
+    body.extend_from_slice(&((blip.len() as u32).to_le_bytes())); // size
+    body.extend_from_slice(&1u32.to_le_bytes()); // cRef: one frame uses it
+    body.extend_from_slice(&0u32.to_le_bytes()); // foDelay
+    body.extend_from_slice(&[0; 4]);
+    body.extend_from_slice(&blip);
+    let mut out = Vec::new();
+    escher(&mut out, 0xF007, 2, u16::from(bt), &body);
+    out
+}
+
+/// The `SpContainer` of one picture: the template's frame with the shape id,
+/// the BLIP number and the anchor patched in.
+fn picture_frame(spec: &PictureSpec<'_>, spid: u32, pib: u32) -> Vec<u8> {
+    let mut body = include_bytes!("../templates/picture-frame.bin").to_vec();
+    // The template is one complete record already; patch inside its body.
+    let records: Vec<(u16, usize, usize)> = escher_records(&body[8..])
+        .into_iter()
+        .map(|(k, s, l)| (k, s + 8, l))
+        .collect();
+    for (kind, start, len) in records {
+        match kind {
+            0xF00A if len >= 8 => {
+                body[start..start + 4].copy_from_slice(&spid.to_le_bytes());
+            }
+            0xF00B => {
+                // Walk the property table: opid, then a 4- or 6-byte value.
+                let mut at = start;
+                while at + 6 <= start + len {
+                    let opid = u16::from_le_bytes([body[at], body[at + 1]]);
+                    if opid & 0x3FFF == 0x0104 {
+                        body[at + 2..at + 6].copy_from_slice(&pib.to_le_bytes());
+                        break;
+                    }
+                    at += 2 + if opid & 0x8000 != 0 { 6 } else { 4 };
+                }
+            }
+            0xF010 if len >= 18 => {
+                for (slot, value) in [
+                    (0, 2u16),                                  // move with cells, no resize
+                    (1, spec.at.1),                             // colL
+                    (2, 0),                                     // dxL
+                    (3, spec.at.0),                             // rowT
+                    (4, 0),                                     // dyT
+                    (5, spec.at.1 + spec.span.0),               // colR
+                    (6, 0),                                     // dxR
+                    (7, spec.at.0 + spec.span.1),               // rowB
+                    (8, 0),                                     // dyB
+                ] {
+                    body[start + slot * 2..start + slot * 2 + 2]
+                        .copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+    body
+}
+
+/// The `Obj` that ties a picture frame to its BLIP: `ot = 8` is "picture".
+fn picture_obj(id: u16) -> Vec<u8> {
+    let mut body = include_bytes!("../templates/picture-obj.bin").to_vec();
+    if body.len() >= 8 {
+        body[6..8].copy_from_slice(&id.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    rec(&mut out, REC_OBJ_WRITE, &body);
+    out
+}
+
+/// Escher nests the anchor inside `DgContainer`/`SpgrContainer`/`SpContainer`,
+/// so the walk has to recurse; only the outermost record is length-prefixed.
+fn move_anchor(records: &mut [u8], spec: &ChartSpec<'_>) -> bool {
+    let mut at = 0usize;
+    while at + 8 <= records.len() {
+        let kind = u16::from_le_bytes([records[at + 2], records[at + 3]]);
+        let len =
+            u32::from_le_bytes([records[at + 4], records[at + 5], records[at + 6], records[at + 7]])
+                as usize;
+        let start = at + 8;
+        let end = start + len;
+        if end > records.len() {
+            return false;
+        }
+        if kind == 0xF010 && len >= 18 {
+            for (slot, value) in [
+                (0, 0u16),                    // flags: move and size with cells
+                (1, spec.at.1),               // colL
+                (2, 0),                       // dxL
+                (3, spec.at.0),               // rwT
+                (4, 0),                       // dyT
+                (5, spec.at.1 + spec.span.0), // colR
+                (6, 0),                       // dxR
+                (7, spec.at.0 + spec.span.1), // rwB
+                (8, 0),                       // dyB
+            ] {
+                records[start + slot * 2..start + slot * 2 + 2]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+            return true;
+        }
+        if matches!(kind, 0xF000 | 0xF001 | 0xF002 | 0xF003 | 0xF004 | 0xF005 | 0xF007 | 0xF008)
+            && move_anchor(&mut records[start..end], spec)
+        {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+/// The `Obj` that ties the frame to the chart substream: `ot = 5` is "chart".
+fn chart_obj(id: u16) -> Vec<u8> {
+    let mut body = include_bytes!("../templates/chart-obj.bin").to_vec();
+    if body.len() >= 8 {
+        body[6..8].copy_from_slice(&id.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    rec(&mut out, REC_OBJ_WRITE, &body);
+    out
+}
+
+/// Every shape on the sheet's drawing: the comment boxes first, then the
+/// picture frames, then the chart frames. Excel keeps them in a *single*
+/// `DgContainer` whose first record declares the length of all of them
+/// (`docs/xls.md` §32, §33.7, §34).
+fn write_sheet_shapes(
+    out: &mut Vec<u8>,
+    comments: &[CommentSpec<'_>],
+    pictures: &[PictureSpec<'_>],
+    charts: &[ChartSpec<'_>],
+) -> Option<Vec<u8>> {
+    // A comment box sheds its `F00D` into a record of its own, so the container
+    // above it counts eight bytes that are not in the chunk; a picture or chart
+    // frame keeps everything it declares.
+    let mut frames: Vec<(Vec<u8>, usize)> = Vec::new();
     for (i, spec) in comments.iter().enumerate() {
+        frames.push((comment_box(0x401 + i as u32, spec.row, spec.col), 8));
+    }
+    let mut spid = 0x401 + comments.len() as u32;
+    for (n, spec) in pictures.iter().enumerate() {
+        // The picture number in the frame is its position in the store, which
+        // has one entry per picture and no entries for the other shapes.
+        frames.push((picture_frame(spec, spid, n as u32 + 1), 0));
+        spid += 1;
+    }
+    for spec in charts {
+        frames.push((chart_frame(spec, spid), 0));
+        spid += 1;
+    }
+    let mut fdg = Vec::new();
+    fdg.extend_from_slice(&((frames.len() as u32) + 1).to_le_bytes()); // shapes
+    fdg.extend_from_slice(&(spid - 1).to_le_bytes()); // spidMax
+    let mut f008 = Vec::new();
+    escher(&mut f008, 0xF008, 0, 1, &fdg);
+    let root = comment_root_sp();
+    let shapes_len =
+        root.len() + frames.iter().map(|(f, extra)| f.len() + extra).sum::<usize>();
+    let mut first = Vec::new();
+    escher_head(&mut first, 0xF002, 15, 0, 24 + shapes_len);
+    first.extend_from_slice(&f008);
+    escher_head(&mut first, 0xF003, 15, 0, shapes_len);
+    first.extend_from_slice(&root);
+    first.extend_from_slice(&frames[0].0);
+    rec(out, REC_MSODRAWING, &first);
+
+    let mut tail: Option<Vec<u8>> = None;
+    for (i, (frame, _)) in frames.iter().enumerate() {
+        if i > 0 {
+            rec(out, REC_MSODRAWING, frame);
+        }
+        // Object ids are unique across the sheet, so they run in the same order
+        // as the shapes.
         let id = i as u16 + 1;
-        rec(out, REC_MSODRAWING, &chunks[i]);
-        out.extend_from_slice(&comment_obj(id));
-        rec(out, REC_MSODRAWING, &comment_textbox());
-        let (txo, text, runs) = comment_text(spec.text);
-        rec(out, REC_TXO_WRITE, &txo);
-        rec(out, REC_CONTINUE, &text);
-        rec(out, REC_CONTINUE, &runs);
+        if i < comments.len() {
+            out.extend_from_slice(&comment_obj(id));
+            rec(out, REC_MSODRAWING, &comment_textbox());
+            let (txo, text, runs) = comment_text(comments[i].text);
+            rec(out, REC_TXO_WRITE, &txo);
+            rec(out, REC_CONTINUE, &text);
+            rec(out, REC_CONTINUE, &runs);
+        } else if i < comments.len() + pictures.len() {
+            out.extend_from_slice(&picture_obj(id));
+        } else {
+            out.extend_from_slice(&chart_obj(id));
+            let (head, sheet_tail) = patched_chart(&charts[i - comments.len() - pictures.len()]);
+            out.extend_from_slice(&head);
+            tail = sheet_tail;
+        }
     }
     for (i, spec) in comments.iter().enumerate() {
         out.extend_from_slice(&comment_note(spec, i as u16 + 1));
+    }
+    tail
+}
+
+/// One picture floating over a worksheet. `data` is a complete image file
+/// (PNG, JPEG or BMP); Excel keeps it in the workbook's drawing group and
+/// points at it from a frame on the sheet (`docs/xls.md` §34).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureSpec<'a> {
+    /// The image file, byte for byte as it will be stored.
+    pub data: &'a [u8],
+    /// The zero-based cell the frame's top-left corner sits on.
+    pub at: (u16, u16),
+    /// How many columns and rows the frame spans.
+    pub span: (u16, u16),
+}
+
+impl<'a> PictureSpec<'a> {
+    /// A picture over the cell `(row, column)`, spanning `span` cells.
+    pub fn new(data: &'a [u8], at: (u16, u16), span: (u16, u16)) -> Self {
+        PictureSpec { data, at, span }
     }
 }
 
@@ -2437,20 +2656,17 @@ fn escher_find(buf: &[u8], kind: u16) -> Option<(usize, usize)> {
     escher_records(buf).into_iter().find(|r| r.0 == kind).map(|(_, start, len)| (start, len))
 }
 
-/// The sheet's half of the drawing for one chart: the group shape plus one
-/// frame. Excel repeats this container before *each* chart substream, ids and
-/// all, instead of merging every frame into one container (measured on a
-/// workbook with two charts).
-fn chart_frame(spec: &ChartSpec<'_>, index: usize) -> Vec<u8> {
+/// The `SpContainer` of one chart frame, `spid` included: the frame lives in
+/// the sheet's one drawing, next to every other shape.
+fn chart_frame(spec: &ChartSpec<'_>, spid: u32) -> Vec<u8> {
     let mut body = include_bytes!("../templates/chart-frame.bin").to_vec();
     // Each frame brings its own group shape, and every shape needs its own id:
     // two charts sharing one id leave Excel showing a single object.
     if let Some((start, _)) = escher_find(&body, 0xF008) {
         body[start..start + 4].copy_from_slice(&2u32.to_le_bytes());
-        body[start + 4..start + 8]
-            .copy_from_slice(&(0x0401 + 2 * index as u32).to_le_bytes());
+        body[start + 4..start + 8].copy_from_slice(&spid.to_le_bytes());
     }
-    for (n, spid) in [(0u32, 0x0400), (1, 0x0401 + index as u32)] {
+    for (n, spid) in [(0u32, 0x0400), (1, spid)] {
         let mut at = 0usize;
         let mut seen = 0;
         while at + 8 <= body.len() {
@@ -2469,136 +2685,18 @@ fn chart_frame(spec: &ChartSpec<'_>, index: usize) -> Vec<u8> {
         }
     }
     move_anchor(&mut body, spec);
-    body
-}
-
-/// Escher nests the anchor inside `DgContainer`/`SpgrContainer`/`SpContainer`,
-/// so the walk has to recurse; only the outermost record is length-prefixed.
-fn move_anchor(records: &mut [u8], spec: &ChartSpec<'_>) -> bool {
-    let mut at = 0usize;
-    while at + 8 <= records.len() {
-        let kind = u16::from_le_bytes([records[at + 2], records[at + 3]]);
-        let len =
-            u32::from_le_bytes([records[at + 4], records[at + 5], records[at + 6], records[at + 7]])
-                as usize;
-        let start = at + 8;
-        let end = start + len;
-        if end > records.len() {
-            return false;
-        }
-        if kind == 0xF010 && len >= 18 {
-            for (slot, value) in [
-                (0, 0u16),                    // flags: move and size with cells
-                (1, spec.at.1),               // colL
-                (2, 0),                       // dxL
-                (3, spec.at.0),               // rwT
-                (4, 0),                       // dyT
-                (5, spec.at.1 + spec.span.0), // colR
-                (6, 0),                       // dxR
-                (7, spec.at.0 + spec.span.1), // rwB
-                (8, 0),                       // dyB
-            ] {
-                records[start + slot * 2..start + slot * 2 + 2]
-                    .copy_from_slice(&value.to_le_bytes());
-            }
-            return true;
-        }
-        // The containers that hold other records; leaves are skipped whole.
-        if matches!(kind, 0xF000 | 0xF001 | 0xF002 | 0xF003 | 0xF004 | 0xF005 | 0xF007 | 0xF008)
-            && move_anchor(&mut records[start..end], spec)
-        {
-            return true;
-        }
-        at = end;
-    }
-    false
-}
-
-/// The `Obj` that ties the frame to the chart substream: `ot = 5` is "chart".
-fn chart_obj(id: u16) -> Vec<u8> {
-    let mut body = include_bytes!("../templates/chart-obj.bin").to_vec();
-    if body.len() >= 8 {
-        body[6..8].copy_from_slice(&id.to_le_bytes());
-    }
-    let mut out = Vec::new();
-    rec(&mut out, REC_OBJ_WRITE, &body);
-    out
-}
-
-/// One frame and the `Obj` that names it, then the chart's own substream: the
-/// sheet ends there, and the chart's `EOF` closes the pair.
-fn write_charts(out: &mut Vec<u8>, charts: &[ChartSpec<'_>]) {
-    // Excel spreads a sheet's frames over several `MSODRAWING` records: the
-    // first one holds the group shape and the first frame but *declares* the
-    // length of every frame, then each further frame gets a record of its own.
-    // Writing them all in one record makes Excel show just the first chart,
-    // which is how this was found (`docs/xls.md` §33.7).
-    rec(out, REC_MSODRAWING, &chart_frames(charts));
-    let mut tail: Option<Vec<u8>> = None;
-    for (i, spec) in charts.iter().enumerate() {
-        if i > 0 {
-            rec(out, REC_MSODRAWING, &frame_record(spec, i));
-        }
-        out.extend_from_slice(&chart_obj(i as u16 + 1));
-        let (head, sheet_tail) = patched_chart(spec);
-        out.extend_from_slice(&head);
-        tail = sheet_tail;
-    }
-    // The template also carries the records a charted sheet ends with
-    // (`WINDOW2`, `SELECTION`, `EOF`); they belong after the last chart, not
-    // after every one of them.
-    if let Some(tail) = tail {
-        out.extend_from_slice(&tail);
-    }
-}
-
-/// The `DgContainer` of a charted sheet: the group shape plus the first frame,
-/// sized as if every frame followed.
-fn chart_frames(charts: &[ChartSpec<'_>]) -> Vec<u8> {
-    let template = include_bytes!("../templates/chart-frame.bin");
-    let (dg_start, dg_len) = escher_find(template, 0xF002).expect("container");
-    let container = &template[dg_start..dg_start + dg_len];
-    let (spgr_start, spgr_len) = escher_find(container, 0xF003).expect("group");
-    let group = &container[spgr_start..spgr_start + spgr_len];
-    let root = escher_records(group)
-        .into_iter()
-        .find(|r| r.0 == 0xF004)
-        .map(|(_, start, len)| &group[start - 8..start + len])
-        .expect("group shape");
-    let first = frame_record(&charts[0], 0);
-    let mut fdg = Vec::new();
-    fdg.extend_from_slice(&((charts.len() as u32 + 1).to_le_bytes()));
-    fdg.extend_from_slice(&((0x0400 + 2 * charts.len() as u32).to_le_bytes()));
-
-    // The lengths count every frame; only the first one is in this record.
-    let shapes_len = root.len() + first.len() * charts.len();
-    let mut body = Vec::new();
-    escher(&mut body, 0xF008, 0x00, 0x01, &fdg);
-    escher_with_len(&mut body, 0xF003, 0x0F, 0x00, shapes_len as u32);
-    body.extend_from_slice(root);
-    body.extend_from_slice(&first);
-    // `F002` counts the `F008` record (16 bytes), the `F003` header and every
-    // frame, including the ones later records carry.
-    let mut out = Vec::new();
-    escher_with_len(&mut out, 0xF002, 0x0F, 0x00, (24 + shapes_len) as u32);
-    out.extend_from_slice(&body);
-    out
-}
-
-/// One `SpContainer` (frame) record, `spid` numbered for its chart.
-fn frame_record(spec: &ChartSpec<'_>, index: usize) -> Vec<u8> {
-    let full = chart_frame(spec, index);
-    let (dg_body, dg_body_len) = escher_find(&full, 0xF002).expect("container");
-    let container = &full[dg_body..dg_body + dg_body_len];
-    let (start, len) = escher_find(container, 0xF003).expect("group");
-    let inner = &container[start..start + len];
-    let (frame_start, frame_len) = escher_records(inner)
+    // The template is a whole `DgContainer` (group shape plus frame); the sheet
+    // keeps one container for every shape, so only the frame travels on.
+    let (dg, dg_len) = escher_find(&body, 0xF002).expect("container");
+    let container = &body[dg..dg + dg_len];
+    let (spgr, spgr_len) = escher_find(container, 0xF003).expect("group");
+    let group = &container[spgr..spgr + spgr_len];
+    escher_records(group)
         .into_iter()
         .filter(|r| r.0 == 0xF004)
         .nth(1)
-        .map(|(_, s, l)| (s, l))
-        .expect("frame");
-    inner[frame_start - 8..frame_start + frame_len].to_vec()
+        .map(|(_, start, len)| group[start - 8..start + len].to_vec())
+        .expect("frame")
 }
 
 /// `Dv`: the option word, four strings, two bounds and one range.
@@ -3591,6 +3689,147 @@ here");
         assert_eq!(after.iter().filter(|k| **k == 0x000A).count(), 2, "{after:?}");
         let wb = crate::parse(&bytes).expect("parse back");
         assert_eq!(wb.sheets[0].cells.len(), 1);
+    }
+
+    #[test]
+    fn a_picture_round_trips_through_the_drawing_group() {
+        let image = crate::picture::tests::pixel_png();
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("p".into()) }];
+        let pictures = [PictureSpec::new(&image, (2, 1), (3, 2))];
+        let bytes =
+            write_workbook(&[SheetData::new("Pics", &cells).with_pictures(&pictures)]);
+        let stream = office_cfb::Cfb::parse(bytes.clone())
+            .unwrap()
+            .stream("Workbook")
+            .unwrap()
+            .to_vec();
+        // The image lives in the drawing group, not in a stream of its own.
+        let group = crate::records(&stream)
+            .into_iter()
+            .find(|r| r.kind == crate::picture::REC_MSODRAWINGGROUP)
+            .expect("a drawing group");
+        assert!(group.data.windows(2).any(|w| w == [0x01, 0xF0]), "no blip store");
+        assert!(group.data.windows(2).any(|w| w == [0x07, 0xF0]), "no FBSE");
+        // And it reads back as the same picture, over the same cells.
+        let read = crate::picture::pictures(&stream);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].kind, office_blip::PictureKind::Png);
+        assert_eq!(read[0].data, image);
+        assert_eq!(read[0].at, Some((2, 1)));
+        assert_eq!(read[0].to, Some((4, 4)));
+    }
+
+    #[test]
+    fn two_pictures_get_two_frames_and_two_objects() {
+        let image = crate::picture::tests::pixel_png();
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let pictures = [
+            PictureSpec::new(&image, (0, 0), (2, 2)),
+            PictureSpec::new(&image, (6, 3), (2, 2)),
+        ];
+        let bytes =
+            write_workbook(&[SheetData::new("P", &cells).with_pictures(&pictures)]);
+        let stream = office_cfb::Cfb::parse(bytes.clone())
+            .unwrap()
+            .stream("Workbook")
+            .unwrap()
+            .to_vec();
+        let mut at = 0usize;
+        let mut drawings = Vec::new();
+        let mut objects = 0usize;
+        while at + 4 <= stream.len() {
+            let kind = u16::from_le_bytes([stream[at], stream[at + 1]]);
+            let len = u16::from_le_bytes([stream[at + 2], stream[at + 3]]) as usize;
+            if kind == 0x00EC {
+                drawings.push(len);
+            } else if kind == 0x005D {
+                objects += 1;
+            }
+            at += 4 + len;
+        }
+        // One container holding the group and the first frame, then one record
+        // per further frame.
+        assert_eq!(drawings.len(), 2, "{drawings:?}");
+        assert_eq!(objects, 2);
+        // The first record declares both frames: 24 + 48 + 124 * 2.
+        let first = crate::records(&stream)
+            .into_iter()
+            .find(|r| r.kind == 0x00EC)
+            .unwrap();
+        let declared = u32::from_le_bytes([
+            first.data[4],
+            first.data[5],
+            first.data[6],
+            first.data[7],
+        ]);
+        assert_eq!(declared, 24 + 48 + 124 * 2);
+        let read = crate::picture::pictures(&stream);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[1].at, Some((6, 3)));
+    }
+
+    #[test]
+    fn a_picture_and_a_chart_share_one_container() {
+        // Excel keeps every shape of a sheet in one `DgContainer`; a picture in
+        // a container of its own makes the file unopenable (`docs/xls.md` §34).
+        let image = crate::picture::tests::pixel_png();
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let pictures = [PictureSpec::new(&image, (1, 1), (2, 2))];
+        let charts = [ChartSpec::new(ChartKind::Column, (0, 3, 5, 5), (2, 6)).title("PIC")];
+        let bytes = write_workbook(&[SheetData::new("M", &cells)
+            .with_pictures(&pictures)
+            .with_charts(&charts)]);
+        let stream = office_cfb::Cfb::parse(bytes)
+            .unwrap()
+            .stream("Workbook")
+            .unwrap()
+            .to_vec();
+        let drawings: Vec<usize> = crate::records(&stream)
+            .into_iter()
+            .filter(|r| r.kind == 0x00EC)
+            .map(|r| r.data.len())
+            .collect();
+        // One record with the group and the picture frame, one with the chart
+        // frame, then the chart's own drawing.
+        assert_eq!(drawings, vec![204, 112, 80]);
+        let first = crate::records(&stream)
+            .into_iter()
+            .find(|r| r.kind == 0x00EC)
+            .unwrap();
+        let declared =
+            u32::from_le_bytes([first.data[4], first.data[5], first.data[6], first.data[7]]);
+        assert_eq!(declared, 24 + 48 + 124 + 112);
+        let read = crate::picture::pictures(&stream);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].at, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_picture_next_to_a_comment_keeps_both() {
+        let image = crate::picture::tests::pixel_png();
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let comments = [CommentSpec { row: 0, col: 2, author: "me", text: "note" }];
+        let pictures = [PictureSpec::new(&image, (5, 1), (2, 2))];
+        let bytes = write_workbook(&[SheetData::new("M", &cells)
+            .with_comments(&comments)
+            .with_pictures(&pictures)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        assert_eq!(wb.sheets[0].comments.len(), 1);
+        let stream = office_cfb::Cfb::parse(bytes)
+            .unwrap()
+            .stream("Workbook")
+            .unwrap()
+            .to_vec();
+        let read = crate::picture::pictures(&stream);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].at, Some((5, 1)));
+        // The comment keeps object id 1, the picture takes the next one.
+        let ids: Vec<u16> = crate::records(&stream)
+            .into_iter()
+            .filter(|r| r.kind == 0x005D)
+            .map(|r| u16::from_le_bytes([r.data[6], r.data[7]]))
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]

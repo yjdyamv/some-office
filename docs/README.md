@@ -53,6 +53,7 @@ $ cargo run -q -p officedump -- stories samples/stories.doc # 主文档/脚注/�
 $ cargo run -q -p officedump -- text samples/formulas.xls   # 公式反编译 + 数字格式
 $ cargo run -q -p officedump -- media samples/image.ppt out # 导出图片（.ppt）
 $ cargo run -q -p officedump -- media samples/picture.doc out # 导出图片（.doc）
+$ cargo run -q -p officedump -- media samples/written-picture.xls out # 导出图片（.xls）
 $ cargo run -q -p officedump -- styles samples/formatted.doc # 样式表：istd → 名字 + 样式级格式
 $ cargo run -q -p officedump -- text samples/notes.ppt       # 幻灯片 + 演讲者备注
 $ cargo run -q -p officedump -- text samples/longstr.xls     # SST CONTINUE（9000 字符单元格）
@@ -167,7 +168,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对），文本样式按 `TextMasterStyleAtom` instance 2 继承；写：`SlideSpec::with_notes` 生成 `Notes` 页，形状不带 run 属性，字号/颜色/对齐全部继承母版，真 PowerPoint 读回验证（ppt.md §9.25、§9.25.1） |
 | .ppt 文字格式 | ✅ `StyleTextPropAtom`：粗/斜/下划线/字号/颜色/对齐，`html` 输出内联样式；微软样本与 WPS 样本都对拍通过 |
 | .ppt 占位符继承 | ✅ 主母版 `TextMasterStyleAtom`（`recInstance` 定类型、按缩进级别查表），run 未写的属性从母版补（`你好.ppt` 标题 44pt、正文 28/24/20/18 阶梯） |
-| 图片 | ✅ 读：.ppt `Pictures` 流、.doc `Data` 流（sprmCPicLocation）→ PNG/JPEG/GIF/BMP/TIFF/EMF/WMF 原样导出；写：.doc 内联图片、.ppt 图片形状（Word/PowerPoint 已验证） |
+| 图片 | ✅ 读：.ppt `Pictures` 流、.doc `Data` 流（sprmCPicLocation）、.xls 绘图组（`office_xls::picture`）→ PNG/JPEG/GIF/BMP/TIFF/EMF/WMF 原样导出；写：.doc 内联图片、.ppt 图片形状、.xls 浮动图片（Word/PowerPoint/Excel 已验证） |
 | .xls 多工作表 | ✅ 读：`Workbook::sheets`；写：`write_workbook(&[SheetData])`，各表共享 SST/XF、各自持有列宽行高与冻结，真 Excel 读回验证（xls.md §17） |
 | .xls 表格外观 | ✅ 读：合并单元格 / 列宽 / 行高 / 冻结窗格（`Sheet::furniture`）；写：`write_with_layout` 生成 `MERGEDCELLS`/`COLINFO`/`ROW`/`PANE`，真 Excel 读回验证（xls.md §16） |
 | .xls 字体 | ✅ 读：`Workbook::fonts` / `palette` / `font(xf)`；写：`XfSpec` 绑数字格式与字体，真 Excel 读回验证（xls.md §18） |
@@ -182,13 +183,14 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 工作表视图 | ✅ 写：`Layout::gridlines`/`headings`/`outline_symbols`/`zoom`（`WINDOW2` 的 grbit + 偏移 12，另写 `Scl`）；读：`Sheet::furniture` 的同名字段（xls.md §31） |
 | .xls 分组（大纲） | ✅ 写：`Layout::group_rows`/`group_columns`/`collapse_rows`/`collapse_columns`；读：`Sheet::furniture.outlined_rows`/`outlined_columns`，真 Excel 读回 `OutlineLevel` 与隐藏状态（xls.md §30） |
 | .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域）。同一工作表可放多张（xls.md §33） |
+| .xls 图片 | ✅ 写：`SheetData::with_pictures(&[PictureSpec])`（图存进 `MSODRAWINGGROUP` 的 BLIP 仓库，工作表只放框，可与批注/图表混排，真 Excel 读回 `Shapes.Count`/位置）；读：`office_xls::picture::pictures`（PNG/JPEG/BMP 原样取出，含所在单元格与跨度），`officedump media` 导出（xls.md §34） |
 | .xls 条件格式 | ✅ 读：`Sheet::conditional`（`ConditionalRange` / `CF`+`DXFN` 的字体、填充、边框）；写：`SheetData::with_conditional`、`ConditionalSpec::{compare,between,formula}`、`Dxf`，真 Excel 读回规则并显示黄底加粗/红字/线框（xls.md §29） |
 | .xls 工作表保护 | ✅ 读：`Sheet::protected` / `password_hash`；写：`SheetData::with_protection`、`XfSpec::unlocked`，真 Excel 读回 `ProtectContents` 与锁定状态（xls.md §27） |
 | .xls 隐藏行列 | ✅ 读：`Furniture::hidden_columns` / `hidden_rows`；写：`Layout::hide_column` / `hide_row`，真 Excel 读回验证（xls.md §26） |
 | .xls 打印设置 | ✅ 读：`Sheet::print`（`SETUP` + 四个 `*MARGIN` + `HEADER`/`FOOTER`）；写：`SheetData::with_print(PrintSetup)` / `with_print_area` / `with_print_titles`，纸张/方向/边距/页眉页脚/打印区域/重复标题行，真 Excel 读回验证（xls.md §25） |
 | HTML 输出 | ✅ 三种格式都带样式（doc 富文本、xls 表格、ppt 分页） |
 | 页序 / 工作表序 | ✅ .ppt 走 persist 目录，.xls 走 BOUNDSHEET |
-| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注、打印设置、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换与文档属性，PowerPoint 已验证） |
+| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注、图片、图表、打印设置、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换与文档属性，PowerPoint 已验证） |
 | 加密 | ✅ 旧式 RC4 v1.1 / RC4 CryptoAPI 128 位（三种格式）、XOR 混淆（.xls 逐记录解密；.doc 的 `fObfuscated` 走 `lKey` 校验 + 整体去混淆） |
 
 ## 测试策略

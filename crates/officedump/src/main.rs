@@ -74,7 +74,7 @@ commands:
   tree   CFB directory tree
   text   document text (doc), cell grid (xls), slide text (ppt)
   html   styled HTML: doc character/paragraph runs, xls grid, ppt slides
-  media  extract embedded images (ppt Pictures stream, doc Data stream)
+  media  extract embedded images (ppt Pictures stream, doc Data stream, xls drawing group)
   stories  .doc: split the text stream into main / footnote / header stories
   styles   .doc: print the style sheet (istd -> style name)
   fields   .doc: every field (instruction and cached result) in the main text
@@ -678,7 +678,22 @@ fn media(
             .into_iter()
             .map(|p| (p.kind, p.data))
             .collect(),
-        _ => return Err("media supports .ppt (Pictures stream) and .doc (Data stream)".into()),
+        Format::Xls => {
+            let stream = cfb
+                .stream("Workbook")
+                .or_else(|_| cfb.stream("Book"))
+                .map_err(|_| "this workbook has no Workbook stream")?;
+            office_xls::picture::pictures(&stream)
+                .into_iter()
+                .map(|p| (p.kind, p.data))
+                .collect()
+        }
+        _ => {
+            return Err(
+                "media supports .ppt (Pictures stream), .doc (Data stream) and .xls (drawing group)"
+                    .into(),
+            )
+        }
     };
     if images.is_empty() {
         return Err("no embedded images found".into());
