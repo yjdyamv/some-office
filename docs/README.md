@@ -104,7 +104,7 @@ fn read_any(path: &str) -> Result<String, Box<dyn std::error::Error>> {
 | 格式 | CHPX/PAPX 格式页 + sprm | XF + FORMAT 格式串 | Escher 属性表 |
 | 公式 | 域代码（`Doc::fields()` 已解析出指令与缓存结果，不求值） | RPN token 流（已反编译） | 无 |
 | 图表 | 无此概念 | Chart Sheet Substream（已解析类型/标题） | 无此概念 |
-| 图片 | `Data` 流（sprmCPicLocation） | 未提取 | `Pictures` 流 + pib |
+| 图片 | `Data` 流（sprmCPicLocation） | `MSODRAWINGGROUP` 的 BLIP 仓库 | `Pictures` 流 + pib |
 
 ## 逆向方法
 
