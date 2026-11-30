@@ -1126,6 +1126,52 @@ line two").author("amy"),
         println!("samples/written-chart.xls ({} bytes)", xls.len());
     }
 
+    // Data labels: the label block lives inside the series, so it comes from
+    // the template like the legend does; a label's custom number format is a
+    // workbook-level `FORMAT` record the chart points at (docs/xls.md §33.10).
+    {
+        use office_xls::write::{ChartKind, ChartSpec, SheetData};
+        let mut cells: Vec<Cell> = [(0u16, 0u16, "Month"), (0, 1, "Sales")]
+            .into_iter()
+            .map(|(row, col, text)| Cell {
+                row,
+                col,
+                xf: 0,
+                value: CellValue::Text(text.to_string()),
+            })
+            .collect();
+        for row in 1u16..=3 {
+            cells.push(Cell {
+                row,
+                col: 0,
+                xf: 0,
+                value: CellValue::Text(format!("Q{row}")),
+            });
+            cells.push(Cell {
+                row,
+                col: 1,
+                xf: 0,
+                value: CellValue::Number(f64::from(row) * 0.125),
+            });
+        }
+        let charts = [
+            ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (6, 0))
+                .categories(1, 3, 0)
+                .title("WRITER-LABELS")
+                .series("Sales")
+                .labels(),
+            ChartSpec::new(ChartKind::Bar, (1, 3, 1, 1), (6, 5))
+                .title("WRITER-LABEL-FORMAT")
+                .series("Sales")
+                .legend()
+                .label_format("0.0%"),
+        ];
+        let sheet = SheetData::new("Labels", &cells).with_charts(&charts);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-chart-labels.xls", &xls).unwrap();
+        println!("samples/written-chart-labels.xls ({} bytes)", xls.len());
+    }
+
     // A scatter chart plots one column against another: the series' Y values
     // are link `id = 1`, its X values link `id = 2` (docs/xls.md §33.11).
     {

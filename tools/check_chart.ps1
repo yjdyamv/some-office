@@ -52,7 +52,14 @@ try {
                 $c = $s.XValues
                 if ($c -is [System.Array]) { $cats = ($c -join ",") } else { $cats = "" + $c }
             } catch { $cats = "<none>" }
-            Write-Host ("  series " + $j + ": name=[" + $s.Name + "] values=[" + $vals + "] cats=[" + $cats + "]")
+            $lbl = "labels=" + $s.HasDataLabels
+            if ($s.HasDataLabels) {
+                try {
+                    $fmt = $s.Points(1).DataLabel.NumberFormat
+                    $lbl = $lbl + " numfmt=[" + $fmt + "]"
+                } catch { $lbl = $lbl + " numfmt=<none>" }
+            }
+            Write-Host ("  series " + $j + ": name=[" + $s.Name + "] values=[" + $vals + "] cats=[" + $cats + "] " + $lbl)
         }
     }
     $wb.Close($false)

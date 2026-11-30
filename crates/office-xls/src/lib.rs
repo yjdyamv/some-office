@@ -3701,6 +3701,21 @@ mod tests {
     /// both titles, and a series name must not be mistaken for a title (the
     /// text frame `0x104F` is what tells them apart, §33).
     #[test]
+    fn reads_labels_and_their_format_from_the_written_sample() {
+        let Some(wb) = sample_file("written-chart-labels.xls") else { return };
+        assert_eq!(wb.charts.len(), 2, "{:?}", wb.charts);
+        let first = &wb.charts[0];
+        assert_eq!(first.kind, Some(chart::ChartKind::Column));
+        assert!(first.data_labels, "the first chart prints its values");
+        assert!(!first.legend, "and has no legend");
+        assert_eq!(first.label_format, None, "its labels use the default format");
+        let second = &wb.charts[1];
+        assert_eq!(second.kind, Some(chart::ChartKind::Bar));
+        assert!(second.data_labels && second.legend);
+        assert_eq!(second.label_format.as_deref(), Some("0.0%"));
+    }
+
+    #[test]
     fn reads_two_charts_from_the_written_sample() {
         let Some(wb) = sample_file("written-chart.xls") else { return };
         assert_eq!(wb.charts.len(), 2, "{:?}", wb.charts);

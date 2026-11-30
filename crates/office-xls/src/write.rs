@@ -1213,6 +1213,29 @@ pub fn write_workbook_with<'a>(
         };
         pairs.push((ifmt, ifnt));
     }
+    // A data label's number format is a workbook-level `FORMAT` record as well:
+    // the chart only carries its `ifmt`, in the 8-byte form of `0x1051`
+    // (`docs/xls.md` §33.10). Custom formats share the same table as the cells'.
+    let label_ifmts: Vec<Vec<Option<u16>>> = sheets
+        .iter()
+        .map(|sheet| {
+            sheet
+                .charts
+                .iter()
+                .map(|chart| {
+                    let code = chart.label_format?;
+                    let at = match formats.iter().position(|f| *f == code) {
+                        Some(at) => at,
+                        None => {
+                            formats.push(code);
+                            formats.len() - 1
+                        }
+                    };
+                    Some(FIRST_CUSTOM_IFMT + at as u16)
+                })
+                .collect()
+        })
+        .collect();
     // Colours the default palette cannot name become `PALETTE` entries from
     // index 8 on, in first-seen order.
     let mut palette: Vec<(u8, u8, u8)> = Vec::new();
@@ -1262,7 +1285,7 @@ pub fn write_workbook_with<'a>(
     // --- one substream per sheet --------------------------------------------
     let mut substreams = Vec::new();
     for (i, sheet) in sheets.iter().enumerate() {
-        let sub = sheet_substream(sheet, &texts, &maps[i], &palette);
+        let sub = sheet_substream(sheet, &texts, &maps[i], &palette, &label_ifmts[i]);
         // Chart substreams come after the sheet's own `EOF`; `BOUNDSHEET`
         // still points at the sheet, and Excel finds the chart by its `BOF`.
         substreams.push(sub);
@@ -1399,6 +1422,7 @@ fn sheet_substream<'a>(
     texts: &[&'a str],
     map: &[u16],
     palette: &[(u8, u8, u8)],
+    label_ifmts: &[Option<u16>],
 ) -> Vec<u8> {
     // --- sheet substream ----------------------------------------------------
     let mut out = Vec::new();
@@ -1636,7 +1660,13 @@ fn sheet_substream<'a>(
         // Comment boxes, picture frames and chart frames all live in the
         // sheet's one drawing (`docs/xls.md` §32, §33, §34).
         if let Some(tail) =
-            write_sheet_shapes(&mut out, sheet.comments, sheet.pictures, sheet.charts)
+            write_sheet_shapes(
+                &mut out,
+                sheet.comments,
+                sheet.pictures,
+                sheet.charts,
+                label_ifmts,
+            )
         {
             out.extend_from_slice(&tail);
         }
@@ -2368,6 +2398,7 @@ fn write_sheet_shapes(
     comments: &[CommentSpec<'_>],
     pictures: &[PictureSpec<'_>],
     charts: &[ChartSpec<'_>],
+    label_ifmts: &[Option<u16>],
 ) -> Option<Vec<u8>> {
     // A comment box sheds its `F00D` into a record of its own, so the container
     // above it counts eight bytes that are not in the chunk; a picture or chart
@@ -2422,7 +2453,9 @@ fn write_sheet_shapes(
             out.extend_from_slice(&picture_obj(id));
         } else {
             out.extend_from_slice(&chart_obj(id));
-            let (head, sheet_tail) = patched_chart(&charts[i - comments.len() - pictures.len()]);
+            let chart_at = i - comments.len() - pictures.len();
+            let ifmt = label_ifmts.get(chart_at).copied().flatten();
+            let (head, sheet_tail) = patched_chart(&charts[chart_at], ifmt);
             out.extend_from_slice(&head);
             tail = sheet_tail;
         }
@@ -2474,6 +2507,12 @@ pub struct ChartSpec<'a> {
     pub axis: Option<(f64, f64, f64)>,
     /// Whether to draw a legend (the series names in a box).
     pub legend: bool,
+    /// Whether to print each point's value next to it. The label block lives
+    /// inside the series, so it comes from the template like the legend does.
+    pub labels: bool,
+    /// The data labels' number format, e.g. `"0.0%"`. Each label format costs a
+    /// workbook-level `FORMAT` record (`docs/xls.md` §33.10).
+    pub label_format: Option<&'a str>,
     /// The zero-based cell the frame's top-left corner sits on.
     pub at: (u16, u16),
     /// How many columns and rows the frame spans.
@@ -2491,9 +2530,25 @@ impl<'a> ChartSpec<'a> {
             categories: None,
             axis: None,
             legend: false,
+            labels: false,
+            label_format: None,
             at,
             span: (8, 16),
         }
+    }
+
+    /// Print each point's value next to it.
+    pub fn labels(mut self) -> Self {
+        self.labels = true;
+        self
+    }
+
+    /// Give the data labels a number format, e.g. `"0.0%"`. Turns the labels on,
+    /// because a format without labels has nothing to format.
+    pub fn label_format(mut self, code: &'a str) -> Self {
+        self.labels = true;
+        self.label_format = Some(code);
+        self
     }
 
     /// Give the chart a title.
@@ -2537,24 +2592,52 @@ impl<'a> ChartSpec<'a> {
 /// The chart substreams to append after a sheet, one per chart.
 /// The chart template for a kind. `Scatter` and `Other` have no template of
 /// their own and fall back to a line chart.
-fn chart_template(kind: ChartKind, legend: bool) -> &'static [u8] {
-    match (kind, legend) {
-        (ChartKind::Column, false) => include_bytes!("../templates/chart-column.bin"),
-        (ChartKind::Bar, false) => include_bytes!("../templates/chart-bar.bin"),
-        (ChartKind::Pie, false) => include_bytes!("../templates/chart-pie.bin"),
-        (ChartKind::Area, false) => include_bytes!("../templates/chart-area.bin"),
-        (ChartKind::Doughnut, false) => include_bytes!("../templates/chart-doughnut.bin"),
-        (ChartKind::Scatter, false) => include_bytes!("../templates/chart-scatter.bin"),
-        (ChartKind::Radar, false) => include_bytes!("../templates/chart-radar.bin"),
-        (_, false) => include_bytes!("../templates/chart-line.bin"),
-        (ChartKind::Column, true) => include_bytes!("../templates/chart-column-legend.bin"),
-        (ChartKind::Bar, true) => include_bytes!("../templates/chart-bar-legend.bin"),
-        (ChartKind::Pie, true) => include_bytes!("../templates/chart-pie-legend.bin"),
-        (ChartKind::Area, true) => include_bytes!("../templates/chart-area-legend.bin"),
-        (ChartKind::Doughnut, true) => include_bytes!("../templates/chart-doughnut-legend.bin"),
-        (ChartKind::Scatter, true) => include_bytes!("../templates/chart-scatter-legend.bin"),
-        (ChartKind::Radar, true) => include_bytes!("../templates/chart-radar-legend.bin"),
-        (_, true) => include_bytes!("../templates/chart-line-legend.bin"),
+fn chart_template(kind: ChartKind, legend: bool, labels: bool) -> &'static [u8] {
+    match (kind, (legend, labels)) {
+        (ChartKind::Column, (false, true)) => include_bytes!("../templates/chart-column-labels.bin"),
+        (ChartKind::Bar, (false, true)) => include_bytes!("../templates/chart-bar-labels.bin"),
+        (ChartKind::Pie, (false, true)) => include_bytes!("../templates/chart-pie-labels.bin"),
+        (ChartKind::Area, (false, true)) => include_bytes!("../templates/chart-area-labels.bin"),
+        (ChartKind::Doughnut, (false, true)) => {
+            include_bytes!("../templates/chart-doughnut-labels.bin")
+        }
+        (ChartKind::Scatter, (false, true)) => {
+            include_bytes!("../templates/chart-scatter-labels.bin")
+        }
+        (ChartKind::Radar, (false, true)) => include_bytes!("../templates/chart-radar-labels.bin"),
+        (_, (false, true)) => include_bytes!("../templates/chart-line-labels.bin"),
+        (ChartKind::Column, (true, true)) => {
+            include_bytes!("../templates/chart-column-legend-labels.bin")
+        }
+        (ChartKind::Bar, (true, true)) => include_bytes!("../templates/chart-bar-legend-labels.bin"),
+        (ChartKind::Pie, (true, true)) => include_bytes!("../templates/chart-pie-legend-labels.bin"),
+        (ChartKind::Area, (true, true)) => include_bytes!("../templates/chart-area-legend-labels.bin"),
+        (ChartKind::Doughnut, (true, true)) => {
+            include_bytes!("../templates/chart-doughnut-legend-labels.bin")
+        }
+        (ChartKind::Scatter, (true, true)) => {
+            include_bytes!("../templates/chart-scatter-legend-labels.bin")
+        }
+        (ChartKind::Radar, (true, true)) => {
+            include_bytes!("../templates/chart-radar-legend-labels.bin")
+        }
+        (_, (true, true)) => include_bytes!("../templates/chart-line-legend-labels.bin"),
+        (ChartKind::Column, (false, false)) => include_bytes!("../templates/chart-column.bin"),
+        (ChartKind::Bar, (false, false)) => include_bytes!("../templates/chart-bar.bin"),
+        (ChartKind::Pie, (false, false)) => include_bytes!("../templates/chart-pie.bin"),
+        (ChartKind::Area, (false, false)) => include_bytes!("../templates/chart-area.bin"),
+        (ChartKind::Doughnut, (false, false)) => include_bytes!("../templates/chart-doughnut.bin"),
+        (ChartKind::Scatter, (false, false)) => include_bytes!("../templates/chart-scatter.bin"),
+        (ChartKind::Radar, (false, false)) => include_bytes!("../templates/chart-radar.bin"),
+        (_, (false, false)) => include_bytes!("../templates/chart-line.bin"),
+        (ChartKind::Column, (true, false)) => include_bytes!("../templates/chart-column-legend.bin"),
+        (ChartKind::Bar, (true, false)) => include_bytes!("../templates/chart-bar-legend.bin"),
+        (ChartKind::Pie, (true, false)) => include_bytes!("../templates/chart-pie-legend.bin"),
+        (ChartKind::Area, (true, false)) => include_bytes!("../templates/chart-area-legend.bin"),
+        (ChartKind::Doughnut, (true, false)) => include_bytes!("../templates/chart-doughnut-legend.bin"),
+        (ChartKind::Scatter, (true, false)) => include_bytes!("../templates/chart-scatter-legend.bin"),
+        (ChartKind::Radar, (true, false)) => include_bytes!("../templates/chart-radar-legend.bin"),
+        (_, (true, false)) => include_bytes!("../templates/chart-line-legend.bin"),
     }
 }
 
@@ -2583,8 +2666,8 @@ fn chart_link(id: u8, range: (u16, u16, u16, u16)) -> Vec<u8> {
 /// The chart substream with the spec's numbers patched in, plus whatever the
 /// template carries after the substream's `EOF` — the records a charted sheet
 /// ends with.
-fn patched_chart(spec: &ChartSpec<'_>) -> (Vec<u8>, Option<Vec<u8>>) {
-    let template = chart_template(spec.kind, spec.legend);
+fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Option<Vec<u8>>) {
+    let template = chart_template(spec.kind, spec.legend, spec.labels);
     let count = spec.values.1.saturating_sub(spec.values.0) + 1;
     let mut out = Vec::with_capacity(template.len() + 16);
     let mut at = 0usize;
@@ -2601,6 +2684,13 @@ fn patched_chart(spec: &ChartSpec<'_>) -> (Vec<u8>, Option<Vec<u8>>) {
                 body[6..8].copy_from_slice(&count.to_le_bytes());
             }
             REC_CHART_LINK => match body.first().copied() {
+                // The 8-byte form with byte 2 set names the labels' number
+                // format; the template carries it with the "none" flag.
+                Some(0x00) if body.len() == 8 => {
+                    if let Some(ifmt) = label_ifmt {
+                        body = vec![0, 1, 1, 0, ifmt as u8, (ifmt >> 8) as u8, 0, 0];
+                    }
+                }
                 Some(0x01) => body = chart_link(0x01, spec.values),
                 Some(0x02) => {
                     if let Some(range) = spec.categories {
@@ -3637,6 +3727,40 @@ here");
 
         let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
         assert!(crate::records(&stream).iter().any(|r| r.kind == crate::chart::REC_LEGEND));
+    }
+
+    #[test]
+    fn a_chart_can_print_its_data_labels() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let charts = [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0))
+            .series("Sales")
+            .title("WITH-LABELS")
+            .labels()];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert!(chart.data_labels, "the label record is there");
+        assert!(!chart.legend, "labels do not drag the legend along");
+        assert_eq!(chart.title.as_deref(), Some("WITH-LABELS"));
+        assert_eq!(chart.label_format, None);
+    }
+
+    #[test]
+    fn a_label_format_becomes_a_format_record() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.125) }];
+        let charts = [ChartSpec::new(ChartKind::Bar, (1, 6, 1, 1), (2, 0))
+            .series("Sales")
+            .legend()
+            .label_format("0.0%")];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert!(chart.data_labels && chart.legend);
+        assert_eq!(chart.label_format.as_deref(), Some("0.0%"));
+
+        // The chart only names the format; the code itself is a FORMAT record,
+        // which the reader collects into `Workbook::formats`.
+        assert!(wb.formats.values().any(|code| code == "0.0%"));
     }
 
     #[test]

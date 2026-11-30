@@ -21,6 +21,7 @@ fn main() {
     let donor = args.first().cloned().unwrap_or_else(|| "tools/donor-scatter.xls".into());
     let kind = args.get(1).cloned().unwrap_or_else(|| "scatter".into());
     let legend = args.iter().any(|a| a == "--legend");
+    let labels = args.iter().any(|a| a == "--labels");
     let bytes = fs::read(&donor).unwrap();
     let cfb = office_cfb::Cfb::parse(bytes).unwrap();
     let data = cfb.stream("Workbook").unwrap().to_vec();
@@ -65,7 +66,13 @@ fn main() {
             break;
         }
     }
-    let name = if legend { format!("chart-{kind}-legend.bin") } else { format!("chart-{kind}.bin") };
+    let suffix = match (legend, labels) {
+        (false, false) => "",
+        (true, false) => "-legend",
+        (false, true) => "-labels",
+        (true, true) => "-legend-labels",
+    };
+    let name = format!("chart-{kind}{suffix}.bin");
     fs::write(format!("crates/office-xls/templates/{name}"), &out).unwrap();
     println!("{name} {} bytes", out.len());
 }

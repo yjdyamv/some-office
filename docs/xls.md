@@ -2421,9 +2421,52 @@ tools/dl-plain.xls: line "LABELS" series=["Sales"] data=B2:B7 legend labels
 也不加（标签直接沿用系列的数字格式），所以 `label_format` 仍是 `None` —— 别把
 `None` 当成「标签没有格式」。写侧不支持设置标签格式。
 
+#### 写侧：标签块也在模板里，格式是另一条 `FORMAT`
+
+数据标签的块（`0x100C` + 那条 8 字节 `0x1051`）**长在系列内部**，和图例一样不能
+凭空插进模板：插进去 Excel 要么忽略、要么把文件判坏。所以按「有没有标签」再切
+一层模板，`examples/cuttemplate.rs` 加 `--labels`：
+
+```console
+$ cargo run -q -p officedump --example cuttemplate --       tools/donor-column-labels.xls column --labels
+$ cargo run -q -p officedump --example cuttemplate --       tools/donor-column-legend-labels.xls column --legend --labels
+```
+
+得到 `chart-<kind>-labels.bin` 与 `chart-<kind>-legend-labels.bin`（八种图各一份，
+1589…3867 字节）。写入器走 `ChartSpec::labels()` / `ChartSpec::label_format("0.0%")`：
+
+```rust
+ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (6, 0))
+    .title("WRITER-LABELS")
+    .series("Sales")
+    .labels()
+```
+
+**数字格式要两条记录**：`label_format()` 把格式串加进工作簿的 `FORMAT` 表
+（`ifmt = 164 + 序号`，与单元格数字格式同一张表），再把图表里那条 8 字节
+`0x1051` 改成 `00 01 01 00 <ifmt> ...`。只改图表不写 `FORMAT`，Excel 拿不到格式
+串，标签退回 General。
+
+真 Excel 2016 读回 `samples/written-chart-labels.xls`：
+
+```text
+chart 1: type=51 hastitle=True haslegend=False … title=[WRITER-LABELS]
+  series 1: … labels=True numfmt=[General]
+chart 2: type=57 hastitle=True haslegend=True … title=[WRITER-LABEL-FORMAT]
+  series 1: … labels=True numfmt=[0.0%]
+```
+
+**切 donor 的坑**：`ChartObjects().Add()` 建出来的图 **默认带图例**
+（`HasLegend = True`），脚本里若只在需要时写 `HasLegend = $true`，两份 donor 会
+一模一样（切出来的 `-labels` 与 `-legend-labels` 模板也逐字节相同）。要显式
+`$ch.HasLegend = $legend`。
+
 单测：`chart::tests::legend_and_data_labels_are_presence_flags`、
 `chart::tests::a_data_label_number_format_is_a_chart_link_flag`、
-`write::style_tests::a_chart_can_draw_a_legend`。
+`write::style_tests::a_chart_can_draw_a_legend`、
+`write::style_tests::a_chart_can_print_its_data_labels`、
+`write::style_tests::a_label_format_becomes_a_format_record`、
+`tests::reads_labels_and_their_format_from_the_written_sample`。
 
 ### 33.11 坐标轴刻度：五个数加五个自动位
 
