@@ -182,7 +182,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 自动筛选 | ✅ 读：`Sheet::filter`（从 globals 的 `_FilterDatabase` 名字取区域）；写：`SheetData::with_filter`（`AutoFilterInfo` + `Name`），真 Excel 读回验证（xls.md §23） |
 | .xls 工作表视图 | ✅ 写：`Layout::gridlines`/`headings`/`outline_symbols`/`zoom`（`WINDOW2` 的 grbit + 偏移 12，另写 `Scl`）；读：`Sheet::furniture` 的同名字段（xls.md §31） |
 | .xls 分组（大纲） | ✅ 写：`Layout::group_rows`/`group_columns`/`collapse_rows`/`collapse_columns`；读：`Sheet::furniture.outlined_rows`/`outlined_columns`，真 Excel 读回 `OutlineLevel` 与隐藏状态（xls.md §30） |
-| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域）。同一工作表可放多张（xls.md §33） |
+| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域）。同一工作表可放多张（xls.md §33） |
 | .xls 图片 | ✅ 写：`SheetData::with_pictures(&[PictureSpec])`（图存进 `MSODRAWINGGROUP` 的 BLIP 仓库，工作表只放框，可与批注/图表混排，真 Excel 读回 `Shapes.Count`/位置）；读：`office_xls::picture::pictures`（PNG/JPEG/BMP 原样取出，含所在单元格与跨度），`officedump media` 导出（xls.md §34） |
 | .xls 条件格式 | ✅ 读：`Sheet::conditional`（`ConditionalRange` / `CF`+`DXFN` 的字体、填充、边框）；写：`SheetData::with_conditional`、`ConditionalSpec::{compare,between,formula}`、`Dxf`，真 Excel 读回规则并显示黄底加粗/红字/线框（xls.md §29） |
 | .xls 工作表保护 | ✅ 读：`Sheet::protected` / `password_hash`；写：`SheetData::with_protection`、`XfSpec::unlocked`，真 Excel 读回 `ProtectContents` 与锁定状态（xls.md §27） |

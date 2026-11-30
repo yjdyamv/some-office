@@ -2436,6 +2436,53 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 单测：`chart::tests::value_axis_reads_the_five_numbers_and_their_automatic_bits`、
 `write::style_tests::a_chart_can_pin_its_value_axis`。
 
+### 33.12 散点图：两条数据引用，X 在 `id = 2`
+
+散点图的图表组记录是 `ScatterChart`：**Excel 2016 写 `0x101B`**，更老的写法是
+`0x103A`（微软样本 `samples/ms/charts.xls` 的第一张图就是后者）。两种都要认，
+而且必须在 `0x1017` 之前判——散点图同样带一条 `0x1017`（`fTranspose = 0`），
+先判 `0x1017` 会把它读成柱形图。读侧最初只认 `0x103A`，于是 Excel 2016 写的
+散点图读回来是 `other`。
+
+散点图与其它类型的区别在数据引用：**一个系列有两条 `0x1051`**，
+
+| `body[0]` | 含义 | 实测（X = `A2:A7`，Y = `B2:B7`） |
+|---|---|---|
+| `1` | **Y 值**（`Values`） | `01 00 06 00 01 00 01 00` = 行 1..6、列 1..1 |
+| `2` | **X 值**（`XValues`） | `01 00 06 00 00 00 00 00` = 行 1..6、列 0..0 |
+
+这与「`id = 1` 是值、`id = 2` 是类别」的既有规则一致，所以写侧不用为散点图加
+分支：`ChartSpec::categories(...)` 指向 X 那一列即可。模板按 §33.1 的办法从
+Excel 写的散点图 donor 切：
+
+```console
+$ cargo run -q -p officedump --example cuttemplate -- tools/donor-scatter.xls scatter
+chart-scatter.bin 1780 bytes
+$ cargo run -q -p officedump --example cuttemplate -- tools/donor-scatter-legend.xls scatter --legend
+chart-scatter-legend.bin 1974 bytes
+```
+
+`cuttemplate` 与 `mkcharttpl` 有一处必须做的事：**图表子流的 `EOF` 之后还要把
+工作表的收尾记录一起带上**（`WINDOW2`、`SELECTION`、`EOF`）。带图表的工作表
+自己不写 `WINDOW2`/`EOF`（§33.3），全靠模板带过来；第一版切模板时在 `EOF` 处
+停手，写出的散点图 Excel 报「无法读取文件」，而把同一段子流拼进 donor 却正常
+——差别就在这几条收尾记录上。
+
+真 Excel 2016 读回 `samples/written-scatter.xls`：
+
+```
+chart 1: type=-4169 hastitle=True haslegend=False axis=[0..70/10]
+  title=[WRITER-SCATTER]  series 1: name=[Sales] values=[10,20,30,40,50,60] cats=[1,2,3,4,5,6]
+chart 2: type=-4169 hastitle=True haslegend=True  legendentries=1
+  title=[WRITER-SCATTER-LEGEND]  series 1: name=[Sales] values=[…] cats=[…]
+```
+
+（`-4169` 是 `xlXYScatter`。）
+
+单测：`chart::tests::a_scatter_group_is_not_a_line_group`、
+`write::style_tests::a_scatter_chart_plots_x_against_y`、
+`tests::reads_a_scatter_chart_from_the_written_sample`。
+
 ## 34. 图片：图在绘图组里，表上只有框
 
 `.xls` 的图片和 `.ppt` 不一样，**没有自己的流**：图像字节存在 `Workbook` 流的

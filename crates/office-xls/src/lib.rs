@@ -3719,6 +3719,25 @@ mod tests {
         assert_eq!(wb.charts[1].categories, None);
     }
 
+    /// A scatter chart links its Y values with `id = 1` and its X values with
+    /// `id = 2`, so the two ranges come back as values and categories
+    /// (`docs/xls.md` §33.11).
+    #[test]
+    fn reads_a_scatter_chart_from_the_written_sample() {
+        let Some(wb) = sample_file("written-scatter.xls") else { return };
+        assert_eq!(wb.charts.len(), 2, "{:?}", wb.charts);
+        for chart in &wb.charts {
+            assert_eq!(chart.kind, Some(chart::ChartKind::Scatter));
+            assert_eq!(chart.values.expect("Y values").a1(), "B2:B7");
+            assert_eq!(chart.categories.expect("X values").a1(), "A2:A7");
+            assert_eq!(chart.series, ["Sales"]);
+        }
+        assert_eq!(wb.charts[0].title.as_deref(), Some("WRITER-SCATTER"));
+        assert!(!wb.charts[0].legend);
+        assert_eq!(wb.charts[1].title.as_deref(), Some("WRITER-SCATTER-LEGEND"));
+        assert!(wb.charts[1].legend);
+    }
+
     /// Excel's own chart sample: the two `Ref8U` links decode to the ranges the
     /// sheet really plots (`B2:B4` values, `A2:A4` categories).
     #[test]

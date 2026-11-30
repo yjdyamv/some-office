@@ -35,7 +35,12 @@ pub const REC_PIE: u16 = 0x1019;
 pub const REC_AREA: u16 = 0x101A;
 pub const REC_BEGIN: u16 = 0x1033;
 pub const REC_END: u16 = 0x1034;
-pub const REC_SCATTER: u16 = 0x103A;
+/// `ScatterChart`, as Excel 2016 writes it: an `xlXYScatter` chart carries this
+/// record and no `0x1018`.
+pub const REC_SCATTER: u16 = 0x101B;
+/// The scatter marker older Excel versions write instead (`samples/ms/charts.xls`
+/// has it, and no `0x101B`); a chart with either record is a scatter chart.
+pub const REC_SCATTER_OLD: u16 = 0x103A;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
 /// The value axis' fixed numbers (`ValueAxis`).
 pub const REC_VALUE_AXIS: u16 = 0x101F;
@@ -329,7 +334,7 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
                 pie = true;
                 donut = rec.data.get(2).copied().unwrap_or(0) != 0;
             }
-            REC_SCATTER => scatter = true,
+            REC_SCATTER | REC_SCATTER_OLD => scatter = true,
             REC_AREA => area = true,
             _ => {}
         }
@@ -431,6 +436,25 @@ mod tests {
         assert!(chart.legend && chart.data_labels);
         assert!(chart.summary().contains("legend"));
         assert!(chart.summary().contains("labels"));
+    }
+
+    #[test]
+    fn a_scatter_group_is_not_a_line_group() {
+        // Excel's own scatter chart carries `0x101B`; it must not fall through
+        // to `Other` (the first guess, `0x103A`, is another record).
+        let recs = [
+            Record { offset: 0, kind: REC_SCATTER, data: &[0, 0, 0, 0, 1, 0] },
+            Record { offset: 0, kind: REC_EOF, data: &[] },
+        ];
+        assert_eq!(parse(&recs, 0).kind, Some(ChartKind::Scatter));
+        assert_eq!(ChartKind::Scatter.name(), "scatter");
+        // Older Excel versions write `0x103A` instead (samples/ms/charts.xls).
+        let old = [
+            Record { offset: 0, kind: REC_SCATTER_OLD, data: &[0; 14] },
+            Record { offset: 0, kind: REC_BAR, data: &[0, 0, 0x96, 0, 0, 0] },
+            Record { offset: 0, kind: REC_EOF, data: &[] },
+        ];
+        assert_eq!(parse(&old, 0).kind, Some(ChartKind::Scatter));
     }
 
     #[test]

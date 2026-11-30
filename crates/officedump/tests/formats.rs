@@ -732,8 +732,8 @@ fn microsoft_document_formatting_and_tables() {
 
 /// A chart substream states its type by *which record is present*, not by a
 /// field (MS-XLS 2.2.3.4): `Line` 0x1018, `Pie` 0x1019 with `pcDonut`,
-/// `Bar` 0x1017 with `fTranspose`, `Scatter` 0x103A. Verified against Excel
-/// writing five known `ChartType` values.
+/// `Bar` 0x1017 with `fTranspose`, `Scatter` 0x101B (Excel 2016) or 0x103A
+/// (older writers). Verified against Excel writing five known `ChartType` values.
 #[test]
 fn microsoft_charts_are_typed_from_their_records() {
     let p = ms_sample("charts.xls");

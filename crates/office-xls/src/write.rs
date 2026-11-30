@@ -2544,12 +2544,14 @@ fn chart_template(kind: ChartKind, legend: bool) -> &'static [u8] {
         (ChartKind::Pie, false) => include_bytes!("../templates/chart-pie.bin"),
         (ChartKind::Area, false) => include_bytes!("../templates/chart-area.bin"),
         (ChartKind::Doughnut, false) => include_bytes!("../templates/chart-doughnut.bin"),
+        (ChartKind::Scatter, false) => include_bytes!("../templates/chart-scatter.bin"),
         (_, false) => include_bytes!("../templates/chart-line.bin"),
         (ChartKind::Column, true) => include_bytes!("../templates/chart-column-legend.bin"),
         (ChartKind::Bar, true) => include_bytes!("../templates/chart-bar-legend.bin"),
         (ChartKind::Pie, true) => include_bytes!("../templates/chart-pie-legend.bin"),
         (ChartKind::Area, true) => include_bytes!("../templates/chart-area-legend.bin"),
         (ChartKind::Doughnut, true) => include_bytes!("../templates/chart-doughnut-legend.bin"),
+        (ChartKind::Scatter, true) => include_bytes!("../templates/chart-scatter-legend.bin"),
         (_, true) => include_bytes!("../templates/chart-line-legend.bin"),
     }
 }
@@ -3633,6 +3635,30 @@ here");
 
         let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
         assert!(crate::records(&stream).iter().any(|r| r.kind == crate::chart::REC_LEGEND));
+    }
+
+    #[test]
+    fn a_scatter_chart_plots_x_against_y() {
+        // A scatter series links its Y values with `id = 1` and its X values
+        // with `id = 2`, so `values`/`categories` carry them as they are.
+        let cells = [
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Number(10.0) },
+        ];
+        let charts = [ChartSpec::new(ChartKind::Scatter, (1, 6, 1, 1), (2, 0))
+            .categories(1, 6, 0)
+            .series("Sales")
+            .title("SCATTER")];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert_eq!(chart.kind, Some(ChartKind::Scatter));
+        assert_eq!(chart.title.as_deref(), Some("SCATTER"));
+        let values = chart.values.expect("Y values");
+        assert_eq!((values.first_row, values.last_row, values.first_col), (1, 6, 1));
+        let cats = chart.categories.expect("X values");
+        assert_eq!((cats.first_row, cats.last_row, cats.first_col), (1, 6, 0));
+        assert!(!chart.legend);
     }
 
     #[test]

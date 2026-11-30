@@ -1097,6 +1097,40 @@ line two").author("amy"),
         println!("samples/written-chart.xls ({} bytes)", xls.len());
     }
 
+    // A scatter chart plots one column against another: the series' Y values
+    // are link `id = 1`, its X values link `id = 2` (docs/xls.md §33.11).
+    {
+        use office_xls::write::{ChartKind, ChartSpec, SheetData};
+        let mut cells = vec![
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("X".to_string()) },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Y".to_string()) },
+        ];
+        for row in 1u16..=6 {
+            cells.push(Cell { row, col: 0, xf: 0, value: CellValue::Number(f64::from(row)) });
+            cells.push(Cell {
+                row,
+                col: 1,
+                xf: 0,
+                value: CellValue::Number(f64::from(row) * 10.0),
+            });
+        }
+        let charts = [
+            ChartSpec::new(ChartKind::Scatter, (1, 6, 1, 1), (8, 0))
+                .categories(1, 6, 0)
+                .title("WRITER-SCATTER")
+                .series("Sales"),
+            ChartSpec::new(ChartKind::Scatter, (1, 6, 1, 1), (8, 6))
+                .categories(1, 6, 0)
+                .title("WRITER-SCATTER-LEGEND")
+                .series("Sales")
+                .legend(),
+        ];
+        let sheet = SheetData::new("Scatter", &cells).with_charts(&charts);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-scatter.xls", &xls).unwrap();
+        println!("samples/written-scatter.xls ({} bytes)", xls.len());
+    }
+
     // A worksheet with pictures: the image itself goes into the workbook's
     // drawing group, the sheet keeps a frame over a range of cells.
     if let Ok(png) = std::fs::read("samples/pixel.png") {
