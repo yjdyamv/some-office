@@ -3736,6 +3736,10 @@ mod tests {
         // part of its instruction, not of the result Word displays.
         assert_eq!(fields[2].result, "yes");
         assert_eq!(fields[3].result, "7");
+        // The `flt` type codes come back from `PlcffldMom`, so a reader can tell
+        // a page number from a link without pattern-matching the instruction.
+        let kinds: Vec<u8> = fields.iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, [33, 88, 7, 33]);
     }
 
     #[test]
@@ -3812,6 +3816,10 @@ mod tests {
         assert_eq!(fields[0].result, "Chapter one\t1\rChapter two\t2");
         assert!(fields[1].code.contains("_Toc90000001"), "{:?}", fields[1].code);
         assert_eq!(fields[1].result, "Chapter one	1");
+        // `TOC` is `flt` 13; the entry wrapping the bookmark is a `HYPERLINK`
+        // (88), with the page number a `PAGEREF` (37) inside it.
+        assert_eq!(fields[0].kind, 13);
+        assert_eq!(fields[1].kind, 88);
     }
 
     #[test]

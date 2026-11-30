@@ -803,6 +803,64 @@ fn microsoft_legends_sit_where_their_frames_put_them() {
     );
 }
 
+/// The `flt` code beside each field comes from `PlcffldMom`, so the reader can
+/// name a field's kind without pattern-matching its instruction, and a file Word
+/// mis-typed shows up as a wrong code rather than as a bare instruction.
+#[test]
+fn doc_samples_carry_their_field_type_codes() {
+    let p = sample("written-fieldtypes.doc");
+    if !p.exists() {
+        return;
+    }
+    let doc = office_doc::parse(&std::fs::read(&p).unwrap()).unwrap();
+    let parsed = doc.fields();
+    let fields: Vec<(u8, &str)> = parsed.iter().map(|f| (f.kind, f.code.as_str())).collect();
+    assert_eq!(
+        fields,
+        [
+            (33, "PAGE"),
+            (26, "NUMPAGES"),
+            (27, "NUMWORDS"),
+            (31, "DATE"),
+            (32, "TIME"),
+            (29, "FILENAME"),
+            (15, "TITLE"),
+            (17, "AUTHOR"),
+            (12, "SEQ Chapter"),
+            (3, "REF Chapter"),
+            (10, "STYLEREF \"Heading 1\""),
+            (7, "IF 1 = 1 \"yes\" \"no\""),
+            (34, "= 2 * 3"),
+            (54, "AUTONUM"),
+            (53, "AUTONUMLGL"),
+            (52, "AUTONUMOUT"),
+            (90, "LISTNUM"),
+            (35, "QUOTE \"said\""),
+            (85, "DOCPROPERTY \"Title\""),
+            (57, "SYMBOL 0x41"),
+            (0, "NOSUCHFIELD x"),
+        ]
+    );
+    // `Doc::field_marks` is the same table keyed by CP, for callers that walk the
+    // text themselves instead of calling `fields()`.
+    let marks: Vec<u8> = doc.field_marks.iter().map(|(_, kind)| *kind).collect();
+    assert_eq!(marks, fields.iter().map(|(kind, _)| *kind).collect::<Vec<u8>>());
+}
+
+/// Fields Word wrote itself carry the same codes, so the table is not just our
+/// own convention: a hyperlink is `flt` 88.
+#[test]
+fn microsoft_fields_carry_their_type_codes() {
+    let p = ms_sample("hyperlink.doc");
+    if !p.exists() {
+        return;
+    }
+    let doc = office_doc::parse(&std::fs::read(&p).unwrap()).unwrap();
+    let field = doc.fields().remove(0);
+    assert_eq!(field.kind, 88, "{:?}", field.code);
+    assert!(field.code.starts_with("HYPERLINK"));
+}
+
 /// A chart sheet carries the title, the axis titles and the series names in
 /// `SeriesText` records; only the nesting depth tells them apart.
 #[test]

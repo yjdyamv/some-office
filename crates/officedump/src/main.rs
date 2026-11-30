@@ -77,7 +77,7 @@ commands:
   media  extract embedded images (ppt Pictures stream, doc Data stream, xls drawing group)
   stories  .doc: split the text stream into main / footnote / header stories
   styles   .doc: print the style sheet (istd -> style name)
-  fields   .doc: every field (instruction and cached result) in the main text
+  fields   .doc: every field (flt type code, instruction, cached result)
   tables   .doc: every table in the main story, cell by cell
   raw    dump the record/byte layout header of the main stream
   anomalies  ppt: text boxes whose style/special-info counts disagree with their text
@@ -725,7 +725,8 @@ fn stories(
     Ok(())
 }
 
-/// Every field of the main text: the instruction, then the cached result.
+/// Every field of the main text: the `flt` type code, the instruction, then the
+/// cached result.
 fn fields(
     cfb: &Cfb,
     bytes: &[u8],
@@ -736,7 +737,7 @@ fn fields(
     }
     let doc = open_doc(bytes, password)?;
     for field in doc.fields() {
-        println!("{:<28} {:?}", field.code, field.result);
+        println!("flt={:<3} {:<28} {:?}", field.kind, field.code, field.result);
     }
     Ok(())
 }

@@ -1387,12 +1387,26 @@ Word 自己写的样本（`samples/ms/hyperlink.doc`，用 `Hyperlinks.Add` 造�
 `Doc::fields() -> Vec<Field>` 列正文里的**每一个**域，不只是超链接：
 
 ```rust
-pub struct Field { pub code: String, pub result: String }
+pub struct Field { pub code: String, pub result: String, pub kind: u8 }
 ```
 
 `code` 是指令（分隔符前的文字，去首尾空白），`result` 是分隔符与 `0x15` 之间 Word
-缓存的结果。目录（`TOC`）、题注（`SEQ`）、交叉引用（`REF`）、条件域（`IF`）都从这里
-读得到；`officedump fields <file>` 每次打印一行。
+缓存的结果，`kind` 是 `PlcffldMom` 里那条域自己的 `flt` 类型码（[MS-DOC] §2.9.90，
+`0` = 文件没给这条域类型）。目录（`TOC`）、题注（`SEQ`）、交叉引用（`REF`）、
+条件域（`IF`）都从这里读得到；`officedump fields <file>` 每次打印一行：
+
+```text
+flt=33  PAGE                         "7"
+flt=13  TOC \o "1-3" \h              "Chapter one\t1\rChapter two\t2"
+flt=37  PAGEREF _Toc90000001 \h      "1"
+flt=0   NOSUCHFIELD x                "cached"
+```
+
+`kind` 来自 FIB 第 16 对 `PlcffldMom`：那是一张按 CP 排的 PLC，每个域标记一条，
+**三条一组**（`0x13` 开始、`0x14` 分隔、`0x15` 结束），`FLD` 的两字节在开始标记上是
+`fldch`（低字节 `0x13`）+ `flt`（高字节）。所以同一张表既给读取器类型码，也是写入器
+判断「Word 会把这条域当成哪个域」的依据（§14.14.2）。`Doc::field_marks` 直接暴露
+`(CP, flt)` 对，供不想走 `fields()` 的调用方使用。
 
 域可以套域，`IF` 的指令里常嵌一个 `PAGE`。解析用栈：`0x13` 压栈、`0x14` 把栈顶切成
 「已过分隔符」、`0x15` 弹栈产出一条。两条传播规则让结果与 Word 的显示一致：

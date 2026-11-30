@@ -386,6 +386,10 @@ pub struct Doc {
     /// pair 21) and the two PLCs `PlcfBkf` (22) and `PlcfBkl` (23). Empty
     /// when the file has none.
     pub bookmarks: Vec<Bookmark>,
+    /// Where each field's begin mark sits in the main text, and the `flt` code
+    /// Word filed it under: `(CP of the 0x13, high byte)` from `PlcffldMom`
+    /// (FIB pair 16). Empty when the file has no field table.
+    pub field_marks: Vec<(u32, u8)>,
 }
 
 /// One Word comment: where it anchors in the main text, who wrote it, and what
@@ -407,13 +411,19 @@ pub struct DocComment {
 ///
 /// The two are only the characters between the field marks; a `TOC` field's
 /// result is therefore the cached entry list Word stored last time it updated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Field {
     /// The instruction, e.g. `PAGE`, `HYPERLINK "https://example.com"`,
     /// `TOC \o "1-3" \h`.
     pub code: String,
     /// The text Word shows for it (empty when the file stored no result).
     pub result: String,
+    /// The `flt` code Word filed the field under ([MS-DOC] §2.9.90), from the
+    /// high byte of the begin mark in `PlcffldMom`. `0` when the file's table
+    /// does not list this field (or lists it as `fldchOnly`); a file Word wrote
+    /// with a field it could not parse stores `1` there, which is what Word
+    /// reports as `wdFieldEmpty` with type `-1`.
+    pub kind: u8,
 }
 
 /// One bookmark: a named character range in the main text.
@@ -627,6 +637,7 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
             list_overrides: Vec::new(),
             comments: Vec::new(),
             bookmarks: Vec::new(),
+            field_marks: Vec::new(),
             summary: None,
             doc_summary: None,
         });
@@ -776,6 +787,13 @@ fn parse_impl(bytes: &[u8], password: Option<&str>) -> Result<Doc> {
         list_overrides,
         comments,
         bookmarks,
+        field_marks: plcf_fld(&table, pair(16).0, pair(16).1)
+            .into_iter()
+            // Only the begin marks carry a type: the separator (`0x14`) and the
+            // end mark (`0x15`) sit in the same table with 0xFF / 0x80 there.
+            .filter(|(_, fld)| (fld & 0xFF) == 0x13)
+            .map(|(cp, fld)| (cp, (fld >> 8) as u8))
+            .collect(),
         summary: cfb
             .stream(office_oleps::SUMMARY_STREAM)
             .ok()
@@ -1327,6 +1345,45 @@ impl Story {
     }
 }
 
+/// The field table `PlcffldMom` (FIB pair 16): one cut point per field mark in
+/// the main text, plus one `FLD` per cut point but the last. The PLC holds every
+/// mark of the field — the `0x13`, the `0x14` and the `0x15` — so the entries
+/// come in threes, and the `FLD`'s high byte on the begin mark is the `flt` type
+/// code ([MS-DOC] §2.9.90).
+///
+/// A `FLD` is 1 byte when its `cchAndFlags` stays under `0x80` (`fldchOnly`: the
+/// mark exists in the text but the table carries no type) and 2 bytes
+/// otherwise, and the PLC's total size is what tells the two apart: `4k + 2(k -
+/// 1)` versus `4k + (k - 1)` for `k` cut points. Word 2016 writes the 2-byte
+/// form for every field it types, and so does our writer.
+fn plcf_fld(table: &[u8], fc: u32, lcb: u32) -> Vec<(u32, u16)> {
+    let lcb = lcb as usize;
+    // `lcb = 4k + w(k - 1)` with `w` the FLD width in bytes.
+    let width = if lcb >= 4 && (lcb - 4) % 6 == 0 {
+        2
+    } else if lcb >= 4 && (lcb - 4) % 5 == 0 {
+        1
+    } else {
+        return Vec::new();
+    };
+    let count = (lcb - 4) / (4 + width) + 1;
+    let Some(plc) = table.get(fc as usize..fc as usize + lcb) else {
+        return Vec::new();
+    };
+    (0..count - 1)
+        .filter_map(|i| {
+            let cp = plc.get(i * 4..i * 4 + 4)?;
+            let cp = u32::from_le_bytes([cp[0], cp[1], cp[2], cp[3]]);
+            let at = count * 4 + i * width;
+            // The 2-byte form keeps `fldch` in the low byte and the `flt` code
+            // in the high one; the 1-byte form is the mark alone.
+            let low = u16::from(plc.get(at).copied().unwrap_or(0));
+            let high = if width == 2 { u16::from(plc.get(at + 1).copied().unwrap_or(0)) } else { 0 };
+            Some((cp, low | (high << 8)))
+        })
+        .collect()
+}
+
 /// `PlcffndRef` cut points. Unlike the bare arrays this PLC trails one 2-byte
 /// `FRD` per note after the cut points, so `lcb` is `4k + 2(k-1)` for k cut
 /// points: `samples/ms/footnote2.doc` reads `lcb = 10` for `[17, 63]` plus one
@@ -1739,6 +1796,9 @@ impl Doc {
         // (start position, code, result, past the separator?)
         let mut stack: Vec<(usize, String, String, bool)> = Vec::new();
         let mut out: Vec<(usize, Field)> = Vec::new();
+        // `PlcffldMom` is authoritative for the type code and is keyed by CP, so
+        // a mark the text walker skipped still never borrows its neighbour's.
+        let kinds: std::collections::HashMap<u32, u8> = self.field_marks.iter().copied().collect();
         // Every enclosing field that is still reading its instruction also sees
         // the nested field's own characters — marks included — so the outer
         // instruction comes back exactly as written.
@@ -1768,6 +1828,7 @@ impl Doc {
                         let field = Field {
                             code: code.trim().to_string(),
                             result: result.trim_end().to_string(),
+                            kind: kinds.get(&(start as u32)).copied().unwrap_or(0),
                         };
                         if let Some(parent) = stack.last_mut() {
                             if parent.3 {
