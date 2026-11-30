@@ -444,6 +444,49 @@ Word 自己（COM 读取）确认：第 1 段 `bold = -1, size = 18, color = 255
 另一个必须用真应用才能发现的问题在容器层：目录项的兄弟链必须按
 （名字长度，大写名）排序，否则 Word/WPS 挂死而 Excel 无感（`docs/cfb.md` §8）。
 
+## 10.2 页眉故事：CLX 末 CP 必须比 `ccp*` 之和多 1
+
+症状是最容易误判的那种：带尾注（或批注）的 `.doc` 在 Word 里正文、脚注、尾注
+全部正常，**页眉页脚却完全不显示**；`Documents.Open` 不报错、不挂死，
+`tools/check_header.ps1` 只给出 `section 1 header: []`。最初归因为「尾注故事和
+页眉故事抢同一个 CP」，顺着这个方向把 `ccpHdd`、`PlcfHdd`、SED、DOP、FIB flags
+逐个改了一圈，没有一个能改变症状 —— 那些都不是病因。
+
+真正的判据来自 `StoryRanges`：把 Word 造出来的故事全枚举出来
+（`tools/check_stories.ps1`），坏文件只有 7 个故事，缺的正好是
+`wdHeaderFooterPrimary`（7/9）：
+
+```text
+samples/written-notes-header.doc  stories=7   type 1,2,3,12,13,15,16
+samples/ms/header-note.doc        stories=9   type 1,2,3,7,9,12,13,15,16
+```
+
+也就是说 Word 根本没去构页眉故事 —— 问题在「哪些 CP 属于文件」这一层，而不在
+页眉故事的内容里。把 `samples/ms` 下所有 Word 文件的 CLX 末 CP 与 `sum(ccp*)`
+对账，规律立刻出来：
+
+| 文件（Word 2016 写） | `sum(ccp*)` | 末 piece CP |
+|---|---|---|
+| 纯文字（`bookmarks.doc`、`lists.doc`…） | n | n |
+| `endnote2.doc` | 65 | 66 |
+| `header.doc` | 95 | 96 |
+| `header-note.doc` | 171 | 172 |
+| `comments.doc` | 97 | 98 |
+
+带任何子故事（脚注/页眉/批注/尾注）时，末 piece 总是多盖一个字符，而那个字符在
+流里真实存在（最后一段故事末尾多一个 `\r`）。反向验证：拿 Word 自己的
+`header-note.doc`，只把末 CP 172 改成 171（其余字节不动），它的页眉也立刻消失；
+再把我们自己的文件改成 172 并在流末尾补一个 `\r`，页眉页脚马上就回来。
+
+排除项（都做过、都无效）：FIB flags `0x1204` ↔ `0x52F0`、四条 piece 合并成
+Word 那样一条压缩 piece、`SED.fn` 46 ↔ 0、清空 DOP 那几对 `fclcb`、去掉尾注
+故事开头的 `\x02`。
+
+修法：末尾故事（批注、尾注）写两个 `\r`，一个计入 `ccpAtn`/`ccpEdn`、另一个
+不计入；页眉故事自带两个字符余量，不需要额外补。`cargo test -p office-doc --lib`
+的 `the_piece_table_covers_one_uncounted_character_per_compound_document` 把这个
+不变式钉住，真 Word 复核见 `docs/doc.md` §14.7。
+
 ## 11. PowerPoint 的隐含校验：`TextSpecialInfoAtom` 的字符数
 
 写入器生成的文件一度被 PowerPoint 一律判为「Office 检测到文件有问题」，而我们的读取器能完整读回、`Document`/`PersistDirectory`/`UserEditAtom` 与真文件逐字节一致。定位过程（`docs/ppt.md` §9.3）：用 COM 让 PowerPoint 写出**同样文字**的对照文件 `samples/ms/same.ppt`，再 diff 两者最后一个 `Slide` 的子树 —— 唯一差异是：

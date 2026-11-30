@@ -778,24 +778,48 @@ twosections.doc       cps(20) = [0,3,6,6,9,12,12,14,23,25,34,36,38,38,38,38,38,3
    —— 我们的写入器只在任一槽非空时才生成它，普通文档的字节因此完全不变。
    但**有脚注或尾注时必须写**：`ccpHdd=0` 时 Word 会报「无法读取页眉/页脚」。
 
-#### 有尾注时页眉会消失（已知取舍）
+#### 有尾注时页眉会消失 —— CLX 末 CP 必须比 `ccp*` 之和多 1
 
-尾注故事必须从 `ccp*` 之和开始，而那个位置正是 `ccpHdd`；页眉却要求故事比
-`ccpHdd` 多两个字符。两者不可兼得：
-
-- 让两个故事重叠（尾注从 `ccpHdd` 起、页眉故事仍多两个字符）→ Word 判定文件损坏；
-- 让尾注从物理末尾起（不重叠）→ `ccp*` 之和对不上，Word 同样判定损坏；
-- 把 `ccpHdd` 提到故事长度（不重叠且账目自洽）→ 文件有效、尾注可读，**页眉不显示**。
-
-写入器选第三种：有尾注时页眉故事写成 `ccpHdd` 长度、末 CP 等于 `ccpHdd`。
-`write::tests::an_endnote_story_starts_where_the_counts_put_it` 把这个形状钉住，
-`docs/doc.md` 这里记下取舍。真 Word 复核（`tools/check_header.ps1` + `check_endnote.ps1`）：
+症状：有尾注（或有批注）的文档，Word 打开后正文和尾注都正常，**页眉页脚整个
+不显示**；`tools/check_header.ps1` 读出 `section 1 header: []`。`tools/check_stories.ps1`
+把 `StoryRanges` 全列出来才看出真正的差别 —— 这样的文件里 Word 根本没造出
+`wdHeaderFooterPrimary`（story type 7/9）这两个故事：
 
 ```text
---- hdronly   section 1 header: [Draft header\r]        <- 没有尾注，页眉正常
---- hdrftn   section 1 header: [Draft header\r]        <- 有脚注也正常
---- hdredn   section 1 header: []   endnote 1: [endnote text]   <- 有尾注，页眉不显示
+samples/written-notes-header.doc  stories=7   type 1,2,3,12,13,15,16     <- 没有 7/9
+samples/ms/header-note.doc        stories=9   type 1,2,3,7,9,12,13,15,16  <- Word 自己的文件
 ```
+
+病因不在页眉故事本身（`ccpHdd`、`PlcfHdd`、分节属性、SED、FIB flags 逐个改过
+都不影响），而在 **CLX 的末 CP**：
+
+- 只要文档带任何子故事（脚注、页眉、批注、尾注），Word 自己写的 piece table
+  都覆盖到 `sum(ccp*) + 1`，那个多出来的字符在流里真实存在（故事末尾多一个
+  `\r`）。`samples/ms/header-note.doc` 的 `ccp*` 之和是 171，piece 是 `0..172`。
+- 我们的写入器原来让末 piece 正好停在 `sum(ccp*)` 上，Word 于是不给这些文件
+  造页眉故事。把 Word 自己的文件按同样方式改短（末 CP 172 → 171）也能把它的
+  页眉弄没 —— 反向验证成立。
+- 修法：末尾故事（批注、尾注）写两个 `\r`，其中一个计入 `ccp*`、另一个不计入。
+  页眉故事自己本来就有余量（`PlcfHdd` 的末 CP 落在 `ccpHdd + 2`，见 §14.16.1），但
+  那两个字符只有在页眉是最后一个故事时才落在页眉身上；后面还有故事时它们属于
+  下一个故事，所以余量必须由最后一个故事自己带。
+
+真 Word 复核（`tools/check_header.ps1` + `check_endnote.ps1`，Word 2016）：
+
+```text
+--- samples/written-header.doc      header: [Draft header\r]   footer: [Draft footer\r]
+--- samples/written-footnotes.doc   header: [\r]               （没有页眉内容，故事存在）
+--- samples/written-notes-header.doc header: [Draft header\r]  endnote 1: [endnote text]
+--- samples/written-endnotes.doc    header: [\r]               endnote 1: [endnote text]
+```
+
+再检查一遍的捷径：`StoryRanges` 里有 9 个故事（含 7 和 9）就是对的。写侧形状由
+`write::tests::notes_and_a_header_share_one_stream` 与
+`write::tests::an_endnote_story_starts_where_the_counts_put_it` 钉住。
+
+顺带记录两条**不成立**的猜测，省得以后再走一遍：把 FIB flags 从 `0x1204` 改成
+Word 的 `0x52F0`、把四条 piece 合并成 Word 那样的一条压缩 piece，页眉都不会
+回来；`SED.fn`、DOP 那几对 `fclcb` 清空也一样。
 
 读取侧对应 API：
 
@@ -1019,8 +1043,9 @@ samples/written-endnotes.doc    ccp=[91, 16, 25, 0, 0, 15, 0, 0]
 
 `both3.doc` 是 Word 自己写的「脚注 + 尾注」样本（脚注标记在 CP 18、尾注标记在
 CP 37），三张表的形状与我们的输出一致；`sed_end = 91 + 16 + 25 + 15 + 1 = 148`
-对得上 `PlcfendRef` 的收尾 CP。注意 `written-endnotes.doc` 的 `ccpHdd` 是 25 ——
-有尾注时页眉故事不写那多出来的两个字符，原因见 §14.7「有尾注时页眉会消失」。
+对得上 `PlcfendRef` 的收尾 CP。`written-endnotes.doc` 的 `ccpHdd` 是 25、piece 收在
+148 —— 有尾注时页眉故事少了那两个字符的余量，代价由尾注故事末尾多出的那个
+`\r`（不计入 `ccpEdn`）补上，原因见 §14.7「有尾注时页眉会消失」。
 
 #### 一次「Word 一直转圈」的排查
 
@@ -1577,6 +1602,10 @@ initials 为 `jy`、正文 `0x05` 位置与两个 anchor 一致）。
 时写 3 个 `\r`，后面还有故事时写 1 个（因为下一个故事必须正好从 `ccp*` 之和、也就是
 `ccpHdd` 开始）。写入器据此判断 `story_follows = !comments.is_empty() ||
 !endnotes.is_empty()`。
+
+页眉若是最后一个故事，那两个多出来的字符正是 CLX 需要的「`sum(ccp*) + 1`」余量；
+页眉之后还有故事时，余量改由末尾故事（批注或尾注）的第二个 `\r` 提供 —— 它不计入
+`ccpAtn` / `ccpEdn`。两个位置任选其一，但整个文件必须有一个（doc.md §14.7）。
 
 ### 14.17 文档属性（SummaryInformation）
 

@@ -1412,10 +1412,12 @@ impl Builder<'_> {
             lay_out(&paragraphs, &mut utf16, &mut spans, &mut para_ends, &mut next_picture, &picture_offsets);
         }
         // One paragraph mark closes the story, but `lay_out` already ends each
-        // comment's last paragraph with one; the extra mark separates the last
-        // comment from the story end, exactly as Word writes it.
+        // comment's last paragraph with one; the mark separates the last
+        // comment from the story end, exactly as Word writes it. A second mark
+        // follows uncounted: the piece table has to reach one character past
+        // the `ccp*` sum or Word drops the header story of the section.
         let closing = utf16.len() as u32 / 2 - story_start;
-        push_story("\r", &mut utf16, &mut spans, &mut para_ends);
+        push_story("\r\r", &mut utf16, &mut spans, &mut para_ends);
         ann_cps.push(closing);
         ccp_atn = closing + 1;
     }
@@ -1442,10 +1444,23 @@ impl Builder<'_> {
             lay_out(note, &mut utf16, &mut spans, &mut para_ends, &mut next_picture, &picture_offsets);
         }
         let closing = utf16.len() as u32 / 2 - story_start;
-        push_story("\r", &mut utf16, &mut spans, &mut para_ends);
+        // Two marks: one closes the story (counted in `ccpEdn`), the second is
+        // the uncounted character the piece table has to cover. Without it the
+        // last piece ends exactly on the `ccp*` sum and Word 2016 then refuses
+        // to build the header story (`samples/written-notes-header.doc` read
+        // back as `section 1 header: []` before this).
+        push_story("\r\r", &mut utf16, &mut spans, &mut para_ends);
         edn_cps.push(closing);
         ccp_edn = closing + 1;
     }
+    // The piece table reaches exactly `sum(ccp*) + 1` whenever the document has
+    // a sub-story, and the stream really holds that byte: Word 2016 builds no
+    // header story at all for a file whose last piece ends on the `ccp*` sum
+    // (`docs/doc.md` §14.7). The extra character comes from whichever story
+    // closes the file: the annotation or endnote story, which ends with two
+    // paragraph marks, or the header story, whose three-mark trailer reaches two
+    // characters past `ccpHdd`. So `ccp_total` here is `sum(ccp*) + 1` by
+    // construction, never `sum(ccp*)`.
     let ccp_total = utf16.len() as u32 / 2;
     let fc_min = TEXT_AT as u32;
     let fc_mac = TEXT_AT as u32 + utf16.len() as u32;
@@ -3387,6 +3402,11 @@ mod tests {
         assert_eq!(doc.footnote_slots.last(), Some(&(ccp_text + ccp_ftn + ccp_hdd + 1)));
         // One piece per story keeps Word reading each at the right place.
         assert_eq!(doc.pieces.len(), 3);
+        // ...and the last piece reaches past the counted text. A header that
+        // closes the file carries two uncounted marks of its own; Word needs at
+        // least one such byte, because a table that ends exactly on the `ccp*`
+        // sum costs the header story (docs/doc.md §14.7).
+        assert_eq!(doc.pieces.last().unwrap().cp_end, ccp_text + ccp_ftn + ccp_hdd + 2);
     }
 
     #[test]
@@ -3416,6 +3436,49 @@ mod tests {
         assert_eq!(doc.endnote_slots, vec![27, closing]);
         assert_eq!(doc.endnote_text_slots, vec![0, ccp_edn - 1, ccp_edn + 2]);
         assert_eq!(doc.pieces.len(), 4, "one piece per story");
+        // The endnote story carries one paragraph mark the counts do not know
+        // about, so the piece table covers one character past the summed
+        // `ccp*`. Without it Word 2016 builds no header story for the section.
+        let counted = ccp_text + ccp_ftn + ccp_hdd + ccp_edn;
+        assert_eq!(doc.pieces.last().unwrap().cp_end, counted + 1);
+    }
+
+    #[test]
+    fn the_piece_table_covers_one_uncounted_character_per_compound_document() {
+        // Every document with a sub-story (a note, a comment, a header) ends
+        // its last piece one past `sum(ccp*)`; a plain document ends on the
+        // sum, exactly as the Word files in `samples/ms` do.
+        let header = [Paragraph::text("H")];
+        let notes = [vec![Paragraph::text("a note")]];
+        let comments = [CommentSpec {
+            author: "Jamie Yates",
+            initials: "jy",
+            text: "a remark",
+        }];
+        let cases: [(Documents, Vec<Paragraph>); 3] = [
+            (Documents::new(&header, &[]), vec![Paragraph::text("plain body")]),
+            (
+                Documents::new(&[], &[]).endnotes(&notes),
+                vec![Paragraph::text(format!("body{ENDNOTE_MARK}"))],
+            ),
+            (
+                Documents::new(&[], &[]).comments(&comments),
+                vec![Paragraph::text(format!("body{COMMENT_MARK}"))],
+            ),
+        ];
+        for (documents, body) in cases {
+            let bytes = write_document_and(&body, &documents);
+            let doc = crate::parse(&bytes).unwrap();
+            let counted: u32 = [0, 1, 2, 4, 5].iter().map(|i| doc.fib.ccp_counts[*i]).sum();
+            let compound = counted > doc.fib.ccp_counts[0];
+            let end = doc.pieces.last().unwrap().cp_end;
+            if compound {
+                assert!(end > counted, "piece ends on {end}, counted {counted}");
+            } else {
+                assert_eq!(end, counted);
+            }
+            assert_eq!(doc.fib.fc_mac - doc.fib.fc_min, 2 * end, "fcMac tracks the pieces");
+        }
     }
 
     #[test]
