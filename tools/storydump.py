@@ -107,8 +107,11 @@ def main():
         print('   ccp', ccp, 'sum', sum(ccp), 'wd', len(wd), 'table', len(table))
         for a, b, base, comp, fl in pieces:
             print('   piece %d..%d fc=0x%X comp=%d fl=0x%04x' % (a, b, base, comp, fl))
-        for pair, es, name in [(2, 2, 'fndRef'), (3, 0, 'fndTxt'), (12, 2, 'andRef'),
-                               (13, 0, 'andTxt'), (46, 2, 'endRef'), (47, 0, 'endTxt')]:
+        # Pairs 12/13 are the CHPX/PAPX format-page BTEs, not the annotations;
+        # comments live in pairs 4 (`PlcfandRef`) and 5 (`PlcfandTxt`).
+        # FRD is 2 bytes; the comment reference carries a 30-byte `ATRDPre10`.
+        for pair, es, name in [(2, 2, 'fndRef'), (3, 0, 'fndTxt'), (4, 30, 'andRef'),
+                               (5, 0, 'andTxt'), (46, 2, 'endRef'), (47, 0, 'endTxt')]:
             print('   %-7s' % name, plc(wd, table, pair, es))
         for pair, name in [(11, 'PlcfHdd'), (6, 'PlcfSed')]:
             off = 0x9A + pair * 8

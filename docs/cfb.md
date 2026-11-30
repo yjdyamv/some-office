@@ -137,7 +137,10 @@ FAT 本身是一个 `u32` 数组，`fat[s]` 给出扇区 `s` 的后继扇区号�
 | .xls | `Workbook`（老版本叫 `Book`） | 整个 BIFF 记录流 |
 | .ppt | `PowerPoint Document` + `Current User` | 记录树 + 当前编辑指针 |
 
-另外都有 `\x05SummaryInformation`（属性集，标题/作者/页数等），本仓库暂不解析。
+另外都有 `\x05SummaryInformation` / `\x05DocumentSummaryInformation`（OLE 属性集：
+标题、作者、页数、公司等），由 `office-oleps` 解析，三种格式的读取器都把结果挂在
+`summary` / `doc_summary` 字段上；写入器可以自己写这两个流（`Documents::summary`、
+`write_workbook_with(...summary)`、`Presentation::summary`），见 `docs/evidence.md`。
 
 ## 7. 代码映射
 
