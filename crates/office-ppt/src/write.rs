@@ -37,6 +37,8 @@ pub struct SlideSpec {
     pub transition: Option<Transition>,
     /// Hide the slide: it stays in the deck but is skipped in a show.
     pub hidden: bool,
+    /// Plain auto shapes (rectangles and ellipses), in drawing order.
+    pub auto_shapes: Vec<AutoShapeSpec>,
 }
 
 impl SlideSpec {
@@ -48,6 +50,7 @@ impl SlideSpec {
             notes: String::new(),
             transition: None,
             hidden: false,
+            auto_shapes: Vec::new(),
         }
     }
 
@@ -79,6 +82,12 @@ impl SlideSpec {
     /// Put one picture on the slide, drawn at `width` x `height` points.
     pub fn with_picture(mut self, data: impl Into<Vec<u8>>, width: i32, height: i32) -> Self {
         self.pictures.push(PictureSpec::new(data, width, height));
+        self
+    }
+
+    /// Draw a plain rectangle or ellipse (docs/ppt.md §9.28).
+    pub fn with_auto_shape(mut self, spec: AutoShapeSpec) -> Self {
+        self.auto_shapes.push(spec);
         self
     }
 }
@@ -349,6 +358,10 @@ pub fn write_presentation_with(
                 }
             };
             shapes.push(picture_shape(next, pib as u32, picture.width, picture.height));
+            next += 1;
+        }
+        for shape in &spec.auto_shapes {
+            shapes.push(auto_shape(next, *shape));
             next += 1;
         }
 
@@ -991,6 +1004,131 @@ pub fn picture_shape(spid: u32, pib: u32, width: i32, height: i32) -> Vec<u8> {
                 shape[at + 4..at + 6].copy_from_slice(&(right as i16).to_le_bytes());
                 shape[at + 6..at + 8].copy_from_slice(&(bottom as i16).to_le_bytes());
             }
+        }
+        pos += 8 + len;
+    }
+    shape
+}
+
+/// The two auto shapes this crate draws: a filled rectangle and an ellipse.
+///
+/// The geometry is **not** a property: PowerPoint keeps it in the `F122`
+/// "shape xml" blob (a zipped DrawingML part), so each preset needs its own
+/// `SpContainer` template rather than another `FOPT` pair (docs/ppt.md §9.28).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoShape {
+    Rectangle,
+    Oval,
+}
+
+impl AutoShape {
+    fn template(self) -> &'static [u8] {
+        match self {
+            AutoShape::Rectangle => RECTANGLE_SHAPE_TEMPLATE,
+            AutoShape::Oval => OVAL_SHAPE_TEMPLATE,
+        }
+    }
+}
+
+/// `OfficeArtSpContainer` of a rectangle, taken from a slide PowerPoint wrote.
+const RECTANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/rectangle-shape.bin");
+/// `OfficeArtSpContainer` of an ellipse, same source.
+const OVAL_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/oval-shape.bin");
+
+/// An auto shape on a slide: a rectangle or an ellipse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoShapeSpec {
+    pub kind: AutoShape,
+    /// Size in points.
+    pub width: i32,
+    pub height: i32,
+    /// Top-left corner in points; `None` keeps the template's position.
+    pub at: Option<(i32, i32)>,
+    /// Fill colour as `0x00BBGGRR` (PowerPoint's `RGB`); `None` keeps the
+    /// template's colour.
+    pub colour: Option<u32>,
+}
+
+impl AutoShapeSpec {
+    pub fn new(kind: AutoShape, width: i32, height: i32) -> Self {
+        AutoShapeSpec { kind, width, height, at: None, colour: None }
+    }
+
+    /// Place the shape's top-left corner at `x`, `y` points.
+    pub fn at(mut self, x: i32, y: i32) -> Self {
+        self.at = Some((x, y));
+        self
+    }
+
+    /// Fill the shape with `colour` (`0x00BBGGRR`).
+    pub fn colour(mut self, colour: u32) -> Self {
+        self.colour = Some(colour);
+        self
+    }
+}
+
+/// An auto shape: a filled rectangle or ellipse `width` x `height` points,
+/// drawn at the top-left of the template's anchor (docs/ppt.md §9.28).
+///
+/// The template carries the whole `SpContainer` — `FSP`, the `FOPT` property
+/// table (fill, line, geometry), the `ClientAnchor`, the client data and a
+/// zipped format blob — so only the shape id, the fill colour and the anchor's
+/// right/bottom edges change. The geometry preset is **not** a property: it
+/// lives in the `F122` blob, which is why there are two templates.
+pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
+    let (kind, width, height) = (spec.kind, spec.width, spec.height);
+    let (colour, spec_at) = (spec.colour, spec.at);
+    let mut shape = kind.template().to_vec();
+    let mut pos = 8;
+    while pos + 8 <= shape.len() {
+        let inst = u16::from_le_bytes([shape[pos], shape[pos + 1]]) >> 4;
+        let record = u16::from_le_bytes([shape[pos + 2], shape[pos + 3]]);
+        let len = u32::from_le_bytes([
+            shape[pos + 4],
+            shape[pos + 5],
+            shape[pos + 6],
+            shape[pos + 7],
+        ]) as usize;
+        match record {
+            // The `Sp` record: the shape id, then 4 bytes of flags.
+            0xF00A => shape[pos + 8..pos + 12].copy_from_slice(&spid.to_le_bytes()),
+            // The property table is a run of `(pid, value)` pairs of 6 bytes;
+            // `0x0181` is the fill foreground colour.
+            0xF00B => {
+                let body = pos + 8;
+                for i in 0..inst as usize {
+                    let at = body + i * 6;
+                    if at + 6 > shape.len() {
+                        break;
+                    }
+                    let pid = u16::from_le_bytes([shape[at], shape[at + 1]]);
+                    if pid == 0x0181 {
+                        if let Some(colour) = colour {
+                            shape[at + 2..at + 6].copy_from_slice(&colour.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            // `ClientAnchor` is 8 bytes of 1/8 pt: top, left, right, bottom.
+            0xF010 => {
+                let at = pos + 8;
+                if shape.len() >= at + 8 {
+                    let (top, left) = match spec_at {
+                        Some((x, y)) => (y as i64 * 8, x as i64 * 8),
+                        None => (
+                            i16::from_le_bytes([shape[at], shape[at + 1]]) as i64,
+                            i16::from_le_bytes([shape[at + 2], shape[at + 3]]) as i64,
+                        ),
+                    };
+                    let right = left + width as i64 * 8;
+                    let bottom = top + height as i64 * 8;
+                    shape[at..at + 2].copy_from_slice(&(top as i16).to_le_bytes());
+                    shape[at + 2..at + 4].copy_from_slice(&(left as i16).to_le_bytes());
+                    shape[at + 4..at + 6].copy_from_slice(&(right as i16).to_le_bytes());
+                    shape[at + 6..at + 8].copy_from_slice(&(bottom as i16).to_le_bytes());
+                }
+            }
+            _ => {}
         }
         pos += 8 + len;
     }
@@ -1892,6 +2030,93 @@ mod tests {
         anchors(&doc, 0, doc.len(), &mut sizes);
         assert!(sizes.contains(&(96, 96)), "96x96 anchor missing: {sizes:?}");
         assert!(sizes.contains(&(48, 24)), "48x24 anchor missing: {sizes:?}");
+    }
+
+    /// An auto shape is the template's `SpContainer` with a new id, a new
+    /// anchor and (optionally) a new fill: the geometry lives in the `F122`
+    /// blob, so a rectangle and an ellipse need two templates.
+    #[test]
+    fn auto_shapes_land_on_the_slide() {
+        let deck = vec![SlideSpec::new("SHAPES")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 200, 90)
+                    .at(60, 140)
+                    .colour(0x0000_00FF),
+            )
+            .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 150, 90).at(300, 140))];
+        let bytes = write_presentation(&deck).unwrap();
+        let cfb = office_cfb::Cfb::parse(bytes).unwrap();
+        let doc = cfb.stream("PowerPoint Document").unwrap().to_vec();
+        let shapes = auto_shapes_in(&doc);
+        // `(type, left, top, width, height, fill)`, the anchor in 1/8 pt. The
+        // title placeholder is a rectangle too, so look for ours by anchor.
+        assert!(
+            shapes.contains(&(1, 480, 1120, 1600, 720, Some(0x0000_00FF))),
+            "rectangle missing: {shapes:?}"
+        );
+        assert!(
+            shapes.contains(&(3, 2400, 1120, 1200, 720, Some(0x0000_FF00))),
+            "ellipse missing: {shapes:?}"
+        );
+        assert_eq!(shapes.len(), 3, "title plus the two auto shapes: {shapes:?}");
+    }
+
+    /// `(sp type, left, top, width, height, fill)` for every auto shape in the
+    /// slide, all in 1/8 pt.
+    type Placed = (u16, i64, i64, i64, i64, Option<u32>);
+
+    fn auto_shapes_in(data: &[u8]) -> Vec<Placed> {
+        fn walk(data: &[u8], start: usize, end: usize, out: &mut Vec<Placed>) {
+            for child in crate::records(data, start, end) {
+                if child.kind == ESCHER_SP_CONTAINER {
+                    let mut ty = 0u16;
+                    let mut anchor = (0i64, 0i64, 0i64, 0i64);
+                    let mut fill = None;
+                    for inner in crate::records(data, child.offset + 8, child.offset + 8 + child.len)
+                    {
+                        match inner.kind {
+                            ESCHER_SP => ty = inner.instance,
+                            ESCHER_CLIENT_ANCHOR => {
+                                let p = inner.payload(data);
+                                if p.len() >= 8 {
+                                    let top = i16::from_le_bytes([p[0], p[1]]) as i64;
+                                    let left = i16::from_le_bytes([p[2], p[3]]) as i64;
+                                    let right = i16::from_le_bytes([p[4], p[5]]) as i64;
+                                    let bottom = i16::from_le_bytes([p[6], p[7]]) as i64;
+                                    anchor = (left, top, right - left, bottom - top);
+                                }
+                            }
+                            ESCHER_FOPT => {
+                                let p = inner.payload(data);
+                                for pair in p.chunks_exact(6) {
+                                    let pid = u16::from_le_bytes([pair[0], pair[1]]);
+                                    if pid == 0x0181 {
+                                        fill = Some(u32::from_le_bytes([
+                                            pair[2], pair[3], pair[4], pair[5],
+                                        ]));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ty == 1 || ty == 3 {
+                        out.push((ty, anchor.0, anchor.1, anchor.2, anchor.3, fill));
+                    }
+                }
+                if child.is_container() {
+                    walk(data, child.offset + 8, child.offset + 8 + child.len, out);
+                }
+            }
+        }
+        // Only the slides: the template's master and layout carry shapes too.
+        let mut out = Vec::new();
+        for slide in crate::records(data, 0, data.len()) {
+            if slide.kind == RT_SLIDE {
+                walk(data, slide.offset + 8, slide.offset + 8 + slide.len, &mut out);
+            }
+        }
+        out
     }
 
     #[test]

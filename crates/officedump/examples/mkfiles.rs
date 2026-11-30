@@ -109,7 +109,8 @@ fn main() {
     println!("samples/written-long.doc ({} bytes)", doc.len());
 
     use office_ppt::write::{
-        write_from_slide_template, write_presentation, SlideSpec, Transition, TransitionKind,
+        write_from_slide_template, write_presentation, AutoShape, AutoShapeSpec, SlideSpec,
+        Transition, TransitionKind,
     };
     let deck = vec![
         SlideSpec::new("WRITER-PPT-001").with_body(&["first body line", "second line"]),
@@ -949,6 +950,22 @@ fn main() {
         let bytes = write_presentation(&slides).unwrap();
         std::fs::write("samples/written-transitions.ppt", &bytes).unwrap();
         println!("samples/written-transitions.ppt ({} bytes)", bytes.len());
+    }
+
+    // A slide with two plain auto shapes: a filled rectangle and an ellipse.
+    {
+        let slides = vec![SlideSpec::new("Shapes")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 200, 90)
+                    .at(60, 140)
+                    .colour(0x00FF_0000),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 150, 90).at(300, 140).colour(0x0000_FF00),
+            )];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-shapes.ppt", &bytes).unwrap();
+        println!("samples/written-shapes.ppt ({} bytes)", bytes.len());
     }
 
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.

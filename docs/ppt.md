@@ -1790,3 +1790,65 @@ $ cargo run -q -p officedump --example meta -- samples/written-ppt-metadata.resa
 
 `slides=1` 是我们自己写的值，PowerPoint 原样保留；`paras=2` 与 `revision="1"` 是它按
 自己的统计重算的。
+
+## 9.28 自动形状（矩形与椭圆）
+
+形状容器怎么拼，§9.21 已经给出（`FOPT` 102 字节、`ClientAnchor`、`ClientData`）；
+自动形状在此基础上多两件事：**几何图形不在属性表里**，以及**填充色是 `FOPT`
+的第二个属性**。
+
+先看 PowerPoint 自己写的对照文件（`tools/tmp_shapes.ps1`：
+`Shapes.AddShape(1, 60, 120, 200, 90)` 与 `AddShape(9, 300, 120, 150, 90)`，
+矩形填充 `RGB(255,0,0)`、椭圆 `RGB(0,255,0)`）：
+
+```text
+F004 spid=0x3404 type=1 flags=0x220  parts=F00A F00B F122 F010 F00D
+   FOPT 0x007f = 0x00040000       文本对齐等标志
+   FOPT 0x0080 = 0x0d1b4280       填充样式（纯色 + 主题色位）
+   FOPT 0x0181 = 0x000000ff       ← 填充前景色（BGR）
+   ...
+F004 spid=0x3405 type=3 flags=0xa00  parts=F00A F00B F122 F010 F00D
+   FOPT 0x0181 = 0x0000ff00
+```
+
+两个形状的唯一结构差别是 `FSP` 的 `recInstance`（`1` = 矩形、`3` = 椭圆）和那条
+`F122` —— 它就是「几何预设」的藏身处：里面是一个 ZIP，装着
+`drs/shapexml.xml`（DrawingML 的 `<a:prstGeom prst="rect"/>` / `"ellipse"`）。
+`F122` 头部 `ff 01 00 00 40 00 a9 c3 | size u32` 之后才是 `PK`。
+
+于是两份模板：`crates/office-ppt/templates/rectangle-shape.bin`（218 B）与
+`oval-shape.bin`（224 B），各是一个完整 `F004` 记录，写法与
+`picture-shape.bin` 一致（§9.5）。
+
+**`F122` 可以省**：把这条记录剪掉、把 `F004` 的长度改成
+`218 - (2107 + 8)` 之后，PowerPoint 2016 仍能打开，并且照样把形状认成
+`AutoShapeType = 1 / 9`（因为几何在 `F122` 里，PowerPoint 打开时会按 `FSP` 的
+`recInstance` 重建）。省掉后文件小 2 KB/形状，也免了往 ZIP 里塞 XML；本项目就是这么做的
+（模板里没有 `F122`）。
+
+```rust
+use office_ppt::write::{AutoShape, AutoShapeSpec, SlideSpec};
+
+let slide = SlideSpec::new("Shapes")
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Rectangle, 200, 90).at(60, 140).colour(0x00FF_0000))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 150, 90).at(300, 140).colour(0x0000_FF00));
+```
+
+`colour` 是 `0x00BBGGRR`（PowerPoint 的 `RGB`），写进 `FOPT` 的 `0x0181`；不给就
+沿用模板里的颜色。`at` 不给则沿用模板的左上角。`ClientAnchor` 是
+`top, left, right, bottom`（1/8 pt，无标志位），右/下由 `at` + 尺寸算出。
+
+真 PowerPoint 2016 读回 `samples/written-shapes.ppt`（`tools/check_shapes.ps1`）：
+
+```text
+slides: 1
+slide 1: shapes=3
+  [矩形 3] type=1 auto=1 l=60   t=140 w=200 h=90 fill=16711680 filltype=1
+  [椭圆 4] type=1 auto=9 l=300  t=140 w=150 h=90 fill=65280    filltype=1
+```
+
+`auto=1` / `auto=9` 是 `msoShapeRectangle` / `msoShapeOval`，位置尺寸颜色全对；
+`fill=16711680` 是 `RGB(255,0,0)` 的十进制。
+
+单测 `write::tests::auto_shapes_land_on_the_slide`（直接走查 Escher，断言
+`FSP` 类型、锚点四个边界与 `0x0181` 的填充值）。
