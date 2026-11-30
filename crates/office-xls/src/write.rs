@@ -109,7 +109,7 @@ const REC_WINDOW2: u16 = 0x023E;
 /// `DEFCOLWIDTH` / `COLINFO` — the default and per-column widths.
 const REC_DEFCOLWIDTH: u16 = 0x0055;
 /// Chart substream only: the literal-data header and its three blocks
-/// (`docs/xls.md` §33.11). They reuse `DIMENSIONS`/`NUMBER`/`LABEL` ids, which
+/// (`docs/xls.md` §33.14). They reuse `DIMENSIONS`/`NUMBER`/`LABEL` ids, which
 /// is why they live under their own names here.
 const CHART_REC_DATA_FORMAT: u16 = 0x0200;
 const CHART_REC_CACHED_VALUE: u16 = 0x0203;
@@ -2550,7 +2550,7 @@ pub struct ChartSpec<'a> {
     /// Literal numbers to plot instead of a cell range.
     ///
     /// Non-empty replaces `values`: the chart then carries the numbers inside
-    /// its own substream (`docs/xls.md` §33.11), so it needs no cells at all.
+    /// its own substream (`docs/xls.md` §33.14), so it needs no cells at all.
     pub inline_values: Vec<f64>,
     /// Literal category labels, used with [`ChartSpec::inline_values`]. An
     /// empty list numbers the points 1, 2, 3…
@@ -2625,7 +2625,7 @@ impl<'a> ChartSpec<'a> {
     }
 
     /// Plot these numbers instead of a cell range, which no sheet has to hold.
-    /// The chart's own substream carries them (`docs/xls.md` §33.11).
+    /// The chart's own substream carries them (`docs/xls.md` §33.14).
     pub fn inline(mut self, values: &[f64]) -> Self {
         self.inline_values = values.to_vec();
         self
@@ -3892,7 +3892,7 @@ here");
     #[test]
     fn a_chart_can_carry_its_own_numbers() {
         // No cells at all: the series' data rides in the trailing literal-data
-        // group, so the sheet only needs the chart anchors (docs/xls.md §33.11).
+        // group, so the sheet only needs the chart anchors (docs/xls.md §33.14).
         let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()) }];
         let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
             .inline(&[5.0, 15.0, 25.0])
@@ -3905,7 +3905,7 @@ here");
         assert_eq!(chart.inline_values, [5.0, 15.0, 25.0]);
         assert_eq!(chart.inline_categories, ["alpha", "beta", "gamma"]);
         // Excel reads the labels as doubles when the series does not admit to
-        // caching them, so the series record has to say `0x03` (docs/xls.md §33.11).
+        // caching them, so the series record has to say `0x03` (docs/xls.md §33.14).
         let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
         let series = crate::records(&stream)
             .into_iter()

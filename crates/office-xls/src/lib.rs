@@ -3756,7 +3756,7 @@ mod tests {
 
     /// A scatter chart links its Y values with `id = 1` and its X values with
     /// `id = 2`, so the two ranges come back as values and categories
-    /// (`docs/xls.md` §33.11).
+    /// (`docs/xls.md` §33.12).
     #[test]
     fn reads_a_scatter_chart_from_the_written_sample() {
         let Some(wb) = sample_file("written-scatter.xls") else { return };

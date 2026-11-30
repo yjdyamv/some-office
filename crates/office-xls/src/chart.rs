@@ -54,7 +54,7 @@ pub const REC_PLOT_AREA_FRAME: u16 = 0x1025;
 /// uses for records that mean nothing here).
 pub const REC_LEGEND_ORDINAL: u16 = 0x089D;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
-/// `DataFormat`: the header of a literal-data block (`docs/xls.md` §33.11).
+/// `DataFormat`: the header of a literal-data block (`docs/xls.md` §33.14).
 pub const REC_DATA_FORMAT: u16 = 0x0200;
 /// `CachedValue`: one literal number, `f64` in the last eight bytes.
 pub const REC_CACHED_VALUE: u16 = 0x0203;
@@ -120,7 +120,7 @@ pub struct Chart {
     /// Excel writes these into a `DataFormat` (`0x0200`) group at the end of
     /// the substream, switched by `DataSourceType` (`0x1065`) and carried by
     /// `CachedValue` (`0x0203`) records. A chart with a cell link has neither,
-    /// so this stays empty (see `docs/xls.md` §33.11).
+    /// so this stays empty (see `docs/xls.md` §33.14).
     pub inline_values: Vec<f64>,
     /// Literal category labels; the `CachedLabel` (`0x0204`) twin of
     /// [`Chart::inline_values`].
