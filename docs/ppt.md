@@ -419,6 +419,21 @@ payload 是 `cLevels u16`，然后**每个级别**依次一个 `TextPFException`
 01 00 00 00 ...                         # 级别 1 …
 ```
 
+### 级别之间也继承：缺的字段从上一级拿
+
+每个级别只写**与上一级不同**的字段，没写的继承上一级。`samples/notes.ppt` 的
+正文占位符在原子记录里存的是 `18, 16, -, 14, -`，PowerPoint 2016 的
+`TextRange.Paragraphs(i).Font.Size` 读出来是 `18, 16, 16, 14, 14`：
+
+```text
+$ officedump info samples/notes.ppt   # 继承前只解出 18/16/-/14/-
+```
+
+所以 `master_style_levels` 一边解一边把已解出的字段累积进一个 `TextFormat`，
+每一级都先 `absorb` 再入表（`lib.rs::tests::a_master_level_inherits_what_the_one_above_leaves_out`）。
+只按「本级掩码」读会把第 3、5 级读成空，`inherit_master_styles` 再回退到第 0 级
+（18 磅），字号阶梯就平了。
+
 ### 实测
 
 ```text

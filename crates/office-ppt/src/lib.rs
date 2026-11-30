@@ -701,7 +701,11 @@ pub fn master_style_levels(payload: &[u8]) -> Vec<TextFormat> {
         return Vec::new();
     };
     let mut pos = 2usize;
-    let mut out = Vec::new();
+    let mut out: Vec<TextFormat> = Vec::new();
+    // A level states only what differs from the level above it: PowerPoint
+    // leaves unchanged fields out. The body placeholder of `samples/notes.ppt`
+    // stores sizes 18, 16, -, 14, - and shows 18, 16, 16, 14, 14.
+    let mut inherited = TextFormat::default();
     for _ in 0..levels.min(9) {
         let Some(pf_masks) = u32_at(payload, pos) else { break };
         let Some((next, align)) = pf_exception(payload, pos + 4, pf_masks) else {
@@ -724,7 +728,8 @@ pub fn master_style_levels(payload: &[u8]) -> Vec<TextFormat> {
         if fmt.size == Some(0) || fmt.size.is_some_and(|s| s > 400) {
             fmt.size = None;
         }
-        out.push(fmt);
+        inherited.absorb(&fmt);
+        out.push(inherited.clone());
     }
     out
 }
@@ -1836,6 +1841,22 @@ mod tests {
         let notes = &pres.slides[0].notes;
         assert!(!notes.is_empty(), "the sample has speaker notes");
         assert!(notes.iter().all(|r| r.format.size == Some(12)));
+    }
+
+    #[test]
+    fn a_master_level_inherits_what_the_one_above_leaves_out() {
+        // Measured in PowerPoint 2016 on `samples/notes.ppt`: the body
+        // placeholder's five levels are 18, 16, 16, 14, 14 points, while the
+        // atom stores 18, 16, -, 14, - — the gaps inherit.
+        let pres = crate::open("../../samples/notes.ppt").expect("open");
+        let sizes: Vec<Option<u16>> = pres
+            .master_styles
+            .get(&TextKind::Body)
+            .expect("body levels")
+            .iter()
+            .map(|f| f.size)
+            .collect();
+        assert_eq!(sizes, vec![Some(18), Some(16), Some(16), Some(14), Some(14)]);
     }
 
     #[test]
