@@ -594,7 +594,36 @@ fields=21 paragraphs=21
 
 即该原子的第一个 u32 是「这段文字覆盖的字符数」，PowerPoint 会与 `TextCharsAtom`/`TextBytesAtom` 的长度对账。MS-PPT 2.9.52 只把它记作 `cch`，没有说明它会被校验 —— 这条属于**实测得到、规范未明示**的约束。修好后 PowerPoint 直接接受，两页文字（含中文）全部正确。
 
-## 12. Ghidra：流名选择函数的反编译
+## 12. PowerPoint 的出场动画：一条跟着形状走的原子
+
+读 `docs/ppt.md` §9.29 之前先记住结论：动画不在幻灯片级别，也不在 `F00D`
+（`ClientTextbox`）里，而是在形状自己的 `OfficeArtClientData`（`F011`）里套一个
+`0x1014` 容器、容器里一条 28 字节的 `0x0FF1`：
+
+```text
+F011 ClientData { 0x1014 { 0x0FF1 }, 0x0BC3, 0x041F }
+```
+
+三条取证路线，按成本从低到高：
+
+1. **先用 COM 造 donor，再用深度优先 walker 找原子。** 顺序扫描记录会跑偏
+   （容器的 `recLen` 里含子记录，按 `ver == 0xF` 递归才对）。PowerPoint 2016 的
+   `Shape.AnimationSettings` 仍然可用，写一个幻灯片设一个 `EntryEffect` 就能造出
+   对照文件；`samples/ms/animw.ppt` 里只有标题那条形状带原子，正是「动画属于
+   形状」的直接证据。
+2. **把枚举逐条实测，别按公式推。** COM 的 `EntryEffect = (族 << 8) | 变体`，原子
+   是 `(族 - 1, 变体)`——但对不齐：COM `769`（水平百叶窗）→ 原子 `(2, 1)`，
+   COM `770`（垂直）→ `(2, 0)`，变体号相反。看完规范再按公式写，百叶窗方向就会
+   反。最终实现是一张 33 条的实测表（`ENTRY_EFFECTS`）。
+3. **注意两套编号「互换」的一对**：`animAfterEffect` 的 `1` 是「变暗」、`2` 是
+   「隐藏」，而 COM `PpAfterEffect` 的 `1` 是隐藏、`2` 是变暗。谁按名字猜谁错，
+   实测一次就够（`samples/ms/anim3.ppt`：10 张幻灯片扫 `AfterEffect` 与
+   `TextLevelEffect`）。
+
+PowerPoint 自己写的原子还有两个固定值可以直接照抄：`flags = 0x0400`
+（只有 `fSynchronous`），`slideCount = 1`。
+
+## 13. Ghidra：流名选择函数的反编译
 
 `wwlib.dll` 里那个「按编号返回流名」的辅助函数，反编译结果比反汇编更清楚：
 

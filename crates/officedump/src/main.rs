@@ -263,13 +263,50 @@ fn info(
                     },
                     None => "none".to_string(),
                 };
-                println!("slide {:<6} offset {:<8} persist {:?} runs {} notes {} transition {}",
-                    s.index + 1, s.offset, s.persist_id, s.texts.len(), s.notes.len(), transition);
+                let animations = animations_of(s);
+                println!("slide {:<6} offset {:<8} persist {:?} runs {} notes {} transition {} animation {}",
+                    s.index + 1, s.offset, s.persist_id, s.texts.len(), s.notes.len(), transition, animations);
             }
         }
         Format::Unknown => println!("(no WordDocument / Workbook / PowerPoint Document stream)"),
     }
     Ok(())
+}
+
+/// One line per animated text: the COM entry effect plus the build levels and
+/// the after-effect PowerPoint stores in the shape's `AnimationInfoAtom`
+/// (`docs/ppt.md` §9.29). Every run of one shape carries the same animation, so
+/// only the first run of each group is reported.
+fn animations_of(slide: &office_ppt::Slide) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    for run in &slide.texts {
+        let Some(animation) = run.animation else { continue };
+        if seen.contains(&run.group) {
+            continue;
+        }
+        seen.push(run.group);
+        let mut parts_for_run = vec![format!("entry {}", animation.com_effect())];
+        if animation.build != 1 {
+            parts_for_run.push(format!("build {}", animation.build));
+        }
+        let after = animation.after_effect();
+        if after != 0 {
+            parts_for_run.push(format!("after {after}"));
+        }
+        if animation.delay_ms != 0 {
+            parts_for_run.push(format!("delay {}ms", animation.delay_ms));
+        }
+        if let Some([r, g, b]) = animation.dim_rgb {
+            parts_for_run.push(format!("dim #{r:02X}{g:02X}{b:02X}"));
+        }
+        parts.push(format!("#{} {}", run.group, parts_for_run.join(" ")));
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("; ")
+    }
 }
 
 fn tree(cfb: &Cfb, json: bool) -> Result<(), Box<dyn std::error::Error>> {

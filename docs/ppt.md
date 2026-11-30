@@ -1874,3 +1874,155 @@ slide 2: shapes=4
 锚点四个边界与 `0x0181` 的填充值）与
 `write::tests::every_preset_has_its_own_template`（五种预设各一个，断言
 `AutoShape::preset()` 依次是 `1 / 5 / 9 / 7 / 33`）。
+
+## 9.29 形状的出场动画（`AnimationInfoAtom`）
+
+PowerPoint 的「动画」不是一个幻灯片级字段，而是**每个形状自己的**一条
+`AnimationInfoAtom`（**0x0FF1**，28 字节），套在一个 `AnimationInfo` 容器
+（**0x1014**）里，放在该形状的 `OfficeArtClientData`（**0xF011**）内部：
+
+```text
+Slide (0x03EE)
+└ PPDrawing (0x040C)
+  └ F002 DgContainer
+    └ F003 SpgrContainer
+      └ F004 SpContainer           <- 一个文本占位符
+        ├ F00A Sp
+        ├ F00B FOpt
+        ├ F010 ClientAnchor
+        ├ F011 ClientData          <- 动画在这里
+        │ ├ 0x1014 AnimationInfo   <- 容器，只装一条子记录
+        │ │ └ 0x0FF1 AnimationInfoAtom (recVer 1, recInstance 0, recLen 28)
+        │ ├ 0x0BC3  文本计数器
+        │ └ 0x041F  OLE verb
+        └ F00D ClientTextbox       <- 文字与字符格式
+```
+
+`0x1014` / `0x0FF1` 都不是 `Record::is_container()` 认的容器类型，`0xF011` 也
+不是，所以读侧要显式递归进 `F011`（`walk` 里新加的
+`RT_OFFICEART_CLIENT_DATA` 分支），动画归属哪段文字靠「`F011` 在 `F00D` 之前」
+这个顺序决定：`F011` 里读到的动画交给同一层随后产生的文字 run。
+
+### 9.29.1 28 字节布局与两个「相反」的枚举
+
+```text
+偏移 0   dimColor       u32   ColorIndexStruct：低 24 位 = RGB，高字节
+                              0xFE = 「按 RGB 变暗」，0x07 = 「自动，未设」
+偏移 4   flags          u32   16 个 2 位标志（fReverse/fAutomatic/fSound/
+                              fStopSound/fPlay/fSynchronous/fHide/fAnimateBg），
+                              PowerPoint 自己写 0x0400（只有 fSynchronous）
+偏移 8   soundIdRef     u32
+偏移 12  delayTime      i32   毫秒，负数 = 等上一个动画结束
+偏移 16  orderID        i16   在整页动画顺序里的位置
+偏移 18  slideCount     u16   PowerPoint 一律写 1
+偏移 20  animBuildType  u8    §9.29.2
+偏移 21  animEffect     u8    §9.29.3
+偏移 22  animEffectDirection u8
+偏移 23  animAfterEffect u8   §9.29.2
+偏移 24  textBuildSubEffect u8
+偏移 25  oleVerb        u8
+偏移 26  unused         2 B
+```
+
+两个最容易写错的映射（都是**实测**出来的，规范里的枚举名和 COM 的名字**不是
+同一套编号**）：
+
+| 概念 | COM | 原子字节 |
+|---|---|---|
+| 出场之后不变暗 | `AfterEffect = 0` | `animAfterEffect = 0` |
+| 变暗（`DimColor`） | `AfterEffect = 2` | `animAfterEffect = 1` |
+| 隐藏 | `AfterEffect = 1` | `animAfterEffect = 2` |
+| 点击后隐藏 | `AfterEffect = 3` | `animAfterEffect = 3` |
+| 整段一起出场 | `TextLevelEffect = 16` | `animBuildType = 1` |
+| 不设 | `TextLevelEffect = 0` | `animBuildType = 0` |
+| 按第 n 级段落逐条出场 | `TextLevelEffect = n`（1..5） | `animBuildType = n + 1` |
+
+也就是说「变暗」和「隐藏」在两个编号里正好**互换**：原子里的 `1` 是变暗，
+COM 的 `1` 是隐藏。读侧 `Animation::after_effect()` / `text_level_effect()`
+负责换成 COM 号，写侧 `with_after(com)` / `with_text_level(n)` 负责换回来。
+
+### 9.29.2 `animEffect` 表：COM 高低字节 → 原子两字节
+
+COM 的 `EntryEffect` 是 `(族 << 8) | 变体`，原子把它拆成
+`animEffect = 族 - 1` 与 `animEffectDirection = 变体`——**但对不齐**：COM 的
+`769`（水平百叶窗）在原子里是 `(2, 1)`，`770`（垂直）是 `(2, 0)`，两者
+变体号相反。所以 `Animation::entry()` 用一张逐条实测的表
+（`ENTRY_EFFECTS`，33 条，来源 `samples/ms/animfx.ppt`：19 张幻灯片，每张
+一张形状设一个 `EntryEffect` 再读回原子）：
+
+| COM `EntryEffect` | 效果 | `animEffect` | `animEffectDirection` |
+|---|---|---|---|
+| 257 | 剪切 | 0 | 0 |
+| 769 / 770 | 百叶窗 水平 / 垂直 | 2 | 1 / 0 |
+| 1025 / 1026 | 棋盘 横 / 纵 | 3 | 0 / 1 |
+| 1281..1285 | 覆盖 左/上/右/下/左上 | 4 | 0..4 |
+| 1537 | 溶解 | 5 | 0 |
+| 1793 | 淡入淡出 | 6 | 0 |
+| 2049..2052 | 揭开 左/上/右/下 | 7 | 0..3 |
+| 2305 / 2306 | 随机条 横 / 纵 | 8 | 0 / 1 |
+| 2817..2820 | 擦除 左/上/右/下 | 10 | 0..3 |
+| 3073 / 3074 | 盒状 外 / 内 | 11 | 0 / 1 |
+| 3329 / 3330 | 飞入 左 / 上 | 12 | 0 / 1 |
+| 3585..3588 | 拆分 横外/横内/纵外/纵内 | 13 | 0..3 |
+| 3841..3843 | 闪烁 快/中/慢 | 14 | 0..2 |
+
+COM 的 `3844`（`ppEffectAppear`）会被 `AnimationSettings` 拒绝，PowerPoint 存成
+剪切（`animEffect = 0`）；再往上的取值直接抛
+`This enumeration value is not valid for animation effects`，不产生原子。
+
+### 9.29.3 写：两条路径都要注入
+
+```rust
+use office_ppt::write::{Animation, SlideSpec};
+
+let slide = SlideSpec::new("Fades in")
+    .with_body(&["one line", "then another"])
+    .with_title_animation(Animation::entry(1793))
+    .with_body_animation(
+        Animation::entry(1537)
+            .with_text_level(2)      // 按第 2 级段落逐条出现
+            .with_after(2)           // 出场后变暗
+            .with_dim([0x80, 0x80, 0x80])
+            .with_delay_ms(1500),
+    );
+```
+
+- `write_presentation`（从零拼形状）走 `animated_text_shape`，`F011` 的子记录
+  变成 `[0x1014{0x0FF1}, 0x0BC3, 0x041F]`——动画容器**必须排在最前**，与
+  PowerPoint 自己的字节一致。
+- `write_from_slide_template`（克隆模板的形状树）在递归到 `F011` 时把动画容器
+  插到模板原有子记录**之前**，模板自己的 `0x0BC3` / `0x041F` 原样保留。哪一段
+  文字该拿哪条动画，看 `clone_with_text` 里已替换掉的文字次数：第 1 个是标题。
+
+### 9.29.4 验证
+
+`tools/check_animations.ps1`（真 PowerPoint 2016，逐形状读
+`Shape.AnimationSettings`）：
+
+```text
+file written-animations.ppt slides=3
+slide 1 shape 4097 [Rectangle 1] effect=1793 level=16 after=0 advance=0
+slide 1 shape 4098 [Rectangle 2] effect=1537 level=2 after=2 advance=1.5 dim=#808080
+slide 2 shape 5121 [Rectangle 1] effect=2817 level=16 after=0 advance=0
+slide 2 shape 5122 [Rectangle 2] effect=257 level=0 after=0 advance=0
+slide 3 shape 6145 [Rectangle 1] effect=257 level=0 after=0 advance=0
+```
+
+克隆路径 `samples/written-animations-template.ppt` 读回来同样是
+`effect=1793 / 1537 level=2 after=2`，说明两条路径写出的原子都被接受。
+
+单测：`lib.rs::tests::animations_translate_between_com_and_the_atom`（两张枚举表
+与 28 字节原子往返）、`lib.rs::tests::only_the_animated_shape_carries_one`
+（读 PowerPoint 自己的 `samples/ms/animw.ppt`：只有被设了动画的那个形状带
+`Animation`）、`write.rs::tests::animations_land_in_the_shape_client_data`、
+`write.rs::tests::the_template_path_animates_too`。
+
+读侧 API：`TextRun::animation: Option<Animation>`（同一形状的每个 run 都带同一条，
+因为动画属于形状而不属于文字），`Animation::{com_effect, after_effect,
+text_level_effect, atom, from_atom}`，`Animation::entry(com_effect)` 加
+`with_text_level / with_after / with_delay_ms / with_order / with_dim`。
+`officedump info` 每张幻灯片末尾多一列：
+
+```text
+slide 1  offset 39730  persist Some(5) runs 2 notes 0 transition none animation #1 entry 1793; #2 entry 1537 build 3 after 2 delay 1500ms dim #808080
+```

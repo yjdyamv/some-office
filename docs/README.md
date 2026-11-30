@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 351 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 355 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -190,7 +190,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 打印设置 | ✅ 读：`Sheet::print`（`SETUP` + 四个 `*MARGIN` + `HEADER`/`FOOTER`）；写：`SheetData::with_print(PrintSetup)` / `with_print_area` / `with_print_titles`，纸张/方向/边距/页眉页脚/打印区域/重复标题行，真 Excel 读回验证（xls.md §25） |
 | HTML 输出 | ✅ 三种格式都带样式（doc 富文本、xls 表格、ppt 分页） |
 | 页序 / 工作表序 | ✅ .ppt 走 persist 目录，.xls 走 BOUNDSHEET |
-| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注、图片、图表、打印设置、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换与文档属性，PowerPoint 已验证） |
+| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注、图片、图表、打印设置、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换、隐藏幻灯片、自动形状、形状出场动画与文档属性，PowerPoint 已验证） |
 | 加密 | ✅ 旧式 RC4 v1.1 / RC4 CryptoAPI 128 位（三种格式）、XOR 混淆（.xls 逐记录解密；.doc 的 `fObfuscated` 走 `lKey` 校验 + 整体去混淆） |
 
 ## 测试策略
@@ -217,7 +217,7 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 |---|---|
 | `.ppt` 写入器内嵌了一份 55 KB 模板 | 只借 `Document` 骨架、主母版、一个版式和一个备注母版（`crates/office-ppt/templates/minimal.bin`，微软空白稿的 `PowerPoint Document` 流，由 `examples/trimtemplate.rs` 裁到四个对象）；形状树自己生成，见 ppt.md §9.24/§9.25 |
 | 写入器的 globals 内嵌了一份真 Excel 的模板 | `crates/office-xls/templates/globals.bin`（14698 字节）；我们手写的 globals 被 Excel 拒绝，且逐条替换测试证明每条记录单独都合规 —— 缺的是一条说不清的记录，所以照 `.ppt` 的办法内嵌模板。见 xls.md §15.2 |
-| 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证）；`.xls` 图表数据来自单元格区域，不支持直接给数值数组（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 不写动画（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头：`SlideSpec::with_auto_shape`，ppt.md §9.28））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
+| 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证）；`.xls` 图表数据来自单元格区域，不支持直接给数值数组（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画只有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29），没有「强调」「退出」「路径」动画（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头：`SlideSpec::with_auto_shape`，ppt.md §9.28））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
 | XOR 只测了合成流 | ~~已关闭~~：`samples/ms/xor.xls` 是微软 Excel 95 带修改密码保存的真文件（4 字节 `FILEPASS`），往返测试仍保留作无文件回归 |
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |
 | 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`）和图例位置（`Chart.legend_pos`，`LegendPos`，由图例框落在图区框的哪一边推出，§33.10）；写侧图例位置固定为模板自带的那一个（柱形/折线/条形在右、饼图/圆环在角落）；标签的数字格式只读自定义的那一种（`Chart.label_format`，内建格式 Excel 不记录，§33.10）；写侧能画图例（`ChartSpec::legend`）、能印数据标签并给标签设数字格式（`ChartSpec::labels` / `label_format`，§33.10） |

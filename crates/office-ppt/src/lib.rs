@@ -28,7 +28,6 @@
 //! ```
 
 use std::collections::HashMap;
-
 use office_enc::{decode_cp1252, decode_utf16le};
 
 // --- record ids -----------------------------------------------------------
@@ -76,6 +75,13 @@ pub const RT_OFFICEART_BSTORE_CONTAINER: u16 = 0xF001;
 pub const RT_OFFICEART_BSE: u16 = 0xF007;
 /// `pib` property id inside an `OfficeArtFOPT`: 1-based index into `Pictures`.
 pub const PID_PIB: u16 = 0x0104;
+/// `OfficeArtClientData` of one shape: holds the animation container.
+pub const RT_OFFICEART_CLIENT_DATA: u16 = 0xF011;
+/// `AnimationInfoContainer`: a wrapper holding nothing but an
+/// `AnimationInfoAtom` (`docs/ppt.md` §9.29).
+pub const RT_ANIMATION_INFO: u16 = 0x1014;
+/// `AnimationInfoAtom`: one shape's entry effect, 28 bytes.
+pub const RT_ANIMATION_INFO_ATOM: u16 = 0x0FF1;
 
 /// `CurrentUserAtom.headerToken`; PowerPoint refuses the stream without it.
 pub const CURRENT_USER_TOKEN: u32 = 0xE391_C05F;
@@ -300,6 +306,10 @@ pub struct TextRun {
     /// one text atom into several runs, and `plain_text` joins those back
     /// without a separator.
     pub group: usize,
+    /// How the shape comes in when the slide is shown, when it says
+    /// (`docs/ppt.md` §9.29). It belongs to the shape, so every run of one
+    /// text atom carries the same value.
+    pub animation: Option<Animation>,
 }
 
 #[derive(Debug, Clone)]
@@ -373,8 +383,7 @@ impl TransitionKind {
 }
 
 /// A slide transition: the effect plus an optional auto-advance time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Transition {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]pub struct Transition {
     pub kind: TransitionKind,
     /// Advance after this many milliseconds; `None` waits for a click.
     pub advance_ms: Option<u32>,
@@ -415,6 +424,217 @@ impl Transition {
         Some(Transition {
             kind,
             advance_ms: (payload[11] & 0x04 != 0).then_some(time),
+        })
+    }
+}
+
+/// How a shape comes in when the slide is shown.
+///
+/// PowerPoint keeps this in an `AnimationInfoAtom` inside the shape's own
+/// `OfficeArtClientData` (`docs/ppt.md` §9.29), not in the slide's record
+/// stream — which is why the walker has to descend into `F011`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Animation {
+    /// The `animEffect` byte: PowerPoint's legacy effect number. The COM
+    /// `EntryEffect` code is `(effect + 1) << 8` plus the direction.
+    pub effect: u8,
+    /// The `animEffectDirection` byte; its meaning depends on the effect.
+    pub direction: u8,
+    /// The `animBuildType` byte: `0` brings the whole shape in at once, `2`
+    /// through `6` build the text one paragraph level at a time, `1` is
+    /// PowerPoint's "all levels at once" and shows up as COM level 16.
+    pub build: u8,
+    /// The `animAfterEffect` byte, which numbers the after-effects
+    /// differently from COM's `PpAfterEffect` (see `after_effect`).
+    pub after: u8,
+    /// The `delayTime` field: milliseconds to wait, negative for "until the
+    /// previous effect finishes".
+    pub delay_ms: i32,
+    /// The `orderID` field: the position in the slide's animation order.
+    pub order: i16,
+    /// `dimColor` as RGB, when the atom carries one (its high byte is `0xFE`
+    /// rather than the `0x07` that means "automatic").
+    pub dim_rgb: Option<[u8; 3]>,
+}
+
+/// The COM `PpEntryEffect` codes PowerPoint writes, with the atom's own
+/// `(animEffect, animEffectDirection)` pair for each.
+///
+/// The low byte of a COM code is the effect's variant and the atom keeps that
+/// variant as `animEffectDirection`, but the two number their variants
+/// differently in places (blinds is `2` in the atom while COM starts that
+/// family at `769`), so the pairs were measured one by one against PowerPoint
+/// 2016 (`samples/ms/animfx.ppt`, `docs/ppt.md` §9.29) instead of derived.
+const ENTRY_EFFECTS: &[(u16, u8, u8)] = &[
+    (257, 0, 0),   // cut
+    (769, 2, 1),   // blinds, horizontal
+    (770, 2, 0),   // blinds, vertical
+    (1025, 3, 0),  // checkerboard across
+    (1026, 3, 1),  // checkerboard down
+    (1281, 4, 0),  // cover, left
+    (1282, 4, 1),  // cover, up
+    (1283, 4, 2),  // cover, right
+    (1284, 4, 3),  // cover, down
+    (1285, 4, 4),  // cover, left-up
+    (1537, 5, 0),  // dissolve
+    (1793, 6, 0),  // fade
+    (2049, 7, 0),  // uncover, left
+    (2050, 7, 1),  // uncover, up
+    (2051, 7, 2),  // uncover, right
+    (2052, 7, 3),  // uncover, down
+    (2305, 8, 0),  // random bars, horizontal
+    (2306, 8, 1),  // random bars, vertical
+    (2817, 10, 0), // wipe, left
+    (2818, 10, 1), // wipe, up
+    (2819, 10, 2), // wipe, right
+    (2820, 10, 3), // wipe, down
+    (3073, 11, 0), // box, out
+    (3074, 11, 1), // box, in
+    (3329, 12, 0), // fly, left
+    (3330, 12, 1), // fly, top
+    (3585, 13, 0), // split, horizontal out
+    (3586, 13, 1), // split, horizontal in
+    (3587, 13, 2), // split, vertical out
+    (3588, 13, 3), // split, vertical in
+    (3841, 14, 0), // flash, fast
+    (3842, 14, 1), // flash, medium
+    (3843, 14, 2), // flash, slow
+];
+
+impl Animation {
+    /// An animation from a COM `EntryEffect` code (e.g. `1793` for a fade).
+    ///
+    /// PowerPoint then plays the shape in one piece, after the previous effect,
+    /// with no delay, which is what its own atoms say for a freshly animated
+    /// shape. Unknown codes fall back to `(code >> 8) - 1` and the low byte.
+    pub fn entry(com_effect: u16) -> Self {
+        let (effect, direction) = ENTRY_EFFECTS
+            .iter()
+            .find(|(code, _, _)| *code == com_effect)
+            .map(|(_, effect, direction)| (*effect, *direction))
+            .unwrap_or((((com_effect >> 8) as u8).wrapping_sub(1), com_effect as u8));
+        Animation {
+            effect,
+            direction,
+            build: 1,
+            after: 0,
+            delay_ms: 0,
+            order: 1,
+            dim_rgb: None,
+        }
+    }
+
+    /// Build the text one paragraph level at a time, like COM's
+    /// `TextLevelEffect` of `level` (1..5); `0` brings it all in at once.
+    pub fn with_text_level(mut self, level: u8) -> Self {
+        self.build = if level == 0 { 0 } else { level + 1 };
+        self
+    }
+
+    /// What happens to the shape after its effect: a COM `PpAfterEffect`
+    /// number (`0` nothing, `1` hide, `2` dim, `3` hide on click).
+    pub fn with_after(mut self, com_after: u8) -> Self {
+        self.after = match com_after {
+            0 => 0,
+            1 => 2, // ppAfterEffectHide
+            2 => 1, // ppAfterEffectDim
+            3 => 3, // ppAfterEffectHideOnClick
+            other => other,
+        };
+        self
+    }
+
+    /// Wait `ms` milliseconds before playing, like COM's `AdvanceTime`.
+    pub fn with_delay_ms(mut self, ms: i32) -> Self {
+        self.delay_ms = ms;
+        self
+    }
+
+    /// The position in the slide's animation order.
+    pub fn with_order(mut self, order: i16) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// The colour the shape dims to (only meaningful with `with_after(2)`).
+    pub fn with_dim(mut self, rgb: [u8; 3]) -> Self {
+        self.dim_rgb = Some(rgb);
+        self
+    }
+
+    /// The COM `EntryEffect` code for the atom's effect and direction.
+    pub fn com_effect(self) -> u16 {
+        ENTRY_EFFECTS
+            .iter()
+            .find(|(_, effect, direction)| *effect == self.effect && *direction == self.direction)
+            .map(|(code, _, _)| *code)
+            .unwrap_or((((self.effect as u16) + 1) << 8) | self.direction as u16)
+    }
+
+    /// The COM `PpAfterEffect` number for the atom's `animAfterEffect` byte.
+    ///
+    /// The two enumerations are not the same: the atom says `1` for "dim after
+    /// the effect", COM says `2` for that and reserves `1` for "hide".
+    pub fn after_effect(self) -> u8 {
+        match self.after {
+            0 => 0, // ppAfterEffectNothing
+            1 => 2, // ppAfterEffectDim
+            2 => 1, // ppAfterEffectHide
+            3 => 3, // ppAfterEffectHideOnClick
+            other => other,
+        }
+    }
+
+    /// The COM `PpTextLevelEffect` number for the atom's `animBuildType` byte:
+    /// `2`..`6` are levels one to five, `0` is "no build", `1` reads as 16.
+    pub fn text_level_effect(self) -> u16 {
+        match self.build {
+            0 => 0,   // ppAnimateLevelNone
+            1 => 16,  // ppAnimateByAllLevels
+            2..=6 => (self.build - 1) as u16,
+            other => other as u16,
+        }
+    }
+
+    /// The 28 byte `AnimationInfoAtom` payload for this animation.
+    ///
+    /// PowerPoint's own atoms always have `fSynchronous` (bit 10 of the flag
+    /// word) set, so this does too.
+    pub fn atom(self) -> [u8; 28] {
+        let mut out = [0u8; 28];
+        match self.dim_rgb {
+            Some([r, g, b]) => out[0..4].copy_from_slice(&[r, g, b, 0xFE]),
+            None => out[3] = 0x07,
+        }
+        out[4..8].copy_from_slice(&0x0000_0400u32.to_le_bytes());
+        out[12..16].copy_from_slice(&self.delay_ms.to_le_bytes());
+        out[16..18].copy_from_slice(&self.order.to_le_bytes());
+        out[18..20].copy_from_slice(&1u16.to_le_bytes()); // slideCount
+        out[20] = self.build;
+        out[21] = self.effect;
+        out[22] = self.direction;
+        out[23] = self.after;
+        out
+    }
+
+    /// Read an `AnimationInfoAtom` payload back.
+    pub fn from_atom(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 28 {
+            return None;
+        }
+        let dim_rgb = if payload[3] == 0xFE {
+            Some([payload[0], payload[1], payload[2]])
+        } else {
+            None
+        };
+        Some(Animation {
+            effect: payload[21],
+            direction: payload[22],
+            build: payload[20],
+            after: payload[23],
+            delay_ms: i32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]),
+            order: i16::from_le_bytes([payload[16], payload[17]]),
+            dim_rgb,
         })
     }
 }
@@ -883,6 +1103,7 @@ fn build_slide(data: &[u8], rec: Record, index: usize, persist_id: Option<u32>) 
         &mut kind,
         &mut pictures,
         &mut 0usize,
+        None,
         0,
     );
     Slide {
@@ -912,6 +1133,31 @@ fn hidden_of(data: &[u8], rec: Record) -> bool {
     false
 }
 
+/// The animation a shape's `OfficeArtClientData` states, if any.
+///
+/// The atom sits in an `AnimationInfo` container (`0x1014`), which PowerPoint
+/// writes as the first child of the client data — but the client data also
+/// holds the text counter (`0x0BC3`) and the OLE verb (`0x041F`), so this looks
+/// for the container rather than taking the first record.
+fn animation_of(data: &[u8], rec: Record) -> Option<Animation> {
+    let body = rec.payload(data);
+    let end = rec.len;
+    for child in records(body, 0, end) {
+        if child.kind != RT_ANIMATION_INFO {
+            continue;
+        }
+        let inner = child.payload(body);
+        for atom in records(inner, 0, child.len) {
+            if atom.kind == RT_ANIMATION_INFO_ATOM {
+                if let Some(animation) = Animation::from_atom(atom.payload(inner)) {
+                    return Some(animation);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The slide's transition atom, if it has one.
 fn transition_of(data: &[u8], rec: Record) -> Option<Transition> {
     for child in records(data, rec.offset + 8, rec.offset + 8 + rec.len) {
@@ -935,6 +1181,7 @@ fn notes_text(data: &[u8], rec: Record) -> Vec<TextRun> {
         &mut kind,
         &mut pictures,
         &mut 0usize,
+        None,
         0,
     );
     texts
@@ -1395,6 +1642,7 @@ fn walk(
     kind: &mut TextKind,
     pictures: &mut Vec<u32>,
     groups: &mut usize,
+    animation: Option<Animation>,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
@@ -1405,6 +1653,10 @@ fn walk(
     // An empty text box still has a style atom; without this the atom would
     // steal the previous shape's run.
     let mut pending: Option<usize> = None;
+    // A shape's `ClientData` states its animation, and it comes before the
+    // `ClientTextbox` that carries the text, so remember it for the runs the
+    // rest of this level produces.
+    let mut shape_animation = animation;
     for rec in records(data, start, end) {
         match rec.kind {
             RT_TEXT_HEADER_ATOM => {
@@ -1425,6 +1677,7 @@ fn walk(
                     text,
                     format: TextFormat::default(),
                     group: *groups,
+                    animation: shape_animation,
                 });
                 pending = Some(out.len() - 1);
             }
@@ -1439,6 +1692,7 @@ fn walk(
                     text,
                     format: TextFormat::default(),
                     group: *groups,
+                    animation: shape_animation,
                 });
                 pending = Some(out.len() - 1);
             }
@@ -1462,6 +1716,7 @@ fn walk(
                             text: chars[at..start].iter().collect(),
                             format: TextFormat::default(),
                             group: last.group,
+                            animation: last.animation,
                         });
                     }
                     out.push(TextRun {
@@ -1469,6 +1724,7 @@ fn walk(
                         text: chars[start..end].iter().collect(),
                         format,
                         group: last.group,
+                        animation: last.animation,
                     });
                     at = end;
                 }
@@ -1478,8 +1734,13 @@ fn walk(
                         text: chars[at..].iter().collect(),
                         format: TextFormat::default(),
                         group: last.group,
+                        animation: last.animation,
                     });
                 }
+            }
+            RT_OFFICEART_CLIENT_DATA => {
+                // The shape's animation lives here, wrapped in 0x1014.
+                shape_animation = animation_of(data, rec).or(shape_animation);
             }
             k if rec.is_container() || k == RT_OFFICEART_CLIENT_TEXTBOX => {
                 // ClientTextbox carries the shape's text; everything else here
@@ -1496,6 +1757,7 @@ fn walk(
                     kind,
                     pictures,
                     groups,
+                    shape_animation,
                     depth + 1,
                 );
             }
@@ -1840,6 +2102,63 @@ mod tests {
         assert!(pres.slides.iter().all(|s| s.notes.is_empty()));
     }
 
+    /// The animation atom round-trips through the COM numbering PowerPoint
+    /// reports, and the two enumerations that are numbered differently are
+    /// translated both ways (`docs/ppt.md` §9.29).
+    #[test]
+    fn animations_translate_between_com_and_the_atom() {
+        let fade = Animation::entry(1793);
+        assert_eq!((fade.effect, fade.direction), (6, 0));
+        assert_eq!(fade.com_effect(), 1793);
+        assert_eq!(fade.text_level_effect(), 16, "PowerPoint's OneBuild reads as 16");
+
+        // Dim is `1` in the atom and `2` in COM; hide is the other way round.
+        let dimmed = Animation::entry(1537).with_after(2);
+        assert_eq!(dimmed.after, 1);
+        assert_eq!(dimmed.after_effect(), 2);
+        let hidden = Animation::entry(1537).with_after(1);
+        assert_eq!(hidden.after, 2);
+        assert_eq!(hidden.after_effect(), 1);
+
+        // Blinds is the family whose COM and atom variants disagree.
+        for com in [769u16, 770, 1282, 3588, 3843] {
+            let animation = Animation::entry(com);
+            assert_eq!(animation.com_effect(), com);
+        }
+
+        // The 28-byte atom reads back exactly.
+        let animation = Animation::entry(2818)
+            .with_text_level(3)
+            .with_after(3)
+            .with_delay_ms(-500)
+            .with_order(4)
+            .with_dim([0x12, 0x34, 0x56]);
+        let atom = animation.atom();
+        assert_eq!(atom.len(), 28);
+        assert_eq!(&atom[4..8], &0x0400u32.to_le_bytes());
+        assert_eq!(&atom[18..20], &1u16.to_le_bytes(), "slideCount");
+        assert_eq!(Animation::from_atom(&atom), Some(animation));
+        assert_eq!(Animation::from_atom(&atom[..20]), None);
+    }
+
+    /// A shape's animation comes from its own client data, so a slide whose
+    /// title alone is animated says so only for the title.
+    #[test]
+    fn only_the_animated_shape_carries_one() {
+        let pres = crate::open("../../samples/ms/animw.ppt").expect("open");
+        let animated: Vec<(usize, u16)> = pres
+            .slides
+            .iter()
+            .flat_map(|slide| {
+                slide
+                    .texts
+                    .iter()
+                    .filter_map(move |run| run.animation.map(|a| (slide.index, a.com_effect())))
+            })
+            .collect();
+        assert_eq!(animated, vec![(0, 1793), (1, 1537)]);
+    }
+
     /// A hidden slide is flagged in the show atom, not in its transition:
     /// PowerPoint skips it (`SlideShowTransition.Hidden` = -1).
     #[test]
@@ -2040,7 +2359,17 @@ mod tests {
         let mut texts = Vec::new();
         let mut kind = TextKind::Other;
         let mut pics = Vec::new();
-        walk(&slide, 0, slide.len(), &mut texts, &mut kind, &mut pics, &mut 0usize, 0);
+        walk(
+            &slide,
+            0,
+            slide.len(),
+            &mut texts,
+            &mut kind,
+            &mut pics,
+            &mut 0usize,
+            None,
+            0,
+        );
         assert_eq!(texts.len(), 1);
         assert_eq!(texts[0].text, "AB");
         assert_eq!(texts[0].kind, TextKind::Title);

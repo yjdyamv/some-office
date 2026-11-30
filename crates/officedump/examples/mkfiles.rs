@@ -109,8 +109,8 @@ fn main() {
     println!("samples/written-long.doc ({} bytes)", doc.len());
 
     use office_ppt::write::{
-        write_from_slide_template, write_presentation, AutoShape, AutoShapeSpec, SlideSpec,
-        Transition, TransitionKind,
+        write_from_slide_template, write_presentation, Animation, AutoShape, AutoShapeSpec,
+        SlideSpec, Transition, TransitionKind,
     };
     let deck = vec![
         SlideSpec::new("WRITER-PPT-001").with_body(&["first body line", "second line"]),
@@ -988,6 +988,47 @@ fn main() {
         let bytes = write_presentation(&slides).unwrap();
         std::fs::write("samples/written-transitions.ppt", &bytes).unwrap();
         println!("samples/written-transitions.ppt ({} bytes)", bytes.len());
+    }
+
+    // Slide animations: a fade on the title, and a body that is built level by
+    // level, dims after it appears and waits 1.5 s.
+    {
+        let slides = vec![
+            SlideSpec::new("Fades in")
+                .with_body(&["one line", "then another"])
+                .with_title_animation(Animation::entry(1793))
+                .with_body_animation(
+                    Animation::entry(1537)
+                        .with_text_level(2)
+                        .with_after(2)
+                        .with_dim([0x80, 0x80, 0x80])
+                        .with_delay_ms(1500),
+                ),
+            SlideSpec::new("Wipes in")
+                .with_body(&["a wipe from the left"])
+                .with_title_animation(Animation::entry(2817)),
+            SlideSpec::new("No animation"),
+        ];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-animations.ppt", &bytes).unwrap();
+        println!("samples/written-animations.ppt ({} bytes)", bytes.len());
+    }
+
+    // The same animations through the template path, which clones the
+    // template's shape tree instead of generating one (docs/ppt.md §9.29).
+    if let Ok(template) = std::fs::read("samples/ms/minimal.ppt") {
+        let slides = vec![
+            SlideSpec::new("Cloned fade")
+                .with_body(&["one line", "then another"])
+                .with_title_animation(Animation::entry(1793))
+                .with_body_animation(
+                    Animation::entry(1537).with_text_level(2).with_after(2).with_dim([0x80, 0x80, 0x80]),
+                ),
+            SlideSpec::new("Cloned wipe").with_title_animation(Animation::entry(2817)),
+        ];
+        let bytes = write_from_slide_template(&template, &slides).unwrap();
+        std::fs::write("samples/written-animations-template.ppt", &bytes).unwrap();
+        println!("samples/written-animations-template.ppt ({} bytes)", bytes.len());
     }
 
     // A slide with two plain auto shapes: a filled rectangle and an ellipse.

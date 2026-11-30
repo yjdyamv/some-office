@@ -5,7 +5,7 @@
 //! page, then the `PersistDirectoryAtom` and `UserEditAtom` that say where each
 //! persist object lives. The `Current User` stream points at the last edit.
 
-pub use crate::{Transition, TransitionKind};
+pub use crate::{Animation, Transition, TransitionKind};
 
 /// One picture for a slide: the image bytes plus the size it is drawn at, in
 /// points (1/72 inch).
@@ -39,6 +39,10 @@ pub struct SlideSpec {
     pub hidden: bool,
     /// Plain auto shapes (rectangles and ellipses), in drawing order.
     pub auto_shapes: Vec<AutoShapeSpec>,
+    /// How the title comes in when the slide is shown.
+    pub title_animation: Option<Animation>,
+    /// How the body text comes in when the slide is shown.
+    pub body_animation: Option<Animation>,
 }
 
 impl SlideSpec {
@@ -51,6 +55,8 @@ impl SlideSpec {
             transition: None,
             hidden: false,
             auto_shapes: Vec::new(),
+            title_animation: None,
+            body_animation: None,
         }
     }
 
@@ -85,6 +91,19 @@ impl SlideSpec {
         self
     }
 
+    /// Animate the title, e.g. `Animation::entry(1793)` for a fade
+    /// (`docs/ppt.md` §9.29).
+    pub fn with_title_animation(mut self, animation: Animation) -> Self {
+        self.title_animation = Some(animation);
+        self
+    }
+
+    /// Animate the body placeholder the same way.
+    pub fn with_body_animation(mut self, animation: Animation) -> Self {
+        self.body_animation = Some(animation);
+        self
+    }
+
     /// Draw a plain rectangle or ellipse (docs/ppt.md §9.28).
     pub fn with_auto_shape(mut self, spec: AutoShapeSpec) -> Self {
         self.auto_shapes.push(spec);
@@ -104,6 +123,8 @@ const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3;
 const RT_PPDRAWING: u16 = 0x040C;
 const RT_TEXT_HEADER_ATOM: u16 = 0x0F9F;
 const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0;
+const RT_ANIMATION_INFO: u16 = 0x1014;
+const RT_ANIMATION_INFO_ATOM: u16 = 0x0FF1;
 const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
 const RT_STYLE_TEXT_PROP_ATOM: u16 = 0x0FA1;
 const RT_TEXT_SPECIAL_INFO: u16 = 0x0FAA;
@@ -320,28 +341,40 @@ pub fn write_presentation_with(
         let mut next = base + 1;
         let mut shapes: Vec<Vec<u8>> = Vec::new();
         if !spec.title.is_empty() {
-            shapes.push(text_shape(
-                next,
-                TEXT_TYPE_TITLE,
-                &spec.title,
-                [0x02F3, 0x1B10, 0x0893],
-                44,
-                true,
-            ));
+            let shape = match spec.title_animation {
+                Some(animation) => animated_text_shape(
+                    next,
+                    TEXT_TYPE_TITLE,
+                    &spec.title,
+                    [0x02F3, 0x1B10, 0x0893],
+                    44,
+                    true,
+                    animation,
+                ),
+                None => {
+                    text_shape(next, TEXT_TYPE_TITLE, &spec.title, [0x02F3, 0x1B10, 0x0893], 44, true)
+                }
+            };
+            shapes.push(shape);
             next += 1;
         }
         // Body paragraphs share one placeholder, separated by paragraph marks,
         // exactly like the cloned path (`write_from_slide_template`).
         let body = spec.body.join("\r");
         if !body.is_empty() {
-            shapes.push(text_shape(
-                next,
-                TEXT_TYPE_BODY,
-                &body,
-                [0x08C3, 0x1B10, 0x0C62],
-                24,
-                false,
-            ));
+            let shape = match spec.body_animation {
+                Some(animation) => animated_text_shape(
+                    next,
+                    TEXT_TYPE_BODY,
+                    &body,
+                    [0x08C3, 0x1B10, 0x0C62],
+                    24,
+                    false,
+                    animation,
+                ),
+                None => text_shape(next, TEXT_TYPE_BODY, &body, [0x08C3, 0x1B10, 0x0C62], 24, false),
+            };
+            shapes.push(shape);
             next += 1;
         }
         for picture in &spec.pictures {
@@ -1517,10 +1550,27 @@ fn clone_with_text(
         let stop = (body + rec.len).min(end);
         let recurses = rec.kind == RT_PPDRAWING
             || rec.kind == ESCHER_CLIENT_TEXTBOX
+            || rec.kind == ESCHER_CLIENT_DATA
             || rec.kind == ESCHER_DG_CONTAINER
             || rec.kind == ESCHER_SPGR_CONTAINER
             || rec.kind == ESCHER_SP_CONTAINER;
-        if recurses {
+        if rec.kind == ESCHER_CLIENT_DATA {
+            // The client data comes before the text box that states the text,
+            // so `used` still counts the shapes whose text we already replaced:
+            // the first one is the title. The template's own children stay, the
+            // animation container simply goes first (§9.29).
+            let rebuilt = clone_with_text(data, body, stop, spec, used, spid);
+            let mut children = Vec::new();
+            let animation = if *used == 0 { spec.title_animation } else { spec.body_animation };
+            if let Some(animation) = animation {
+                children.push(container(
+                    RT_ANIMATION_INFO,
+                    &[ppt(1, 0, RT_ANIMATION_INFO_ATOM, &animation.atom())],
+                ));
+            }
+            children.push(rebuilt);
+            out.extend(ppt(rec.ver as u16, rec.instance, rec.kind, &children.concat()));
+        } else if recurses {
             let rebuilt = clone_with_text(data, body, stop, spec, used, spid);
             out.extend(ppt(rec.ver as u16, rec.instance, rec.kind, &rebuilt));
         } else if rec.kind == ESCHER_SP && rec.len >= 8 {
@@ -1635,7 +1685,28 @@ pub fn text_shape(
     size_points: u16,
     centred: bool,
 ) -> Vec<u8> {
-    text_shape_with(spid, text_type, text, anchor, Some((size_points, centred)))
+    text_shape_with(spid, text_type, text, anchor, Some((size_points, centred)), None)
+}
+
+/// A text shape that states its own run properties and states how it comes in
+/// on the slide (`docs/ppt.md` §9.29).
+pub fn animated_text_shape(
+    spid: u32,
+    text_type: u32,
+    text: &str,
+    anchor: [i16; 3],
+    size_points: u16,
+    centred: bool,
+    animation: Animation,
+) -> Vec<u8> {
+    text_shape_with(
+        spid,
+        text_type,
+        text,
+        anchor,
+        Some((size_points, centred)),
+        Some(animation),
+    )
 }
 
 /// A text shape that states **no** run properties: the size, colour, typeface,
@@ -1649,7 +1720,7 @@ pub fn inheriting_text_shape(
     text: &str,
     anchor: [i16; 3],
 ) -> Vec<u8> {
-    text_shape_with(spid, text_type, text, anchor, None)
+    text_shape_with(spid, text_type, text, anchor, None, None)
 }
 
 fn text_shape_with(
@@ -1658,6 +1729,7 @@ fn text_shape_with(
     text: &str,
     anchor: [i16; 3],
     style_props: Option<(u16, bool)>,
+    animation: Option<Animation>,
 ) -> Vec<u8> {
     let mut sp = Vec::new();
     sp.extend_from_slice(&u32b(spid));
@@ -1701,13 +1773,18 @@ fn text_shape_with(
     let mut counter = Vec::new();
     counter.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     counter.extend_from_slice(&0x0Fu32.to_le_bytes());
-    let client_data = container(
-        ESCHER_CLIENT_DATA,
-        &[
-            ppt(0, 0, 0x0BC3, &counter),
-            ppt(0, 0, 0x041F, &u32b(1)),
-        ],
-    );
+    let mut client_children = Vec::new();
+    if let Some(animation) = animation {
+        // PowerPoint puts the animation first, wrapped in an `AnimationInfo`
+        // container (`docs/ppt.md` §9.29).
+        client_children.push(container(
+            RT_ANIMATION_INFO,
+            &[ppt(1, 0, RT_ANIMATION_INFO_ATOM, &animation.atom())],
+        ));
+    }
+    client_children.push(ppt(0, 0, 0x0BC3, &counter));
+    client_children.push(ppt(0, 0, 0x041F, &u32b(1)));
+    let client_data = container(ESCHER_CLIENT_DATA, &client_children);
 
     // Both `cch` fields count the paragraph mark, and both atoms follow it: a
     // count one short makes PowerPoint declare the file damaged (§9.20).
@@ -3064,6 +3141,52 @@ mod generated_tests {
         assert_eq!(&atoms[1][0..4], &2500u32.to_le_bytes(), "slideTime in ms");
         assert_eq!(atoms[1][9], 5, "dissolve");
         assert_eq!(atoms[1][11], 0x04, "advance on its own");
+    }
+
+    /// Animations reach the shape's client data, in an `AnimationInfo`
+    /// container that goes in front of the text counter (`docs/ppt.md` §9.29).
+    #[test]
+    fn animations_land_in_the_shape_client_data() {
+        let slides = [
+            SlideSpec::new("fades").with_body(&["one", "two"]).with_title_animation(
+                Animation::entry(1793),
+            ),
+            SlideSpec::new("blank"),
+        ];
+        let bytes = write_presentation(&slides).unwrap();
+        let read = crate::parse(&bytes).unwrap();
+        let first: Vec<(u8, Option<u16>)> = read.slides[0]
+            .texts
+            .iter()
+            .map(|run| (run.group as u8, run.animation.map(|a| a.com_effect())))
+            .collect();
+        assert_eq!(first, vec![(1, Some(1793)), (2, None)], "only the title is animated");
+        assert!(read.slides[1].texts.iter().all(|run| run.animation.is_none()));
+    }
+
+    /// The cloned path puts the same container at the front of the template's
+    /// client data, keeping the template's own children.
+    #[test]
+    fn the_template_path_animates_too() {
+        let template =
+            std::fs::read("../../samples/ms/minimal.ppt").expect("template sample is committed");
+        let slides = [SlideSpec::new("cloned")
+            .with_body(&["one", "two"])
+            .with_body_animation(Animation::entry(1537).with_text_level(2))];
+        let bytes = write_from_slide_template(&template, &slides).unwrap();
+        let read = crate::parse(&bytes).unwrap();
+        let animations: Vec<u16> = read.slides[0]
+            .texts
+            .iter()
+            .filter_map(|run| run.animation.map(|a| a.com_effect()))
+            .collect();
+        assert_eq!(animations, vec![1537]);
+        let level = read.slides[0]
+            .texts
+            .iter()
+            .find(|run| run.animation.is_some())
+            .map(|run| run.animation.unwrap().text_level_effect());
+        assert_eq!(level, Some(2));
     }
 
     /// A hidden slide still carries the show atom — that is where the flag
