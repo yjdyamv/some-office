@@ -9,7 +9,8 @@
 //! | `Line` | `0x1018` | line chart |
 //! | `Pie` | `0x1019` | pie chart (`pcDonut != 0` ⇒ doughnut) |
 //! | `Bar` | `0x1017` | bar/column (`fTranspose != 0` ⇒ horizontal bar) |
-//! | `Scatter` | `0x103A` | XY scatter |
+//! | `Scatter` | `0x101B` / `0x103A` | XY scatter (2016 writes the first, older writers the second) |
+//! | `Radar` | `0x103E` | radar |
 //! | `Area` | `0x101A` | area chart |
 //! | `SeriesText` | `0x100D` | one text: chart title / axis title / series name |
 //! | title frame | `0x104F` | precedes the chart title's `SeriesText` |
@@ -41,6 +42,8 @@ pub const REC_SCATTER: u16 = 0x101B;
 /// The scatter marker older Excel versions write instead (`samples/ms/charts.xls`
 /// has it, and no `0x101B`); a chart with either record is a scatter chart.
 pub const REC_SCATTER_OLD: u16 = 0x103A;
+/// `RadarChart`, measured: an `xlRadar` chart carries this and no `0x1018`.
+pub const REC_RADAR: u16 = 0x103E;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
 /// The value axis' fixed numbers (`ValueAxis`).
 pub const REC_VALUE_AXIS: u16 = 0x101F;
@@ -60,6 +63,7 @@ pub enum ChartKind {
     Pie,
     Doughnut,
     Scatter,
+    Radar,
     Other,
 }
 
@@ -73,6 +77,7 @@ impl ChartKind {
             ChartKind::Pie => "pie",
             ChartKind::Doughnut => "doughnut",
             ChartKind::Scatter => "scatter",
+            ChartKind::Radar => "radar",
             ChartKind::Other => "other",
         }
     }
@@ -291,6 +296,7 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
     let mut framed = false;
     let mut bar_transpose = None;
     let (mut line, mut pie, mut donut, mut scatter, mut area) = (false, false, false, false, false);
+    let mut radar = false;
     for rec in &recs[start..] {
         match rec.kind {
             REC_EOF => break,
@@ -335,12 +341,15 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
                 donut = rec.data.get(2).copied().unwrap_or(0) != 0;
             }
             REC_SCATTER | REC_SCATTER_OLD => scatter = true,
+            REC_RADAR => radar = true,
             REC_AREA => area = true,
             _ => {}
         }
     }
     chart.kind = Some(if scatter {
         ChartKind::Scatter
+    } else if radar {
+        ChartKind::Radar
     } else if line {
         ChartKind::Line
     } else if pie {
@@ -455,6 +464,16 @@ mod tests {
             Record { offset: 0, kind: REC_EOF, data: &[] },
         ];
         assert_eq!(parse(&old, 0).kind, Some(ChartKind::Scatter));
+    }
+
+    #[test]
+    fn a_radar_group_is_its_own_kind() {
+        let recs = [
+            Record { offset: 0, kind: REC_RADAR, data: &[0, 0, 0, 0] },
+            Record { offset: 0, kind: REC_EOF, data: &[] },
+        ];
+        assert_eq!(parse(&recs, 0).kind, Some(ChartKind::Radar));
+        assert_eq!(ChartKind::Radar.name(), "radar");
     }
 
     #[test]

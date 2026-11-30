@@ -2483,6 +2483,31 @@ chart 2: type=-4169 hastitle=True haslegend=True  legendentries=1
 `write::style_tests::a_scatter_chart_plots_x_against_y`、
 `tests::reads_a_scatter_chart_from_the_written_sample`。
 
+### 33.13 雷达图：`0x103E`
+
+雷达图的图表组记录是 `RadarChart`（`0x103E`，4 字节），`xlRadar` 写出来就这一条
+——没有 `0x1018`，也没有散点图那种 `0x1017` 伴生记录。数据引用与折线图相同
+（`id = 1` 值、`id = 2` 类别），所以写侧只是多一个模板：
+
+```console
+$ cargo run -q -p officedump --example cuttemplate -- tools/donor-radar.xls radar
+chart-radar.bin 1505 bytes
+$ cargo run -q -p officedump --example cuttemplate -- tools/donor-radar-legend.xls radar --legend
+chart-radar-legend.bin 1699 bytes
+```
+
+真 Excel 2016 读回 `samples/written-radar.xls`（`-4151` 是 `xlRadar`）：
+
+```
+chart 1: type=-4151 hastitle=True haslegend=False axis=[0..60/20]
+  title=[WRITER-RADAR]  series 1: name=[Sales] values=[10,20,30,40,50,60] cats=[M2,M3,M4,M5,M6,M7]
+chart 2: type=-4151 hastitle=True haslegend=True legendentries=1
+```
+
+单测：`chart::tests::a_radar_group_is_its_own_kind`、
+`write::style_tests::a_radar_chart_round_trips`、
+`tests::reads_a_radar_chart_from_the_written_sample`。
+
 ## 34. 图片：图在绘图组里，表上只有框
 
 `.xls` 的图片和 `.ppt` 不一样，**没有自己的流**：图像字节存在 `Workbook` 流的

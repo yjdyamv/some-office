@@ -1131,6 +1131,45 @@ line two").author("amy"),
         println!("samples/written-scatter.xls ({} bytes)", xls.len());
     }
 
+    // A radar chart is its own group record (`RadarChart`, 0x103E); it plots
+    // one value column against a category column (docs/xls.md §33.13).
+    {
+        use office_xls::write::{ChartKind, ChartSpec, SheetData};
+        let mut cells = vec![
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Cat".to_string()) },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Sales".to_string()) },
+        ];
+        for row in 1u16..=6 {
+            cells.push(Cell {
+                row,
+                col: 0,
+                xf: 0,
+                value: CellValue::Text(format!("M{}", row + 1)),
+            });
+            cells.push(Cell {
+                row,
+                col: 1,
+                xf: 0,
+                value: CellValue::Number(f64::from(row) * 10.0),
+            });
+        }
+        let charts = [
+            ChartSpec::new(ChartKind::Radar, (1, 6, 1, 1), (8, 0))
+                .categories(1, 6, 0)
+                .title("WRITER-RADAR")
+                .series("Sales"),
+            ChartSpec::new(ChartKind::Radar, (1, 6, 1, 1), (8, 6))
+                .categories(1, 6, 0)
+                .title("WRITER-RADAR-LEGEND")
+                .series("Sales")
+                .legend(),
+        ];
+        let sheet = SheetData::new("Radar", &cells).with_charts(&charts);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-radar.xls", &xls).unwrap();
+        println!("samples/written-radar.xls ({} bytes)", xls.len());
+    }
+
     // A worksheet with pictures: the image itself goes into the workbook's
     // drawing group, the sheet keeps a frame over a range of cells.
     if let Ok(png) = std::fs::read("samples/pixel.png") {

@@ -2545,6 +2545,7 @@ fn chart_template(kind: ChartKind, legend: bool) -> &'static [u8] {
         (ChartKind::Area, false) => include_bytes!("../templates/chart-area.bin"),
         (ChartKind::Doughnut, false) => include_bytes!("../templates/chart-doughnut.bin"),
         (ChartKind::Scatter, false) => include_bytes!("../templates/chart-scatter.bin"),
+        (ChartKind::Radar, false) => include_bytes!("../templates/chart-radar.bin"),
         (_, false) => include_bytes!("../templates/chart-line.bin"),
         (ChartKind::Column, true) => include_bytes!("../templates/chart-column-legend.bin"),
         (ChartKind::Bar, true) => include_bytes!("../templates/chart-bar-legend.bin"),
@@ -2552,6 +2553,7 @@ fn chart_template(kind: ChartKind, legend: bool) -> &'static [u8] {
         (ChartKind::Area, true) => include_bytes!("../templates/chart-area-legend.bin"),
         (ChartKind::Doughnut, true) => include_bytes!("../templates/chart-doughnut-legend.bin"),
         (ChartKind::Scatter, true) => include_bytes!("../templates/chart-scatter-legend.bin"),
+        (ChartKind::Radar, true) => include_bytes!("../templates/chart-radar-legend.bin"),
         (_, true) => include_bytes!("../templates/chart-line-legend.bin"),
     }
 }
@@ -3659,6 +3661,25 @@ here");
         let cats = chart.categories.expect("X values");
         assert_eq!((cats.first_row, cats.last_row, cats.first_col), (1, 6, 0));
         assert!(!chart.legend);
+    }
+
+    #[test]
+    fn a_radar_chart_round_trips() {
+        let cells = [
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Cat".into()) },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Number(10.0) },
+        ];
+        let charts = [ChartSpec::new(ChartKind::Radar, (1, 6, 1, 1), (2, 0))
+            .categories(1, 6, 0)
+            .series("Sales")
+            .title("RADAR")];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert_eq!(chart.kind, Some(ChartKind::Radar));
+        assert_eq!(chart.title.as_deref(), Some("RADAR"));
+        assert_eq!(chart.values.expect("values").a1(), "B2:B7");
+        assert_eq!(chart.categories.expect("categories").a1(), "A2:A7");
     }
 
     #[test]

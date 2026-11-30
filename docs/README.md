@@ -148,7 +148,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 文本（三种格式） | ✅ 含中日韩 UTF-16、CP1252、8-bit piece |
 | 公式反编译 | ✅ .xls：18 个公式与 WPS 原文逐字一致，SOLVSAMP.XLS 无截断 |
 | 数字格式 / 日期 | ✅ 内置 40+ 格式、自定义 FORMAT、1900/1904 序列号、幽灵闰日 |
-| `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名、数值与类别指向的单元格区域、有没有图例与数据标签、值轴的刻度；写入器能画图例；嵌入图表与图表工作表都能找到 |
+| `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/雷达/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名、数值与类别指向的单元格区域、有没有图例与数据标签、值轴的刻度；写入器能画图例；嵌入图表与图表工作表都能找到 |
 | `.xls` BIFF5 | ✅ 真 BIFF5 `0x0500`（微软写的 `samples/ms/excel95.xls`），`ptgRef` 的行字带相对标志、列只有 1 字节 |
 | 字符格式 | ✅ .doc CHPX：粗/斜/下划线/删除线/字号/颜色/上下标/字符间距/水平缩放/基线偏移/字距调整/底纹（doc.md §14.21、§14.31） |
 | 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别/分页控制（与下段同页、段中不分页、段前分页）（doc.md §14.20、§14.22、§14.23、§14.29） |
@@ -182,7 +182,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 自动筛选 | ✅ 读：`Sheet::filter`（从 globals 的 `_FilterDatabase` 名字取区域）；写：`SheetData::with_filter`（`AutoFilterInfo` + `Name`），真 Excel 读回验证（xls.md §23） |
 | .xls 工作表视图 | ✅ 写：`Layout::gridlines`/`headings`/`outline_symbols`/`zoom`（`WINDOW2` 的 grbit + 偏移 12，另写 `Scl`）；读：`Sheet::furniture` 的同名字段（xls.md §31） |
 | .xls 分组（大纲） | ✅ 写：`Layout::group_rows`/`group_columns`/`collapse_rows`/`collapse_columns`；读：`Sheet::furniture.outlined_rows`/`outlined_columns`，真 Excel 读回 `OutlineLevel` 与隐藏状态（xls.md §30） |
-| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域）。同一工作表可放多张（xls.md §33） |
+| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点/雷达，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域）。同一工作表可放多张（xls.md §33） |
 | .xls 图片 | ✅ 写：`SheetData::with_pictures(&[PictureSpec])`（图存进 `MSODRAWINGGROUP` 的 BLIP 仓库，工作表只放框，可与批注/图表混排，真 Excel 读回 `Shapes.Count`/位置）；读：`office_xls::picture::pictures`（PNG/JPEG/BMP 原样取出，含所在单元格与跨度），`officedump media` 导出（xls.md §34） |
 | .xls 条件格式 | ✅ 读：`Sheet::conditional`（`ConditionalRange` / `CF`+`DXFN` 的字体、填充、边框）；写：`SheetData::with_conditional`、`ConditionalSpec::{compare,between,formula}`、`Dxf`，真 Excel 读回规则并显示黄底加粗/红字/线框（xls.md §29） |
 | .xls 工作表保护 | ✅ 读：`Sheet::protected` / `password_hash`；写：`SheetData::with_protection`、`XfSpec::unlocked`，真 Excel 读回 `ProtectContents` 与锁定状态（xls.md §27） |

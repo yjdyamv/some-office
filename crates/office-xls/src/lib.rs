@@ -3738,6 +3738,21 @@ mod tests {
         assert!(wb.charts[1].legend);
     }
 
+    /// A radar chart is typed by its `RadarChart` record (`docs/xls.md` §33.13).
+    #[test]
+    fn reads_a_radar_chart_from_the_written_sample() {
+        let Some(wb) = sample_file("written-radar.xls") else { return };
+        assert_eq!(wb.charts.len(), 2, "{:?}", wb.charts);
+        for chart in &wb.charts {
+            assert_eq!(chart.kind, Some(chart::ChartKind::Radar));
+            assert_eq!(chart.values.expect("values").a1(), "B2:B7");
+            assert_eq!(chart.categories.expect("categories").a1(), "A2:A7");
+        }
+        assert_eq!(wb.charts[0].title.as_deref(), Some("WRITER-RADAR"));
+        assert!(!wb.charts[0].legend);
+        assert!(wb.charts[1].legend);
+    }
+
     /// Excel's own chart sample: the two `Ref8U` links decode to the ranges the
     /// sheet really plots (`B2:B4` values, `A2:A4` categories).
     #[test]
