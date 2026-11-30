@@ -54,6 +54,15 @@ pub const REC_PLOT_AREA_FRAME: u16 = 0x1025;
 /// uses for records that mean nothing here).
 pub const REC_LEGEND_ORDINAL: u16 = 0x089D;
 pub const REC_TITLE_FRAME: u16 = 0x104F;
+/// `DataFormat`: the header of a literal-data block (`docs/xls.md` §33.11).
+pub const REC_DATA_FORMAT: u16 = 0x0200;
+/// `CachedValue`: one literal number, `f64` in the last eight bytes.
+pub const REC_CACHED_VALUE: u16 = 0x0203;
+/// `CachedLabel`: one literal category label, a Unicode string.
+pub const REC_CACHED_LABEL: u16 = 0x0204;
+/// `DataSourceType`: which of the three literal blocks follows (`1` values,
+/// `2` labels, `3` end).
+pub const REC_DATA_SOURCE_TYPE: u16 = 0x1065;
 /// The value axis' fixed numbers (`ValueAxis`).
 pub const REC_VALUE_AXIS: u16 = 0x101F;
 pub const REC_TEXT_DESC: u16 = 0x1051;
@@ -106,6 +115,16 @@ pub struct Chart {
     pub values: Option<CellRange>,
     /// The cells the category labels are read from (`0x1051` with id 2).
     pub categories: Option<CellRange>,
+    /// Literal numbers the series plots instead of a cell range.
+    ///
+    /// Excel writes these into a `DataFormat` (`0x0200`) group at the end of
+    /// the substream, switched by `DataSourceType` (`0x1065`) and carried by
+    /// `CachedValue` (`0x0203`) records. A chart with a cell link has neither,
+    /// so this stays empty (see `docs/xls.md` §33.11).
+    pub inline_values: Vec<f64>,
+    /// Literal category labels; the `CachedLabel` (`0x0204`) twin of
+    /// [`Chart::inline_values`].
+    pub inline_categories: Vec<String>,
     /// Whether the chart draws a legend (a `Legend` record, `0x1015`).
     pub legend: bool,
     /// Where the legend sits; `None` when the chart has no legend.
@@ -337,6 +356,13 @@ impl Chart {
         if let Some(r) = &self.categories {
             s.push_str(&format!(" cats={}", r.a1()));
         }
+        if !self.inline_values.is_empty() {
+            let joined: Vec<String> = self.inline_values.iter().map(|v| format!("{v}")).collect();
+            s.push_str(&format!(" values=[{}]", joined.join(",")));
+        }
+        if !self.inline_categories.is_empty() {
+            s.push_str(&format!(" cats={:?}", self.inline_categories));
+        }
         if self.legend {
             match self.legend_pos {
                 Some(pos) => s.push_str(&format!(" legend={}", pos.name())),
@@ -358,6 +384,28 @@ impl Chart {
             s.push_str(&format!(" axes={:?}", self.axis_titles));
         }
         s
+    }
+}
+
+/// `CachedValue` payload: six bytes of framing, then the number as an `f64`.
+fn cached_value(payload: &[u8]) -> Option<f64> {
+    let d = payload.get(payload.len().checked_sub(8)?..)?;
+    Some(f64::from_le_bytes(d.try_into().ok()?))
+}
+
+/// `CachedLabel` payload: `index u16`, four untouched bytes, `cch u16`,
+/// `grbit u8`, then the characters.
+fn cached_label(payload: &[u8]) -> Option<String> {
+    if payload.len() < 9 {
+        return None;
+    }
+    let cch = u16::from_le_bytes([payload[6], payload[7]]) as usize;
+    let high = payload[8] & 1 != 0;
+    let body = payload.get(9..)?;
+    if high {
+        Some(decode_utf16le(body.get(..cch * 2)?))
+    } else {
+        Some(decode_cp1252(body.get(..cch)?))
     }
 }
 
@@ -422,6 +470,9 @@ pub fn parse_with_formats(
     let mut legend_ordinal: Option<LegendPos> = None;
     let (mut line, mut pie, mut donut, mut scatter, mut area) = (false, false, false, false, false);
     let mut radar = false;
+    // Which literal-data block the `DataSourceType` record switched on: 1
+    // values, 2 labels, 3 the end marker.
+    let mut source = 0u16;
     for rec in &recs[start..] {
         match rec.kind {
             REC_EOF => break,
@@ -479,6 +530,32 @@ pub fn parse_with_formats(
                     chart.title.get_or_insert(s);
                 } else {
                     chart.axis_titles.push(s);
+                }
+            }
+            REC_DATA_FORMAT => source = 0,
+            REC_DATA_SOURCE_TYPE => {
+                source = u16::from_le_bytes([rec.data.first().copied().unwrap_or(0), 0])
+            }
+            REC_CACHED_VALUE | REC_CACHED_LABEL => {
+                // The record type says whether this box is a number or a
+                // string; `SIIndex` says which series slot it belongs to.
+                match source {
+                    1 => {
+                        if let Some(v) = cached_value(rec.data) {
+                            chart.inline_values.push(v);
+                        }
+                    }
+                    2 => match cached_label(rec.data) {
+                        Some(s) => chart.inline_categories.push(s),
+                        // A numeric category axis caches its labels as numbers.
+                        None => {
+                            if let Some(v) = cached_value(rec.data) {
+                                let s = crate::format_number(v);
+                                chart.inline_categories.push(s);
+                            }
+                        }
+                    },
+                    _ => {}
                 }
             }
             REC_BAR => bar_transpose = Some(rec.data.get(4).copied().unwrap_or(0) != 0),
@@ -684,6 +761,35 @@ mod tests {
             Record { offset: 0, kind: REC_EOF, data: &[] },
         ];
         assert_eq!(parse(&old, 0).kind, Some(ChartKind::Scatter));
+    }
+
+    #[test]
+    fn the_literal_data_group_carries_the_numbers_themselves() {
+        // The trailing `DataFormat` group: a `CachedLabel` per category while
+        // `SIIndex` says 2, then a `CachedValue` per point while it says 1.
+        let mut label = vec![0u8; 6];
+        label.push(5);
+        label.push(0);
+        label.push(1);
+        for ch in "alpha".encode_utf16() {
+            label.extend_from_slice(&ch.to_le_bytes());
+        }
+        let mut value = vec![0u8; 6];
+        value.extend_from_slice(&25.5f64.to_le_bytes());
+        let recs = [
+            Record { offset: 0, kind: REC_DATA_FORMAT, data: &[0u8; 14] },
+            Record { offset: 0, kind: REC_DATA_SOURCE_TYPE, data: &2u16.to_le_bytes() },
+            Record { offset: 0, kind: REC_CACHED_LABEL, data: &label },
+            Record { offset: 0, kind: REC_DATA_SOURCE_TYPE, data: &1u16.to_le_bytes() },
+            Record { offset: 0, kind: REC_CACHED_VALUE, data: &value },
+            Record { offset: 0, kind: REC_EOF, data: &[] },
+        ];
+        let chart = parse(&recs, 0);
+        assert_eq!(chart.inline_values, [25.5]);
+        assert_eq!(chart.inline_categories, ["alpha"]);
+        assert!(chart.values.is_none(), "no cell range behind it");
+        assert!(chart.summary().contains("values=[25.5]"));
+        assert!(chart.summary().contains("cats=[\"alpha\"]"));
     }
 
     #[test]

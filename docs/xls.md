@@ -2678,6 +2678,78 @@ chart 2: type=-4151 hastitle=True haslegend=True legendentries=1
 `write::style_tests::a_radar_chart_round_trips`、
 `tests::reads_a_radar_chart_from_the_written_sample`。
 
+### 33.14 图表自带数：`SIIndex` 切出来的三块缓存
+
+§33.9 的引用是「指向单元格」。Excel 也允许系列**不带区域、自己带数**——
+`Series.Values = Array(5,15,25,35)` 就是这么存的。这时 `0x1051` 只剩 8 字节
+（标志字节 `0x01`），真正的数在**图表子流的末尾**追加的一组记录里：
+
+```
+0x0200 DataFormat     14 B  Dimensions：rwMic=0, rwMac=点数, colMic=0, colMac=1
+0x1065 SIIndex         2 B  0x0002  ← 接下来是类别
+0x0204 CachedLabel    每个类别一条
+0x1065 SIIndex         2 B  0x0001  ← 接下来是数值
+0x0203 CachedValue    每个点一条
+0x1065 SIIndex         2 B  0x0003  ← 结束标记
+```
+
+两种值记录的体都是 `index u16 | 4 字节 0 | 8 字节`：数值是 `f64`，类别是
+`cch u16 + 标志字节 + 字符`，**字符恒为 UTF-16LE**（标志字节 `0x01`），ASCII
+也一样——写 CP1252 会让 Excel 读出乱码。
+
+#### 关键：系列记录的第一个字节得说「类别也缓存了」
+
+`0x1003`（`Series`）的 `body[0]` 是一个三值的类型标签：
+
+| `body[0]` | 含义 | Excel 表现 |
+|---|---|---|
+| `0x01` | 只有数值是缓存的 | 把 `CachedLabel` 的字符当 `f64` 读 |
+| `0x03` | 数值和类别都缓存 | 正常 |
+| `0x02` | —— | 报「文件有问题」，打不开 |
+
+写成 `0x01` 时 Excel 读出的类别是
+`[3.1869E+231, 5.869E+250, 1.1293E+217, 1.7247E+212]`——这四个数正是
+`"alpha"` 的字节被当双精度解释（`05 00 01 61 00 6c 00 70` = `0x70006c0061010005`）。
+把同一个文件的 `0x1003` 首字节从 `1` 改成 `3`，类别立刻变成
+`alpha, beta, gamma, delta`。模板里的 `0x1003` 是 `0x01`，所以自带的数一旦
+带类别，写侧必须把首字节改掉。
+
+同理，`0x1051` 的标志字节要说这个槽**有没有**缓存：`0x01` = 有，`0x00` = 空槽
+（Excel 没设类别时写的就是 `0x00`，此时系列记录也只写 `0x01`）。
+
+写侧用法（工作表不需要任何数据单元格）：
+
+```rust
+ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
+    .inline(&[5.0, 15.0, 25.0, 35.0])
+    .inline_categories(&["alpha", "beta", "gamma", "delta"])
+    .series("Inline")
+    .legend()
+```
+
+真 Excel 2016 读回 `samples/written-chart-inline.xls`（表里只有一个文本单元格
+`no cells needed`）：
+
+```
+chart 1: type=51 hastitle=True haslegend=True legendpos=-4161 axis=[0..40/5]
+  title=[WRITER-INLINE]
+  series 1: name=[Inline] values=[5,15,25,35] cats=[alpha,beta,gamma,delta]
+chart 2: type=5  title=[WRITER-INLINE-PIE]
+  series 1: name=[Shares] values=[10,20,30] cats=[Rent,Food,Fun]
+```
+
+读侧 `Chart.inline_values: Vec<f64>` / `Chart.inline_categories: Vec<String>`，
+和 `values`/`categories`（区域）互斥：认区域的文件这两处为空，自带的数则
+`values == None`。
+
+样本与单测：`samples/ms/chart-array.xls` 是 Excel 自己写自带数的 donor
+（`tools/array-chart.ps1` 生成，脚本里给单元格赋值必须
+`$ws.Cells.Item($r,$c).Value2 = [double]$v`，直接赋整数会抛
+`InvalidCastException`）；单测
+`chart::tests::the_literal_data_group_carries_the_numbers_themselves`、
+`write::style_tests::a_chart_can_carry_its_own_numbers`、
+`tests::microsoft_charts_can_cache_their_own_numbers`。
+
 ## 34. 图片：图在绘图组里，表上只有框
 
 `.xls` 的图片和 `.ppt` 不一样，**没有自己的流**：图像字节存在 `Workbook` 流的

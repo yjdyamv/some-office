@@ -803,6 +803,24 @@ fn microsoft_legends_sit_where_their_frames_put_them() {
     );
 }
 
+/// A chart can carry its numbers instead of pointing at cells: Excel then
+/// writes the trailing `DataFormat` group (`0x0200`, `0x0204` labels, `0x0203`
+/// values, `0x1065` switching). A donor built by assigning `Series.Values` an
+/// array — never a range — is the only way to see that shape (§33.11).
+#[test]
+fn microsoft_charts_can_cache_their_own_numbers() {
+    let p = ms_sample("chart-array.xls");
+    if !p.exists() {
+        return;
+    }
+    let wb = office_xls::parse(&std::fs::read(&p).unwrap()).unwrap();
+    let chart = wb.charts.first().expect("one chart");
+    assert!(chart.values.is_none(), "no cell range is named");
+    assert_eq!(chart.inline_values, [5.0, 15.0, 25.0, 35.0]);
+    assert_eq!(chart.inline_categories, ["alpha", "beta", "gamma", "delta"]);
+    assert!(chart.summary().contains("values=[5,15,25,35]"));
+}
+
 /// The `flt` code beside each field comes from `PlcffldMom`, so the reader can
 /// name a field's kind without pattern-matching its instruction, and a file Word
 /// mis-typed shows up as a wrong code rather than as a bare instruction.

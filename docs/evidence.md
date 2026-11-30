@@ -583,6 +583,38 @@ fields=21 paragraphs=21
 
 最后一行是设计意图：没收录的指令写 0，Word 报 `wdFieldEmpty`，但缓存结果照样显示。
 
+## 10.6 Excel：图表自带的数要系列自己承认
+
+`.xls` 的图表可以把数值与类别**直接存在图表子流里**，不指单元格。让 Excel 写
+一份这样的 donor（`$s.Values = [object[]](5,15,25,35)`）再 diff 记录，得到的形状
+在 `docs/xls.md` §33.14：子流末尾一组 `0x0200`（`Dimensions`）/`0x1065`
+（`SIIndex`，2=类别、1=数值、3=结束）/`0x0204`（`CachedLabel`）/`0x0203`
+（`CachedValue`）。
+
+写侧按这个形状补齐后，Excel 仍报「文件有问题」，之后又出现更奇怪的症状：
+能打开，但类别读成
+`[3.1869E+231, 5.869E+250, 1.1293E+217, 1.7247E+212]`。这几个数不是乱码，而是
+**类别字符串的字节被当成双精度**：`"alpha"` 的缓存体从 `05 00 01 61 00 6c 00
+70` 开始，按 `f64` 读正好是 `0x70006c0061010005`。
+
+根因在 `0x1003`（`Series`）的第一个字节：它是一个三值的类型标签，`0x01` 表示
+「只有数值是缓存的」，`0x03` 表示「数值和类别都缓存了」，`0x02` 直接打不开。
+模板里是 `0x01`，于是 Excel 把后面的 `CachedLabel` 当数值解析。把同一个文件里
+那个字节从 `1` 改成 `3`（`/tmp/p4.py one-col-1-1.xls fixed.xls 0x1003 2`，按
+记录序号定位、经 `tools/cfbw.py` 的 `stream_map` 换算成文件偏移），类别立刻
+正常 —— 之后写侧才按「有没有类别缓存」去写这个字节（无类别时仍写 `0x01`，
+对应 Excel 自己写的 `01 00 01 00 03 00 03 00`）。
+
+验证：真 Excel 2016 读 `samples/written-chart-inline.xls` 得到
+`series 1: name=[Inline] values=[5,15,25,35] cats=[alpha,beta,gamma,delta]`，同文件
+第二个饼图 `values=[10,20,30] cats=[Rent,Food,Fun]`。
+
+两个弯：
+
+* 模板的 `0x200` `Dimensions` 末字得是 0 —— 写成 `1` 时 Excel 直接判文件无效。
+* 类别即使一条都没有，`0x1065` 的「类别开始」标记也必须写；少了它 Excel 把类别
+  槽当成「缓存了但为空」，饼图读出 `cats=[,,]` 而不是回退到 1、2、3。
+
 ## 11. PowerPoint 的隐含校验：`TextSpecialInfoAtom` 的字符数
 
 写入器生成的文件一度被 PowerPoint 一律判为「Office 检测到文件有问题」，而我们的读取器能完整读回、`Document`/`PersistDirectory`/`UserEditAtom` 与真文件逐字节一致。定位过程（`docs/ppt.md` §9.3）：用 COM 让 PowerPoint 写出**同样文字**的对照文件 `samples/ms/same.ppt`，再 diff 两者最后一个 `Slide` 的子树 —— 唯一差异是：

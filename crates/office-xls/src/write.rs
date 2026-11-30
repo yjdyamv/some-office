@@ -108,6 +108,13 @@ const REC_DIMENSIONS: u16 = 0x0200;
 const REC_WINDOW2: u16 = 0x023E;
 /// `DEFCOLWIDTH` / `COLINFO` — the default and per-column widths.
 const REC_DEFCOLWIDTH: u16 = 0x0055;
+/// Chart substream only: the literal-data header and its three blocks
+/// (`docs/xls.md` §33.11). They reuse `DIMENSIONS`/`NUMBER`/`LABEL` ids, which
+/// is why they live under their own names here.
+const CHART_REC_DATA_FORMAT: u16 = 0x0200;
+const CHART_REC_CACHED_VALUE: u16 = 0x0203;
+const CHART_REC_CACHED_LABEL: u16 = 0x0204;
+const CHART_REC_DATA_SOURCE: u16 = 0x1065;
 const REC_COLINFO: u16 = 0x007D;
 /// `ROW` — one record per row that has a non-default height.
 const REC_ROW: u16 = 0x0208;
@@ -2536,9 +2543,18 @@ pub struct ChartSpec<'a> {
     /// The name of the one series this writer draws.
     pub series: &'a str,
     /// The plotted cell range as `(first row, last row, first column, last column)`.
+    /// Ignored when [`ChartSpec::inline_values`] is set.
     pub values: (u16, u16, u16, u16),
     /// Category labels; `None` numbers the points 1, 2, 3…
     pub categories: Option<(u16, u16, u16, u16)>,
+    /// Literal numbers to plot instead of a cell range.
+    ///
+    /// Non-empty replaces `values`: the chart then carries the numbers inside
+    /// its own substream (`docs/xls.md` §33.11), so it needs no cells at all.
+    pub inline_values: Vec<f64>,
+    /// Literal category labels, used with [`ChartSpec::inline_values`]. An
+    /// empty list numbers the points 1, 2, 3…
+    pub inline_categories: Vec<String>,
     /// The value axis' minimum, maximum and major unit; `None` lets Excel
     /// pick the scale.
     pub axis: Option<(f64, f64, f64)>,
@@ -2565,6 +2581,8 @@ impl<'a> ChartSpec<'a> {
             series: "",
             values,
             categories: None,
+            inline_values: Vec::new(),
+            inline_categories: Vec::new(),
             axis: None,
             legend: false,
             labels: false,
@@ -2603,6 +2621,19 @@ impl<'a> ChartSpec<'a> {
     /// Label the points from `first..=last` of `col`.
     pub fn categories(mut self, first: u16, last: u16, col: u16) -> Self {
         self.categories = Some((first, last, col, col));
+        self
+    }
+
+    /// Plot these numbers instead of a cell range, which no sheet has to hold.
+    /// The chart's own substream carries them (`docs/xls.md` §33.11).
+    pub fn inline(mut self, values: &[f64]) -> Self {
+        self.inline_values = values.to_vec();
+        self
+    }
+
+    /// Label the inline values; ignored unless [`ChartSpec::inline`] is used.
+    pub fn inline_categories<S: AsRef<str>>(mut self, labels: &[S]) -> Self {
+        self.inline_categories = labels.iter().map(|l| l.as_ref().to_string()).collect();
         self
     }
 
@@ -2699,25 +2730,98 @@ fn chart_link(id: u8, range: (u16, u16, u16, u16)) -> Vec<u8> {
     out
 }
 
+/// A `0x1051` link that names no range: the literal data follows in the
+/// `DataFormat` group instead. Byte 1 says whether that slot has cached
+/// content at all (`0x01`) or is empty (`0x00`) — Excel writes the empty form
+/// for a series whose categories were never set, and reads the cached labels
+/// as numbers when a full link claims data that the group does not hold.
+fn chart_inline_link(id: u8, filled: bool) -> Vec<u8> {
+    vec![id, u8::from(filled), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// The header of a chart's literal-data group. It is a `Dimensions` record
+/// describing the cache as a table: one row per data point, one column per
+/// series, which is why only `rwMac` moves.
+fn chart_inline_header(points: usize) -> Vec<u8> {
+    let mut header = vec![0u8; 14];
+    header[4..8].copy_from_slice(&(points as u32).to_le_bytes());
+    header[8..10].copy_from_slice(&0u16.to_le_bytes()); // colMic
+    header[10..12].copy_from_slice(&1u16.to_le_bytes()); // colMac: one series
+    header
+}
+
+/// The three blocks the `SIIndex` records switch between: labels (`2`), values
+/// (`1`), then the end marker (`3`). Excel writes the group at the end of the
+/// substream, after every other record of the chart.
+fn chart_inline_blocks(labels: &[String], values: &[f64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Both section markers are always present, even with no labels at all:
+    // a group that opens straight with the values marker makes Excel read the
+    // categories as cached-but-empty instead of falling back to 1, 2, 3.
+    rec(&mut out, CHART_REC_DATA_SOURCE, &2u16.to_le_bytes());
+    for (i, label) in labels.iter().enumerate() {
+        let mut body = vec![0u8; 6];
+        body[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+        // Excel always caches a label as 16-bit text here, even for
+        // pure ASCII: the flag byte is 1 and every character is two bytes.
+        body.extend_from_slice(&(label.chars().count() as u16).to_le_bytes());
+        body.push(1);
+        for unit in label.encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        rec(&mut out, CHART_REC_CACHED_LABEL, &body);
+    }
+    rec(&mut out, CHART_REC_DATA_SOURCE, &1u16.to_le_bytes());
+    for (i, value) in values.iter().enumerate() {
+        let mut body = vec![0u8; 6];
+        body[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+        body.extend_from_slice(&value.to_le_bytes());
+        rec(&mut out, CHART_REC_CACHED_VALUE, &body);
+    }
+    rec(&mut out, CHART_REC_DATA_SOURCE, &3u16.to_le_bytes());
+    out
+}
+
 /// Patch a chart template: the point count, the two cell links and the texts.
 /// The chart substream with the spec's numbers patched in, plus whatever the
 /// template carries after the substream's `EOF` — the records a charted sheet
 /// ends with.
 fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Option<Vec<u8>>) {
     let template = chart_template(spec.kind, spec.legend, spec.labels);
-    let count = spec.values.1.saturating_sub(spec.values.0) + 1;
+    let inline = !spec.inline_values.is_empty();
+    let count = if inline {
+        spec.inline_values.len() as u16
+    } else {
+        spec.values.1.saturating_sub(spec.values.0) + 1
+    };
+    let category_count = if spec.inline_categories.is_empty() { count } else { spec.inline_categories.len() as u16 };
+    // Only an inline series can be cached-with-labels; a cell-linked one gets
+    // its categories from the sheet and keeps the template's link flag.
+    let cached_categories = inline && !spec.inline_categories.is_empty();
     let mut out = Vec::with_capacity(template.len() + 16);
     let mut at = 0usize;
     let mut texts = 0usize;
     let mut tail = None;
+    // The template ends with an empty literal-data group; when the chart plots
+    // literal numbers this is where the real one goes, in place of its stubs.
+    let mut skip_sources = false;
     while at + 4 <= template.len() && tail.is_none() {
         let kind = u16::from_le_bytes([template[at], template[at + 1]]);
         let len = u16::from_le_bytes([template[at + 2], template[at + 3]]) as usize;
         let end = (at + 4 + len).min(template.len());
         let mut body = template[at + 4..end].to_vec();
+        let mut emit = true;
         match kind {
             REC_SERIES => {
-                body[4..6].copy_from_slice(&count.to_le_bytes());
+                // Byte 0 says what the series carries: `0x03` when the
+                // categories are cached in the literal-data group as well as
+                // the values, `0x01` when only the values are. Excel reads
+                // the labels as doubles (`3.1869E+231`) when a series claims
+                // values only and then finds `CachedLabel` records.
+                if inline {
+                    body[0] = if cached_categories { 0x03 } else { 0x01 };
+                }
+                body[4..6].copy_from_slice(&category_count.to_le_bytes());
                 body[6..8].copy_from_slice(&count.to_le_bytes());
             }
             REC_CHART_LINK => match body.first().copied() {
@@ -2728,7 +2832,9 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
                         body = vec![0, 1, 1, 0, ifmt as u8, (ifmt >> 8) as u8, 0, 0];
                     }
                 }
+                Some(0x01) if inline => body = chart_inline_link(0x01, true),
                 Some(0x01) => body = chart_link(0x01, spec.values),
+                Some(0x02) if inline => body = chart_inline_link(0x02, cached_categories),
                 Some(0x02) => {
                     if let Some(range) = spec.categories {
                         body = chart_link(0x02, range);
@@ -2736,6 +2842,18 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
                 }
                 _ => {}
             },
+            CHART_REC_DATA_FORMAT => {
+                if inline {
+                    rec(&mut out, kind, &chart_inline_header(count as usize));
+                    out.extend_from_slice(&chart_inline_blocks(
+                        &spec.inline_categories,
+                        &spec.inline_values,
+                    ));
+                    skip_sources = true;
+                    emit = false;
+                }
+            }
+            CHART_REC_DATA_SOURCE if skip_sources => emit = false,
             REC_VALUE_AXIS => {
                 if let Some((min, max, major)) = spec.axis {
                     if body.len() >= 42 {
@@ -2757,7 +2875,9 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
             }
             _ => {}
         }
-        rec(&mut out, kind, &body);
+        if emit {
+            rec(&mut out, kind, &body);
+        }
         at += 4 + len;
         if kind == REC_EOF {
             tail = Some(template[at..].to_vec());
@@ -3767,6 +3887,31 @@ here");
 
         let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
         assert!(crate::records(&stream).iter().any(|r| r.kind == crate::chart::REC_LEGEND));
+    }
+
+    #[test]
+    fn a_chart_can_carry_its_own_numbers() {
+        // No cells at all: the series' data rides in the trailing literal-data
+        // group, so the sheet only needs the chart anchors (docs/xls.md §33.11).
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()) }];
+        let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
+            .inline(&[5.0, 15.0, 25.0])
+            .inline_categories(&["alpha", "beta", "gamma"])
+            .series("Inline")];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert!(chart.values.is_none(), "no cell range is named");
+        assert_eq!(chart.inline_values, [5.0, 15.0, 25.0]);
+        assert_eq!(chart.inline_categories, ["alpha", "beta", "gamma"]);
+        // Excel reads the labels as doubles when the series does not admit to
+        // caching them, so the series record has to say `0x03` (docs/xls.md §33.11).
+        let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
+        let series = crate::records(&stream)
+            .into_iter()
+            .find(|r| r.kind == crate::chart::REC_SERIES)
+            .expect("series record");
+        assert_eq!(series.data[0], 0x03);
     }
 
     #[test]

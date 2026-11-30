@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 355 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 358 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -148,7 +148,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 文本（三种格式） | ✅ 含中日韩 UTF-16、CP1252、8-bit piece |
 | 公式反编译 | ✅ .xls：18 个公式与 WPS 原文逐字一致，SOLVSAMP.XLS 无截断 |
 | 数字格式 / 日期 | ✅ 内置 40+ 格式、自定义 FORMAT、1900/1904 序列号、幽灵闰日 |
-| `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/雷达/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名、数值与类别指向的单元格区域、有没有图例与数据标签、图例位置（`Chart.legend_pos`，由框的几何推出）、值轴的刻度；写入器能画图例；嵌入图表与图表工作表都能找到 |
+| `.xls` 图表 | ✅ 类型（折线/饼/圆环/条形/柱形/散点/雷达/面积，由**出现了哪条记录**判定）、图表标题、轴标题、系列名、数值与类别指向的单元格区域**或自带的数值/类别数组**（`Chart.inline_values` / `Chart.inline_categories`，§33.14）、有没有图例与数据标签、图例位置（`Chart.legend_pos`，由框的几何推出）、值轴的刻度；写入器能画图例；嵌入图表与图表工作表都能找到 |
 | `.xls` BIFF5 | ✅ 真 BIFF5 `0x0500`（微软写的 `samples/ms/excel95.xls`），`ptgRef` 的行字带相对标志、列只有 1 字节 |
 | 字符格式 | ✅ .doc CHPX：粗/斜/下划线/删除线/字号/颜色/上下标/字符间距/水平缩放/基线偏移/字距调整/底纹（doc.md §14.21、§14.31） |
 | 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别/分页控制（与下段同页、段中不分页、段前分页）（doc.md §14.20、§14.22、§14.23、§14.29） |
@@ -182,7 +182,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 自动筛选 | ✅ 读：`Sheet::filter`（从 globals 的 `_FilterDatabase` 名字取区域）；写：`SheetData::with_filter`（`AutoFilterInfo` + `Name`），真 Excel 读回验证（xls.md §23） |
 | .xls 工作表视图 | ✅ 写：`Layout::gridlines`/`headings`/`outline_symbols`/`zoom`（`WINDOW2` 的 grbit + 偏移 12，另写 `Scl`）；读：`Sheet::furniture` 的同名字段（xls.md §31） |
 | .xls 分组（大纲） | ✅ 写：`Layout::group_rows`/`group_columns`/`collapse_rows`/`collapse_columns`；读：`Sheet::furniture.outlined_rows`/`outlined_columns`，真 Excel 读回 `OutlineLevel` 与隐藏状态（xls.md §30） |
-| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点/雷达，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域）。同一工作表可放多张（xls.md §33） |
+| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点/雷达，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别；数据可以来自单元格区域，也可以直接给数值数组：`ChartSpec::inline` / `inline_categories`，工作表里不需要任何数据单元格，§33.14）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域或自带数组）。同一工作表可放多张（xls.md §33） |
 | .xls 图片 | ✅ 写：`SheetData::with_pictures(&[PictureSpec])`（图存进 `MSODRAWINGGROUP` 的 BLIP 仓库，工作表只放框，可与批注/图表混排，真 Excel 读回 `Shapes.Count`/位置）；读：`office_xls::picture::pictures`（PNG/JPEG/BMP 原样取出，含所在单元格与跨度），`officedump media` 导出（xls.md §34） |
 | .xls 条件格式 | ✅ 读：`Sheet::conditional`（`ConditionalRange` / `CF`+`DXFN` 的字体、填充、边框）；写：`SheetData::with_conditional`、`ConditionalSpec::{compare,between,formula}`、`Dxf`，真 Excel 读回规则并显示黄底加粗/红字/线框（xls.md §29） |
 | .xls 工作表保护 | ✅ 读：`Sheet::protected` / `password_hash`；写：`SheetData::with_protection`、`XfSpec::unlocked`，真 Excel 读回 `ProtectContents` 与锁定状态（xls.md §27） |
@@ -217,10 +217,10 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 |---|---|
 | `.ppt` 写入器内嵌了一份 55 KB 模板 | 只借 `Document` 骨架、主母版、一个版式和一个备注母版（`crates/office-ppt/templates/minimal.bin`，微软空白稿的 `PowerPoint Document` 流，由 `examples/trimtemplate.rs` 裁到四个对象）；形状树自己生成，见 ppt.md §9.24/§9.25 |
 | 写入器的 globals 内嵌了一份真 Excel 的模板 | `crates/office-xls/templates/globals.bin`（14698 字节）；我们手写的 globals 被 Excel 拒绝，且逐条替换测试证明每条记录单独都合规 —— 缺的是一条说不清的记录，所以照 `.ppt` 的办法内嵌模板。见 xls.md §15.2 |
-| 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证）；`.xls` 图表数据来自单元格区域，不支持直接给数值数组（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画只有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29），没有「强调」「退出」「路径」动画（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头：`SlideSpec::with_auto_shape`，ppt.md §9.28））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
+| 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证）；`.xls` 图表数据来自单元格区域或 `ChartSpec::inline` 直接给的数值数组（§33.14），但**一条系列只能用一种**（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画只有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29），没有「强调」「退出」「路径」动画（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头：`SlideSpec::with_auto_shape`，ppt.md §9.28））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
 | XOR 只测了合成流 | ~~已关闭~~：`samples/ms/xor.xls` 是微软 Excel 95 带修改密码保存的真文件（4 字节 `FILEPASS`），往返测试仍保留作无文件回归 |
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |
-| 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`）和图例位置（`Chart.legend_pos`，`LegendPos`，由图例框落在图区框的哪一边推出，§33.10）；写侧图例位置固定为模板自带的那一个（柱形/折线/条形在右、饼图/圆环在角落）；标签的数字格式只读自定义的那一种（`Chart.label_format`，内建格式 Excel 不记录，§33.10）；写侧能画图例（`ChartSpec::legend`）、能印数据标签并给标签设数字格式（`ChartSpec::labels` / `label_format`，§33.10） |
+| 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9）或自带的数值/类别数组（`Chart.inline_values`/`Chart.inline_categories`，§33.14），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`）和图例位置（`Chart.legend_pos`，`LegendPos`，由图例框落在图区框的哪一边推出，§33.10）；写侧图例位置固定为模板自带的那一个（柱形/折线/条形在右、饼图/圆环在角落）；标签的数字格式只读自定义的那一种（`Chart.label_format`，内建格式 Excel 不记录，§33.10）；写侧能画图例（`ChartSpec::legend`）、能印数据标签并给标签设数字格式（`ChartSpec::labels` / `label_format`，§33.10） |
 | 无公式求值 | 只还原公式文本，不计算（缓存值来自文件） |
 | BIFF5 只测了合成流 | ~~已关闭~~：`samples/ms/excel95.xls` 是真正的 BIFF5（`0x0500`），并据此发现 BIFF5 的 `ptgRef` 编码与 BIFF8 不同（§12.1） |
 
