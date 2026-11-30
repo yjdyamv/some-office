@@ -2851,6 +2851,15 @@ field 2 type=88 code=[ HYPERLINK \l "_Toc90000001" ] result=[Chapter one\t1]
 field 3 type=37 code=[ PAGEREF _Toc90000001 \h ] result=[1]
 ```
 
+更新之后 Word 会用自己的 `_Toc246921939` 一类书签替掉我们生成的名字，条目与页码
+照旧（`TablesOfContents.Item(1).Update()`）：
+
+```text
+before: Chapter one\t1|A sub-section\t1|Chapter two\t2
+after:  Chapter one\t1|A sub-section\t1|Chapter two\t1
+link 1 sub=[_Toc246921939]
+```
+
 单测：`write::tests::a_table_of_contents_is_a_field_with_cached_entries`、
 `write::tests::a_table_of_contents_keeps_its_cached_entries`。
 
