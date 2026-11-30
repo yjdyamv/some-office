@@ -487,6 +487,37 @@ Word 那样一条压缩 piece、`SED.fn` 46 ↔ 0、清空 DOP 那几对 `fclcb`
 的 `the_piece_table_covers_one_uncounted_character_per_compound_document` 把这个
 不变式钉住，真 Word 复核见 `docs/doc.md` §14.7。
 
+## 10.3 段落样式的第一块 `UPX` 以 `istd` 开头
+
+症状很安静：`officedump styles` 能列全样式名，WPS 样例的 `正文` 也带着
+`[justify=3 size=10.5pt]`，但只要是我们自己写出去的样式，属性永远是空的。
+`StyleSpec::new("My Head").para(ParaProps { justify: Some(3), .. })` 写完再读回来
+是 `name=Some("My Head") justify=None`。
+
+把 `grupe` 逐字节拆开就一目了然（`cbUPX` 在左、`grpprl` 在右）：
+
+```text
+我们    06 00 | 0f 00 | 03 24 03 00 | 00 00        cbUPX 6, istd 15, sprmPJc 3
+Word    13 00 | 01 00 | 05 24 01 06 24 01 ...      cbUPX 19, istd 1, 两个 sprm
+WPS     0b 00 | 00 00 | 61 24 03 03 24 03 31 24 00 cbUPX 11, istd 0, 三个 sprm
+```
+
+三者的第一块都以**该样式自己的 `istd`** 开头，而且这两个字节计入 `cbUPX`
+（MS-DOC 2.9.272 `STD.grupe`：`stk` 为 1、`cupx` 为 2 时第一块前有 `istd`）。
+解析器原来把它当 sprm 读，整块就往前错一对字节：`0f 00` 被读成 sprm `0x000F`
+（`spra` 0，操作数 1 字节）吃掉 `03`，接着 `24 03` 成了 `sprmPJc`、操作数是补位
+的 `00`，于是对齐恒为 0、字号同理丢掉。判据「块必须能被 sprm 恰好走完」
+（`fmt::style_upx`）反而让错位的那一块也「凑巧走完」，所以错误一直没被发现。
+
+修法：解析器在「第一块、`stk == 1`、`cupx >= 1`、且开头两字节恰好等于该条 `istd`」
+时跳过这两个字节，其余情况照旧。钉住的单测是
+`lib::tests::a_paragraph_styles_first_upx_opens_with_its_istd`（跳过）与
+`lib::tests::a_first_upx_without_an_istd_prefix_keeps_its_first_sprm`（不跳过），
+写入器的回归在 `write::tests::styles_land_in_the_sheet_with_their_properties`
+（写成 `justify: Some(1)`、`size_half_points: Some(28)` 再读回来）。修复后
+`officedump styles samples/ms/styles.doc` 从只有名字变成 `标题 6 [bold]`、
+`标题 [justify=1 size=28pt]` 等一条条带属性。
+
 ## 11. PowerPoint 的隐含校验：`TextSpecialInfoAtom` 的字符数
 
 写入器生成的文件一度被 PowerPoint 一律判为「Office 检测到文件有问题」，而我们的读取器能完整读回、`Document`/`PersistDirectory`/`UserEditAtom` 与真文件逐字节一致。定位过程（`docs/ppt.md` §9.3）：用 COM 让 PowerPoint 写出**同样文字**的对照文件 `samples/ms/same.ppt`，再 diff 两者最后一个 `Slide` 的子树 —— 唯一差异是：

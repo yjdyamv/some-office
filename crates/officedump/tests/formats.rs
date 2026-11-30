@@ -228,7 +228,7 @@ fn doc_style_names_come_from_the_style_sheet() {
 
 #[test]
 fn microsoft_word_style_sheet_is_parsed_too() {
-    let p = office16("PROTTPLN.DOC");
+    let p = office16(r"2052\PROTTPLN.DOC");
     if !p.exists() {
         return;
     }
@@ -237,6 +237,24 @@ fn microsoft_word_style_sheet_is_parsed_too() {
     assert_eq!(doc.style_name(10), Some("Default Paragraph Font"));
     assert_eq!(doc.style_name(16), Some("Table Grid"));
     assert_eq!(doc.style_name(17), Some("Balloon Text"));
+}
+
+/// A style's own property block opens with its `istd`; Word's
+/// `samples/ms/styles.doc` carries `标题 6` in bold and `标题` at 28 pt, and
+/// both only appear when that prefix is skipped.
+#[test]
+fn microsoft_word_styles_carry_their_own_properties() {
+    let p = sample(r"ms\styles.doc");
+    if !p.exists() {
+        return;
+    }
+    let doc = office_doc::parse(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(doc.style_name(6), Some("标题 6"));
+    assert_eq!(doc.style_props(6).unwrap().char.bold, Some(true), "标题 6 is bold");
+    assert_eq!(doc.style_name(24), Some("标题"));
+    let title = doc.style_props(24).unwrap();
+    assert_eq!(title.para.justify, Some(1), "标题 is centred");
+    assert_eq!(title.char.size_half_points, Some(56), "标题 is 28 pt");
 }
 
 #[test]

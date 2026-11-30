@@ -1141,7 +1141,7 @@ fn parse_stsh(table: &[u8], fc: u32, lcb: u32) -> Vec<fmt::StyleDef> {
     };
     let mut out = Vec::with_capacity(cstd as usize);
     let mut pos = 2 + cb_stshi as usize;
-    for _ in 0..cstd {
+    for istd in 0..cstd {
         let Some(cb_std) = u16_at(pos) else { break };
         let body = pos + 2;
         let mut style = fmt::StyleDef::default();
@@ -1162,7 +1162,34 @@ fn parse_stsh(table: &[u8], fc: u32, lcb: u32) -> Vec<fmt::StyleDef> {
                 }
             }
             if rest < limit {
+                // A paragraph style's first property block opens with the
+                // style's own `istd` (MS-DOC 2.9.272, `STD.grupe`: a `stk` 1
+                // style whose `cupx` is 2 starts its first `UPX` with the
+                // `istd`), two bytes counted in its `cbUPX`. Reading them as a
+                // `sprm` slides every property in the block by one pair —
+                // `0f 00 03 24 03 00` pars as a sprm `0x000F` plus operand
+                // and then a `0x2403` whose operand is the pad byte — so the
+                // style's justification and size never reached `StyleDef`.
+                // Word writes it for every style (`samples/ms/styles.doc`,
+                // `Heading 1`: `01 00 05 24 01 ...`) and so does WPS
+                // (`samples/formatted.doc`, `正文`: `00 00 61 24 03 ...`).
+                let stk = u16_at(body + 2).map_or(0, |w| w & 0x000F);
+                let cupx = u16_at(body + 4).map_or(0, |w| w & 0x00FF);
+                let mut first = true;
                 for upx in fmt::style_upx(&block[rest..limit]) {
+                    let mut upx = upx;
+                    // Only strip when the bytes are the `istd` this record is
+                    // being read as: a first block that opens with a real
+                    // `sprm` must keep those two bytes.
+                    if first
+                        && stk == 1
+                        && cupx >= 1
+                        && upx.len() >= 2
+                        && u16::from_le_bytes([upx[0], upx[1]]) == istd
+                    {
+                        upx = &upx[2..];
+                    }
+                    first = false;
                     // The array holds a paragraph block and a character block;
                     // feeding both to both walkers is safe because each only
                     // reacts to the `sprm` ids it knows.
@@ -2085,6 +2112,61 @@ mod tests {
             return None;
         }
         Some(std::fs::read(p).expect("read encrypted.doc"))
+    }
+
+    /// A paragraph style's first `UPX` block opens with the style's own
+    /// `istd`, counted in its `cbUPX`. Reading those two bytes as a `sprm`
+    /// slid the whole block by one pair and lost every property in it, so the
+    /// reader has to strip them — but only when they really are the `istd`.
+    #[test]
+    fn a_paragraph_styles_first_upx_opens_with_its_istd() {
+        // Block 0 = istd 0x0F + sprmPJc 3 (+ pad), block 1 = sprmCHps 24.
+        // istd 0 for a one-record sheet, so the prefix is `00 00`.
+        let mut upx: Vec<u8> = vec![6, 0, 0x00, 0x00, 0x03, 0x24, 0x03, 0x00];
+        upx.extend_from_slice(&[4, 0, 0x43, 0x4A, 0x18, 0x00]);
+        let stsh = one_style(1, 2, "My Head", &upx);
+
+        let styles = parse_stsh(&stsh, 0, stsh.len() as u32);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].name.as_deref(), Some("My Head"));
+        assert_eq!(styles[0].para.justify, Some(3), "sprmPJc from UPX[0]");
+        assert_eq!(styles[0].char.size_half_points, Some(24), "sprmCHps from UPX[1]");
+    }
+
+    /// The strip must not fire on a block that opens with a real `sprm` whose
+    /// two bytes happen to equal the style's `istd` — that is why it is gated
+    /// on the record's kind and on the value matching.
+    #[test]
+    fn a_first_upx_without_an_istd_prefix_keeps_its_first_sprm() {
+        // No `istd` prefix: the block is a bare `sprm` run (a trailing zero
+        // would not tile it exactly, so `cbUPX` counts only the sprm).
+        let mut upx: Vec<u8> = vec![3, 0, 0x03, 0x24, 0x01]; // sprmPJc 1
+        upx.extend_from_slice(&[4, 0, 0x43, 0x4A, 0x18, 0x00]); // sprmCHps 24
+        // A character style (`stk` 2) never carries the prefix.
+        let stsh = one_style(2, 2, "N", &upx);
+        let styles = parse_stsh(&stsh, 0, stsh.len() as u32);
+        assert_eq!(styles[0].para.justify, Some(1));
+    }
+
+    /// Build a one-record stylesheet whose `grupe` is `upx` verbatim.
+    fn one_style(stk: u16, cupx: u16, name: &str, upx: &[u8]) -> Vec<u8> {
+        let mut std: Vec<u8> = vec![0u8; 18]; // cbSTDBaseInFile
+        // `istdBase` (0x0FFF = none) in the upper twelve bits, `stk` below.
+        std[2..4].copy_from_slice(&(((0x0FFFu16) << 4) | (stk & 0x0F)).to_le_bytes());
+        std[4..6].copy_from_slice(&cupx.to_le_bytes()); // next 0, cupx
+        std.extend_from_slice(&(name.encode_utf16().count() as u16).to_le_bytes());
+        for unit in name.encode_utf16() {
+            std.extend_from_slice(&unit.to_le_bytes());
+        }
+        std.extend_from_slice(&0u16.to_le_bytes()); // NUL terminator
+        std.extend_from_slice(upx);
+        // `cbStshi` counts the `Stshif` that follows it: `cstd`,
+        // `cbSTDBaseInFile` and the rest of the fixed fields.
+        let mut stsh: Vec<u8> = vec![4, 0, 1, 0];
+        stsh.extend_from_slice(&18u16.to_le_bytes());
+        stsh.extend_from_slice(&(std.len() as u16).to_le_bytes());
+        stsh.extend_from_slice(&std);
+        stsh
     }
 
     #[test]

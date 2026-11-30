@@ -3880,11 +3880,17 @@ mod tests {
 
     #[test]
     fn styles_land_in_the_sheet_with_their_properties() {
-        let heading = StyleSpec::new("Heading 1").para(ParaProps {
-            dya_before: Some(480),
-            outline_level: Some(0),
-            ..ParaProps::default()
-        });
+        let heading = StyleSpec::new("Heading 1")
+            .para(ParaProps {
+                dya_before: Some(480),
+                outline_level: Some(0),
+                justify: Some(1),
+                ..ParaProps::default()
+            })
+            .char_props(CharProps {
+                size_half_points: Some(28),
+                ..CharProps::default()
+            });
         let body = StyleSpec::new("Body Text");
         let styles = [heading, body];
         let paragraphs = [
@@ -3907,6 +3913,10 @@ mod tests {
         assert_eq!(doc.styles[15].name.as_deref(), Some("Heading 1"));
         assert_eq!(doc.styles[15].para.dya_before, Some(480));
         assert_eq!(doc.styles[15].para.outline_level, Some(0));
+        // The style's first `UPX` opens with its own `istd`, so a reader that
+        // does not skip those two bytes sees no properties at all.
+        assert_eq!(doc.styles[15].para.justify, Some(1));
+        assert_eq!(doc.styles[15].char.size_half_points, Some(28));
         assert_eq!(doc.styles[16].name.as_deref(), Some("Body Text"));
         // And the paragraphs point at them.
         assert_eq!(doc.para_runs[0].props.style_id, Some(15));

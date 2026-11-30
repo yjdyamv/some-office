@@ -312,7 +312,15 @@ istd  name
 （微软的 `PROTTPLN.DOC` 与 WPS 生成的样例）都在最前面多写了一个 `cbStshi`。
 只有按「`2 + cbStshi` 起、`cbSTDBaseInFile` 偏移取名」走，`STD` 数组才**恰好**走完
 `lcb` 个字节（1118+…=1642、1062+…=1298），否则第一步就跑到别人的数据里。
-样式级格式（`STD` 里的 `UPX` sprm）本仓库尚未解析，只取了名字。
+**段落样式的第一块 `UPX` 以样式自己的 `istd` 开头**（MS-DOC 2.9.272 `STD.grupe`：
+`stk` 为 1、`cupx` 为 2 时，第一块前面有两个字节的 `istd`，也计入 `cbUPX`）。
+把这两个字节当成 sprm 读，整块属性就往前错一对字节，于是「样式里写的对齐/字号」
+一个也读不出来——`0f 00 03 24 03 00`（我们写的一条 `istd` 15 + `sprmPJc` 3）会被
+读成 sprm `0x000F` 加一个字节、再一个 `0x2403` 把补位字节当操作数。Word 自己
+（`samples/ms/styles.doc` 的 `标题 1`：`01 00 05 24 01 ...`）和 WPS
+（`samples/formatted.doc` 的 `正文`：`00 00 61 24 03 ...`）都写这两个字节，
+所以解析器在「第一块、`stk == 1`、`cupx >= 1`、且这两个字节恰好等于该条的 `istd`」
+时跳过它们，其余情况一律照 sprm 走（字符样式的第一块没有这个前缀）。
 
 ## 9. 文本故事（stories）：脚注、页眉、文本框
 
@@ -1979,7 +1987,11 @@ paras=2
 
 名字、粗体、14 磅都来自我们写的 `StyleSpec`。单测
 `write::tests::styles_land_in_the_sheet_with_their_properties` 钉住名字与
-属性，`every_style_record_is_an_even_number_of_bytes` 钉住偶数长度，
+属性（含样式里的对齐与字号——它们就在带 `istd` 前缀的那一块 `UPX` 里），
+`lib::tests::a_paragraph_styles_first_upx_opens_with_its_istd` 与
+`lib::tests::a_first_upx_without_an_istd_prefix_keeps_its_first_sprm` 钉住
+「第一块开头的 `istd` 要跳过、但只在该跳的时候跳」，
+`every_style_record_is_an_even_number_of_bytes` 钉住偶数长度，
 `a_document_without_styles_still_has_words_own_sheet` 钉住「没有样式时仍然
 有 Word 的 15 条内建样式」。
 
