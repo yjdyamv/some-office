@@ -2399,7 +2399,30 @@ assert_eq!(chart.categories.unwrap().a1(), "A2:A7");   // 类别
 （`count=1`）一致；`LegendEntry.Name` 在两边都读回空串（Excel 不在那里求值），
 所以条目名是借系列名文本验证的。
 
+#### 数据标签的数字格式（`0x1051` 的 8 字节形式）
+
+`SeriesCollection(1).Points(1).DataLabel.NumberFormat = "0.0%"` 之后，图表子流里
+只多出一处：一条 8 字节的 `0x1051`（就是「指向单元格」那条记录的另一副面孔）：
+
+```text
+无格式: 00 01 00 00 00 00 00 00
+有格式: 00 01 01 00 b0 00 00 00     // 字节 2 = 1「标签有数字格式」，字节 4..6 = ifmt
+```
+
+`ifmt` 指向 globals 里的 `FORMAT` 记录（同一文件里 `0x041E` = `b0 00 04 00 "0.0%"`，
+即自定义格式 176）。读侧因此能给出 `Chart.label_format`：
+
+```text
+tools/dl-fmt.xls:   line "LABELS" series=["Sales"] data=B2:B7 legend labels labels=0.0%
+tools/dl-plain.xls: line "LABELS" series=["Sales"] data=B2:B7 legend labels
+```
+
+**只有自定义格式才写得出来**：把格式改成内建的 `0.00`（ifmt 2）后 Excel 一条记录
+也不加（标签直接沿用系列的数字格式），所以 `label_format` 仍是 `None` —— 别把
+`None` 当成「标签没有格式」。写侧不支持设置标签格式。
+
 单测：`chart::tests::legend_and_data_labels_are_presence_flags`、
+`chart::tests::a_data_label_number_format_is_a_chart_link_flag`、
 `write::style_tests::a_chart_can_draw_a_legend`。
 
 ### 33.11 坐标轴刻度：五个数加五个自动位

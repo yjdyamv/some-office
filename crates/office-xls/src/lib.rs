@@ -1825,7 +1825,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
         if r.kind == REC_BOF && r.data.len() >= 4 {
             let dt = u16::from_le_bytes([r.data[2], r.data[3]]);
             if dt == chart::BOF_DT_CHART {
-                charts.push(chart::parse(&recs, k));
+                charts.push(chart::parse_with_formats(&recs, k, &formats));
             }
         }
     }

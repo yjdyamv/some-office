@@ -99,6 +99,10 @@ pub struct Chart {
     pub categories: Option<CellRange>,
     /// Whether the chart draws a legend (a `Legend` record, `0x1015`).
     pub legend: bool,
+    /// The number format the data labels show (`0x1051` with the "has format"
+    /// flag and a custom `ifmt`). Excel records nothing for a *built-in*
+    /// format (`0.00` is ifmt 2), so this stays `None` for those.
+    pub label_format: Option<String>,
     /// Whether the series carry data labels (a `DataLabels` record, `0x100C`).
     pub data_labels: bool,
     /// The value axis' scale; `None` on charts without a value axis (pie,
@@ -236,6 +240,9 @@ impl Chart {
         if self.data_labels {
             s.push_str(" labels");
         }
+        if let Some(f) = &self.label_format {
+            s.push_str(&format!(" labels={f}"));
+        }
         if let Some(axis) = &self.value_axis {
             if !axis.is_auto() {
                 s.push_str(&format!(" axis={}", axis.describe()));
@@ -288,6 +295,15 @@ fn text(payload: &[u8]) -> Option<String> {
 /// carries a `Bar` record (it inherits the bar-like grouping): `Scatter` >
 /// `Line` > `Pie` > `Area` > `Bar`/`Column`.
 pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
+    parse_with_formats(recs, start, &std::collections::HashMap::new())
+}
+
+/// [`parse`], with the workbook's `FORMAT` table to resolve a label's `ifmt`.
+pub fn parse_with_formats(
+    recs: &[Record<'_>],
+    start: usize,
+    formats: &std::collections::HashMap<u16, String>,
+) -> Chart {
     let mut chart = Chart {
         offset: recs.get(start).map(|r| r.offset as u32).unwrap_or(0),
         ..Chart::default()
@@ -311,7 +327,16 @@ pub fn parse(recs: &[Record<'_>], start: usize) -> Chart {
             REC_CHART_LINK => {
                 // The 8-byte form carries flags only — "categories are 1, 2, 3…" —
                 // so a range needs the longer record that ends with a `Ref8U`.
+                // One 8-byte form does carry data: byte 2 says "the labels
+                // have a number format" and bytes 4..6 are its `ifmt`.
                 if rec.data.len() <= 8 {
+                    if rec.data.len() == 8 && rec.data[0] == 0 && rec.data[2] == 1 {
+                        let ifmt = u16::from_le_bytes([rec.data[4], rec.data[5]]);
+                        chart.label_format = formats
+                            .get(&ifmt)
+                            .cloned()
+                            .or_else(|| crate::numfmt::builtin(ifmt).map(str::to_string));
+                    }
                     continue;
                 }
                 if let Some(id @ (1 | 2)) = rec.data.first().copied() {
@@ -414,6 +439,32 @@ mod tests {
         assert!(scale.is_auto());
         assert_eq!(scale.describe(), "auto");
         assert_eq!(AxisScale::parse(&body[..41]), None);
+    }
+
+    #[test]
+    fn a_data_label_number_format_is_a_chart_link_flag() {
+        // Measured on two donors that differ only in the label's number
+        // format: the custom one adds byte 2 = 1 and its `ifmt` (0xB0, the
+        // `FORMAT` record the same file carries) at bytes 4..6.
+        let plain: &[u8] = &[0, 1, 0, 0, 0, 0, 0, 0];
+        let custom: &[u8] = &[0, 1, 1, 0, 0xB0, 0, 0, 0];
+        let recs = |link: &'static [u8]| {
+            vec![
+                Record { offset: 0, kind: REC_DATA_LABELS, data: &[] },
+                Record { offset: 0, kind: REC_CHART_LINK, data: link },
+                Record { offset: 0, kind: REC_EOF, data: &[] },
+            ]
+        };
+
+        let bare = recs(plain);
+        assert_eq!(parse(&bare, 0).label_format, None);
+
+        let mut formats = std::collections::HashMap::new();
+        formats.insert(0xB0u16, "0.0%".to_string());
+        let formatted = recs(custom);
+        let chart = parse_with_formats(&formatted, 0, &formats);
+        assert_eq!(chart.label_format.as_deref(), Some("0.0%"));
+        assert_eq!(chart.summary(), "other labels labels=0.0%");
     }
 
     #[test]
