@@ -634,6 +634,11 @@ pub struct XfSpec<'a> {
     pub fill: Fill,
     /// `false` lets the cell be edited while the sheet is protected.
     pub locked: bool,
+    /// The raw text-rotation byte (`trot`, `docs/xls.md` §19.1): 0 horizontal,
+    /// 1..=90 counter-clockwise degrees, 91..=180 clockwise (180 - value), 255
+    /// stacked vertically. Build it with [`XfSpec::rotation`] or
+    /// [`XfSpec::stacked`].
+    pub rotation: u8,
 }
 
 impl<'a> Default for XfSpec<'a> {
@@ -650,6 +655,7 @@ impl<'a> Default for XfSpec<'a> {
             indent: 0,
             fill: Fill::default(),
             locked: true,
+            rotation: 0,
         }
     }
 }
@@ -712,6 +718,25 @@ impl<'a> XfSpec<'a> {
         self.fill = fill;
         self
     }
+
+    /// Turn the text: `degrees` in -90..=90, counter-clockwise when positive.
+    ///
+    /// Excel stores the angle in one byte, `0` for horizontal, `1..=90` for the
+    /// counter-clockwise half and `91..=180` for the clockwise one — so -45 is
+    /// stored as 135 and -90 as 180 (`docs/xls.md` §19.4).
+    pub fn rotation(mut self, degrees: i16) -> Self {
+        self.rotation = match degrees.clamp(-90, 90) {
+            d if d >= 0 => d as u8,
+            d => (90 - d) as u8,
+        };
+        self
+    }
+
+    /// Stack the characters on top of each other instead of turning the text.
+    pub fn stacked(mut self) -> Self {
+        self.rotation = 255;
+        self
+    }
 }
 
 /// The 16 bytes of a cell `XF` that follow `ifnt`/`ifmt` (`docs/xls.md` §19):
@@ -733,6 +758,7 @@ fn xf_tail(xf: &XfSpec, palette: &[(u8, u8, u8)]) -> [u8; 16] {
         tail[0..2].copy_from_slice(&flags.to_le_bytes());
     }
     tail[2] = xf.align.code() | (xf.wrap as u8) << 3 | xf.valign.code() << 4;
+    tail[3] = xf.rotation;
     tail[4] = xf.indent & 0x0F;
     let dg = u16::from(xf.border.left.style.code())
         | u16::from(xf.border.right.style.code()) << 4
@@ -4127,6 +4153,32 @@ here");
         assert_eq!(xf.border.diagonal.style, BorderStyle::Thin);
         assert!(xf.border.diagonal_down);
         assert!(!xf.border.diagonal_up);
+    }
+
+    #[test]
+    fn rotation_round_trips_through_the_trot_byte() {
+        let xfs = [
+            XfSpec::plain().rotation(45),
+            XfSpec::plain().rotation(-45),
+            XfSpec::plain().rotation(90),
+            XfSpec::plain().rotation(-90),
+            XfSpec::plain().rotation(0),
+            XfSpec::plain().stacked(),
+        ];
+        let cells: Vec<Cell> = (0..xfs.len() as u16)
+            .map(|i| Cell { row: i, col: 0, xf: i, value: CellValue::Text("x".into()) })
+            .collect();
+        let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let seen: Vec<u8> = wb
+            .sheets[0]
+            .cells
+            .iter()
+            .map(|c| wb.xfs[c.xf as usize].rotation)
+            .collect();
+        // Counter-clockwise is the stored value, clockwise is `180 - degrees`
+        // and stacked text is 255, exactly what Excel writes (§19.4).
+        assert_eq!(seen, [45, 135, 90, 180, 0, 255], "{seen:?}");
     }
 
     #[test]

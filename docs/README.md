@@ -172,7 +172,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 多工作表 | ✅ 读：`Workbook::sheets`（含 `Sheet::hidden`）；写：`write_workbook(&[SheetData])`，各表共享 SST/XF、各自持有列宽行高与冻结，`SheetData::hidden()` 隐藏标签页，真 Excel 读回验证（xls.md §17、§17.1） |
 | .xls 表格外观 | ✅ 读：合并单元格 / 列宽 / 行高 / 冻结窗格（`Sheet::furniture`）；写：`write_with_layout` 生成 `MERGEDCELLS`/`COLINFO`/`ROW`/`PANE`，真 Excel 读回验证（xls.md §16） |
 | .xls 字体 | ✅ 读：`Workbook::fonts` / `palette` / `font(xf)`；写：`XfSpec` 绑数字格式与字体，真 Excel 读回验证（xls.md §18） |
-| .xls 边框与对齐 | ✅ 读：`Xf` 的 `align`/`valign`/`wrap`/`indent`/`border`；写：`BoxBorder` + `BorderStyle`，真 Excel 读回验证（xls.md §19） |
+| .xls 边框与对齐 | ✅ 读：`Xf` 的 `align`/`valign`/`wrap`/`indent`/`border`/`rotation`（`trot`）；写：`BoxBorder` + `BorderStyle` + `XfSpec::rotation`/`stacked`，真 Excel 读回验证（xls.md §19） |
 | .xls 单元格填充 | ✅ 读：`Xf::fill`（`Pattern` + 前景/背景色，含内建 56 色调色板）；写：`Fill::solid` / 图案填充，真 Excel 读回验证（xls.md §20） |
 | 目录 | ✅ .doc：`table_of_contents(&[&str])` 生成跨段落的 `TOC` 域（`\o "1-3" \h`），Word 打开后 `Fields.Update()` 即按大纲级别填入条目与页码；`table_of_contents_with(&[TocEntry])` 直接写好缓存条目（每条 `HYPERLINK \l` + 嵌套 `PAGEREF`，右对齐点线制表位），真 Word 打开即显示（doc.md §14.30） |
 | 书签 | ✅ `.doc` 读：`Doc::bookmarks`（`Bookmark { name, start, end }`，`SttbfBkmk`/`PlcfBkf`/`PlcfBkl` 三个 FIB 对）；写：`Documents::bookmarks(&[BookmarkSpec])`，位置用「段落下标 + 段内字符下标」，不往正文加字符，真 Word 读回验证；文档内跳转用 `hyperlink_to(bookmark, text)`（doc.md §14.18、§14.18.1） |

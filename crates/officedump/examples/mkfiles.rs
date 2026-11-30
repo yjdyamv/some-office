@@ -1389,6 +1389,9 @@ line two").author("amy"),
         Cell { row: 8, col: 0, xf: 4, value: CellValue::Text("indented".into()) },
         Cell { row: 10, col: 0, xf: 5, value: CellValue::Text("red edge".into()) },
         Cell { row: 0, col: 2, xf: 6, value: CellValue::Text("diagonal".into()) },
+        Cell { row: 12, col: 0, xf: 7, value: CellValue::Text("turned 45".into()) },
+        Cell { row: 14, col: 0, xf: 8, value: CellValue::Text("turned -45".into()) },
+        Cell { row: 16, col: 0, xf: 9, value: CellValue::Text("stacked".into()) },
     ];
     let xfs = [
         XfSpec::plain().border(BoxBorder::thin_box()),
@@ -1405,6 +1408,9 @@ line two").author("amy"),
             diagonal_down: true,
             ..BoxBorder::default()
         }),
+        XfSpec::plain().rotation(45),
+        XfSpec::plain().rotation(-45),
+        XfSpec::plain().stacked(),
     ];
     let xls = office_xls::write::write_workbook(&[office_xls::write::SheetData::new(
         "Borders", &cells,

@@ -976,12 +976,15 @@ let xfs = [
     XfSpec::plain().border(red).align(Align::Centre).valign(VAlign::Centre).wrap(true),
     XfSpec::plain().border(underline).indent(2),
     XfSpec::plain().border(diagonal),
+    XfSpec::plain().rotation(45),   // 逆时针 45°，`trot` = 0x2D
+    XfSpec::plain().rotation(-45),  // 顺时针 45°，`trot` = 0x87
+    XfSpec::plain().stacked(),      // 竖排，`trot` = 0xFF
 ];
 let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
 ```
 
-读侧：`Workbook::xfs[xf]` 现在带 `align`、`valign`、`wrap`、`indent`、`border`
-（`BoxBorder`，每条边是 `Border { style, colour }`，`colour: None` 表示自动）。
+读侧：`Workbook::xfs[xf]` 现在带 `align`、`valign`、`wrap`、`indent`、`rotation`、
+`border`（`BoxBorder`，每条边是 `Border { style, colour }`，`colour: None` 表示自动）。
 `Align`/`VAlign`/`BorderStyle` 都实现了 `code()`/`from_code()`，未认识的码会退回
 「常规/底端对齐/细线」，不会让边框凭空消失。
 
@@ -990,13 +993,16 @@ let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
 
 ```
 app path: C:\Program Files\Microsoft Office\Root\Office16
-  A1 boxed       h=1 v=-4107 wrap=False indent=0 [7=style1/weight2 10=… 8=… 9=…]
-  A3 thick       h=1 v=-4107 wrap=False indent=0 [7=style1/weight4 10=… 8=… 9=…]
-  A5 underline   h=1 v=-4107 wrap=False indent=0 [9=style-4119/weight4]
-  A7 centred and wrapped text h=-4108 v=-4108 wrap=True indent=0 []
-  A9 indented    h=1 v=-4107 wrap=False indent=2 []
-  A11 red edge   h=1 v=-4107 wrap=False indent=0 [7..9 colour16711680]
-  C1 diagonal    h=1 v=-4107 wrap=False indent=0 [5=style1/weight2]
+  A1 boxed       h=1 v=-4107 wrap=False indent=0 orientation=-4128 [7=style1/weight2 10=… 8=… 9=…]
+  A3 thick       h=1 v=-4107 wrap=False indent=0 orientation=-4128 [7=style1/weight4 10=… 8=… 9=…]
+  A5 underline   h=1 v=-4107 wrap=False indent=0 orientation=-4128 [9=style-4119/weight4]
+  A7 centred and wrapped text h=-4108 v=-4108 wrap=True indent=0 orientation=-4128 []
+  A9 indented    h=1 v=-4107 wrap=False indent=2 orientation=-4128 []
+  A11 red edge   h=1 v=-4107 wrap=False indent=0 orientation=-4128 [7..9 colour16711680]
+  C1 diagonal    h=1 v=-4107 wrap=False indent=0 orientation=-4128 [5=style1/weight2]
+  A13 turned 45  h=1 v=-4107 wrap=False indent=0 orientation=45 []
+  A15 turned -45 h=1 v=-4107 wrap=False indent=0 orientation=-45 []
+  A17 stacked    h=1 v=-4107 wrap=False indent=0 orientation=-4166 []
 ```
 
 **相邻单元格共用一条边**：A1 的下边框就是 A2 的上边框，Excel 读 `Borders.Item(8)`
@@ -1020,7 +1026,33 @@ A9 = 自动换行 + 缩进 3，A11 = 旋转 45°）里，只有这几条单元�
 
 于是「字节 6 = `alc | fWrap<<3 | alcV<<4`」这一条被四个水平值、三个垂直值和一个
 换行位同时钉住。注意 Excel 的默认垂直对齐是**底端**（`0x20`），写侧 `VAlign::default()`
-也是 `Bottom`，两边一致；`trot` 我们只读不写（`XfSpec` 没有旋转字段）。
+也是 `Bottom`，两边一致。
+
+#### 旋转（`trot`）
+
+字节 7 存的是**原始角度字节**，不是有符号度数：`0` 水平、`1..=90` 逆时针、
+`91..=180` 顺时针（真实角度 = `180 - trot`）、`255` 竖排。Excel 的
+`Range.Orientation` 是另一套常量，两边对照如下（`samples/ms/cells-orient.xls`
+由 Excel 2016 自己写，`tools/tmp_o2.ps1` 回读）：
+
+| 想要 | `trot` | 真实角度 | Excel `Orientation` |
+|---|---|---|---|
+| 水平 | 0 | 0° | -4128 |
+| 逆时针 45° | 0x2D | 45° | 45 |
+| 顺时针 45° | 0x87 | -45° | -45 |
+| 逆时针 90°（自下而上） | 0x5A | 90° | -4171 |
+| 顺时针 90°（自上而下） | 0xB4 | -90° | -4170 |
+| 竖排 | 0xFF | — | -4166 |
+
+所以 `trot` 与「真实角度」的唯一非线性处是顺时针那半边：字节里存的是
+`180 - |角度|`，不是补码。`XfSpec::rotation(degrees)`（`-90..=90`，正数逆时针）
+按这条映射生成字节，`XfSpec::stacked()` 写 255；读侧 `Xf.rotation` 是原始字节。
+
+#### 旋转的实测
+
+`samples/written-borders.xls` 的 A13/A15/A17 是 45°/-45°/竖排，Excel 2016 读回
+`orientation=45 / -45 / -4166`（`tools/check_borders.ps1` 会打印 `orientation=`），
+`crates/officedump/examples/xfdump.rs` 也把 `trot=` 打出来了，两个样本的字节值与上表逐条对得上。
 
 ## 20. 单元格填充（`fls` / `icvFore` / `icvBack`）
 
@@ -2450,7 +2482,8 @@ tools/dl-plain.xls: line "LABELS" series=["Sales"] data=B2:B7 legend labels
 
 **只有自定义格式才写得出来**：把格式改成内建的 `0.00`（ifmt 2）后 Excel 一条记录
 也不加（标签直接沿用系列的数字格式），所以 `label_format` 仍是 `None` —— 别把
-`None` 当成「标签没有格式」。写侧不支持设置标签格式。
+`None` 当成「标签没有格式」。写侧同理只接受自定义格式串
+（`ChartSpec::label_format`），因为内建格式在文件里根本没地方落脚。
 
 #### 写侧：标签块也在模板里，格式是另一条 `FORMAT`
 

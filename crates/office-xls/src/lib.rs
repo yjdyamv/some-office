@@ -250,6 +250,10 @@ pub struct Xf {
     pub border: BoxBorder,
     /// Background pattern and colours (`fls` / `icvFore` / `icvBack`).
     pub fill: Fill,
+    /// The raw text-rotation byte (`trot`): 0 is horizontal, 1..=90 is
+    /// counter-clockwise degrees, 91..=180 means clockwise `180 - trot` and
+    /// 255 stacks the characters vertically (`docs/xls.md` §19.1).
+    pub rotation: u8,
 }
 
 /// The eight colours every BIFF palette starts with, indices 0..=7.
@@ -1585,6 +1589,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                     xf.wrap = d[6] & 0x08 != 0;
                     xf.valign = VAlign::from_code(d[6] >> 4);
                     xf.indent = d[8] & 0x0F;
+                    xf.rotation = d[7];
                     xf.border = BoxBorder {
                         left: Border { style: BorderStyle::from_code((dg & 0xF) as u8), colour: None },
                         right: Border {
@@ -3887,6 +3892,21 @@ line two");
             assert!(valigns.contains(&want), "{want:?} missing from {valigns:?}");
         }
         assert!(wb.xfs.iter().any(|xf| xf.wrap && xf.indent == 3));
+    }
+
+    #[test]
+    fn reads_rotation_from_the_sample() {
+        // `samples/ms/cells-orient.xls` was written by Excel 2016: one cell each
+        // turned 45° / -45° / 90° / -90°, plus one with vertical text. Excel
+        // stores the angle in `trot` as 45 / 135 / 90 / 180, and 255 for
+        // stacked text (`docs/xls.md` §19.4).
+        let Some(wb) = sample_file("ms/cells-orient.xls") else { return };
+        let rotations: Vec<u8> = wb.xfs.iter().map(|xf| xf.rotation).collect();
+        for want in [45u8, 135, 90, 180, 255] {
+            assert!(rotations.contains(&want), "trot {want} missing from {rotations:?}");
+        }
+        // Every other XF stays at the default, horizontal text.
+        assert!(rotations.iter().filter(|r| **r == 0).count() > 30, "{rotations:?}");
     }
 
     #[test]
