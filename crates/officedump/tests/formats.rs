@@ -415,6 +415,36 @@ fn doc_tables_are_read_from_the_cell_marks() {
 }
 
 #[test]
+fn doc_nested_tables_are_paragraphs_one_depth_deeper() {
+    let p = sample("ms/table-nested.doc");
+    if !p.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&p).unwrap();
+    let doc = office_doc::parse(&bytes).unwrap();
+    // Word writes no container for a nested table: the inner rows are ordinary
+    // paragraphs with `sprmPItap` = 2, which is what the reader splits on.
+    let depths: Vec<Option<u16>> = doc
+        .paragraphs_rich()
+        .iter()
+        .filter(|p| p.props.in_table == Some(true))
+        .map(|p| p.props.itap)
+        .collect();
+    assert_eq!(depths.iter().filter(|d| **d == Some(2)).count(), 6);
+    let tables = doc.tables();
+    assert_eq!(tables.len(), 1, "one table at the top level");
+    let cell = &tables[0].rows[1].cells[0];
+    assert_eq!(cell.tables.len(), 1, "the cell holds one nested table");
+    assert_eq!(
+        cell.tables[0].text_rows(),
+        vec![
+            vec!["in-11".to_string(), "in-12".to_string()],
+            vec!["in-21".to_string(), "in-22".to_string()],
+        ]
+    );
+}
+
+#[test]
 fn ppt_speaker_notes_come_from_the_notes_persist_objects() {
     let p = sample("notes.ppt");
     if !p.exists() {

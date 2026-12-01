@@ -1939,39 +1939,96 @@ impl Doc {
                 i += 1;
                 continue;
             }
-            let mut table = fmt::Table { columns: Vec::new(), rows: Vec::new() };
-            while i < paragraphs.len() && paragraphs[i].props.in_table == Some(true) {
-                let mut row =
-                    fmt::TableRow { height: None, cell_merge: Vec::new(), cells: Vec::new() };
-                let mut cell: Vec<fmt::Paragraph> = Vec::new();
-                while i < paragraphs.len() && paragraphs[i].props.in_table == Some(true) {
-                    let paragraph = &paragraphs[i];
-                    let ends_cell = marks.get(i) == Some(&CELL_MARK);
-                    if paragraph.props.ttp == Some(true) {
-                        // The row terminator: it holds the table definition and
-                        // is not a cell of its own.
-                        if table.columns.is_empty() && !paragraph.props.col_widths.is_empty() {
-                            table.columns = paragraph.props.col_widths.clone();
-                        }
-                        row.height = paragraph.props.row_height;
-                        row.cell_merge = paragraph.props.cell_merge.clone();
-                        i += 1;
-                        break;
-                    }
-                    cell.push(paragraph.clone());
-                    i += 1;
-                    if ends_cell {
-                        row.cells.push(fmt::TableCell { paragraphs: std::mem::take(&mut cell) });
-                    }
-                }
-                if !cell.is_empty() {
-                    row.cells.push(fmt::TableCell { paragraphs: cell });
-                }
-                table.rows.push(row);
-            }
+            let (table, next) = self.table_at(&paragraphs, &marks, i, 1);
             tables.push(table);
+            i = next.max(i + 1);
         }
         tables
+    }
+
+    /// One table whose paragraphs sit at `sprmPItap` = `depth`, starting at
+    /// paragraph `i`. Returns it with the index just past its last row.
+    ///
+    /// A nested table is not a container record: it is a run of ordinary cell
+    /// paragraphs with a **deeper** `sprmPItap` inside the outer cell, so the
+    /// depth is what separates the two. Word numbers the outer table 1 and
+    /// every table inside it one higher.
+    fn table_at(
+        &self,
+        paragraphs: &[fmt::Paragraph],
+        marks: &[char],
+        mut i: usize,
+        depth: u16,
+    ) -> (fmt::Table, usize) {
+        let mut table = fmt::Table { columns: Vec::new(), rows: Vec::new() };
+        let deep_enough = |p: &fmt::Paragraph| {
+            p.props.in_table == Some(true) && p.props.itap.unwrap_or(1) >= depth
+        };
+        // A row runs until a row-end paragraph at *this* depth; paragraphs one
+        // level deeper belong to a nested table inside one of its cells.
+        while i < paragraphs.len() && deep_enough(&paragraphs[i]) {
+            let mut row = fmt::TableRow { height: None, cell_merge: Vec::new(), cells: Vec::new() };
+            let mut cell: Vec<fmt::Paragraph> = Vec::new();
+            let mut nested: Vec<fmt::Table> = Vec::new();
+            while i < paragraphs.len() && paragraphs[i].props.in_table == Some(true) {
+                let paragraph = &paragraphs[i];
+                let here = paragraph.props.itap.unwrap_or(1);
+                if here < depth {
+                    break;
+                }
+                if here > depth {
+                    // A nested table opens inside the cell we are filling.
+                    let (inner, next) = self.table_at(paragraphs, marks, i, here);
+                    nested.push(inner);
+                    i = next.max(i + 1);
+                    continue;
+                }
+                // Word writes the cell mark (`U+0007`) at the end of an outer
+                // table's cell, but a *nested* table's cells end with a plain
+                // paragraph mark (`\r`) — verified on `tools/nest.doc`, whose
+                // inner text is `in-11\rin-12\r\rin-21\rin-22\r\r`. So one
+                // paragraph is one cell there.
+                let ends_cell = if depth > 1 {
+                    true
+                } else {
+                    marks.get(i) == Some(&CELL_MARK)
+                };
+                // Word sets `sprmPFTtp` on the outer table's row ends but not
+                // on a nested table's: there the row ends where a paragraph
+                // carries a fresh `TDefTable`. Verified on a Word-written
+                // two-table document (`tools/nest.doc`): the inner row-end
+                // paragraphs have `sprmPItap` = 2 and `col_widths`, no
+                // `sprmPFTtp`.
+                let row_end = paragraph.props.ttp == Some(true)
+                    || (depth > 1
+                        && !paragraph.props.col_widths.is_empty()
+                        && paragraph.text.trim_end_matches(['\r', '\u{7}']).is_empty());
+                if row_end {
+                    // The row terminator: it holds the table definition and
+                    // is not a cell of its own.
+                    if table.columns.is_empty() && !paragraph.props.col_widths.is_empty() {
+                        table.columns = paragraph.props.col_widths.clone();
+                    }
+                    row.height = paragraph.props.row_height;
+                    row.cell_merge = paragraph.props.cell_merge.clone();
+                    i += 1;
+                    break;
+                }
+                cell.push(paragraph.clone());
+                i += 1;
+                if ends_cell {
+                    row.cells.push(fmt::TableCell {
+                        paragraphs: std::mem::take(&mut cell),
+                        tables: std::mem::take(&mut nested),
+                    });
+                }
+            }
+            if !cell.is_empty() || !nested.is_empty() {
+                row.cells.push(fmt::TableCell { paragraphs: cell, tables: nested });
+            }
+            table.rows.push(row);
+        }
+        (table, i)
     }
 
     /// The character that ends each paragraph `paragraphs_rich` emits, in the
@@ -2435,6 +2492,35 @@ mod tests {
         assert_eq!(ends[1].props.cell_merge.len(), 3);
         assert_eq!(ends[1].props.cell_merge[0] & 0x60, 0x60, "top of A2:A3");
         assert_eq!(ends[2].props.cell_merge[0] & 0x60, 0x20, "the cell under it");
+    }
+
+    #[test]
+    fn reads_a_nested_table_from_the_sample() {
+        // `samples/ms/table-nested.doc` is a Word-written 2x2 table whose cell
+        // (2,1) holds another 2x2 table. Word writes no container for it: the
+        // inner rows are ordinary paragraphs with `sprmPItap` = 2 plus
+        // `sprmPFInnerTableCell`/`sprmPFInnerTtp`, and their cells end with a
+        // plain paragraph mark instead of the cell mark.
+        let doc = open("../../samples/ms/table-nested.doc").expect("open");
+        let tables = doc.tables();
+        assert_eq!(tables.len(), 1, "the inner table is not a second top-level one");
+        let outer = &tables[0];
+        assert_eq!(outer.rows.len(), 2);
+        assert_eq!(outer.text_rows()[0], vec!["outer-11".to_string(), "outer-12".to_string()]);
+        assert_eq!(outer.rows[1].cells[1].text(), "outer-22");
+        let inner = &outer.rows[1].cells[0].tables;
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].rows.len(), 2);
+        assert_eq!(
+            inner[0].text_rows(),
+            vec![
+                vec!["in-11".to_string(), "in-12".to_string()],
+                vec!["in-21".to_string(), "in-22".to_string()],
+            ]
+        );
+        // The cell around it keeps no text of its own.
+        assert_eq!(outer.rows[1].cells[0].paragraphs.len(), 1);
+        assert_eq!(outer.rows[1].cells[0].text(), "");
     }
 
     #[test]

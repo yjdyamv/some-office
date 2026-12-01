@@ -854,3 +854,46 @@ slide 1 notesShapes=1
 
 复现：`tools/check_notes_page.ps1 <相对路径>` 打印每页每个形状的 `type/ph/位置/文字`；
 `tools/check_notes.ps1 <相对路径>` 只读第二个形状的文字与字号。
+
+## 12.3 嵌套表格：Word 不认我们写的，是因为行定义不在 `PAPX` 里
+
+`tools/nest.doc`（Word 2016 造：`Tables.Add($doc.Content,2,2)`，填好外层四格，
+再 `Tables.Add($outer.Cell(2,1).Range,2,2)` 填内层四格）是这一节的样本，
+已收进 `samples/ms/table-nested.doc`。
+
+**读侧一次就对**：Word 的嵌套表格没有任何容器记录，只是内层段落多带一条
+`sprmPItap = 2`（`0x6649`，4 字节）。补上这条 sprm 之后，另外两条规矩是读出来的：
+
+| 规矩 | 证据 |
+|---|---|
+| 内层单元格用 `\r` 结尾，不用 `\x07` | `doc.text` = `outer-11\u{7}outer-12\u{7}\u{7}in-11\rin-12\r\rin-21\rin-22\r\r\u{7}outer-22…` |
+| 内层行尾不带 `sprmPFTtp`，改带 `sprmPFInnerTtp`（`0x244C`） | 内层行尾 PAPX = `16 24 01 | 49 66 02 00 00 00 | 4b 24 01 | 4c 24 01 | 96 02 6c 00 | d6 08 …` |
+
+顺带修掉一个只在「有样式 id 的段落」上发作的读侧 bug：`ParaProps::merge` 里没有
+`itap`，于是 `paragraphs_rich` 先用样式打底、再合并直接格式时把它丢了，读出来全是
+`None`。这个 bug 的隐蔽之处在于 `doc.para_runs` 里是对的，只有 `paragraphs_rich()`
+之后才错——两处都对过才发现。
+
+**写侧试了三次，都拍平**：
+
+| 写出去的东西 | Word 2016 读回 |
+|---|---|
+| 只把内层段落标 `itap = 2`（单元格仍用 `\x07`） | `Tables.Count = 1`，`Rows.Count = 4`（内外两层的行排在一起） |
+| 再加 `\x244B`/`\x244C`，内层单元格改 `\r` | `Tables.Count = 1`，`Rows.Count = 2`，内层文字并进外层单元格（`in-11in-12in-21in-22`） |
+| 同上，并让内层表格窄于外层单元格 | 同上，宽度不是原因 |
+
+逐条比对 `PAPX` 之后，差别只剩内层行尾的 `TDefTable`：
+
+```text
+Word:  d6 08 | 00 02 00 00 | b0 07 | 61 0f | 17        ← 声明 512 字节，只发 9
+ours:  d6 08 | 00 02 00 00 | a0 05 | 40 0b | 00 06 | … ← 完整 70 字节
+```
+
+紧跟 Word 那条短记录的是一个 4 字节的 `0x646B`，三行依次 `3c 00 00 00`、
+`74 00 00 00`、`ac 00 00 00`（每条差 56）。我们的行尾没有这条。所以内层行的定义
+很可能被挪到了别处、`0x646B` 只是个指针——没有第二个样本可以抄指针该指向什么，
+写侧就停在这里（API 不提供 `Table::with_nested`），读侧照常。
+
+复现：`cargo run -q --bin officedump -- tables samples/ms/table-nested.doc`；
+真 Word 核对用 `tools/check_nested.ps1 <相对路径>`（打印 `Tables.Count`、外层行列数、
+每个单元格的 `Tables.Count` 与内层行列数）。

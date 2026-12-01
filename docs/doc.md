@@ -3046,3 +3046,70 @@ app path: C:\Program Files\Microsoft Office\Root\Office16
 字符级边框这个功能没有对应的 CHPX 记录可写，我们也不做。
 
 单测：`write::tests::character_shading_round_trips`。
+
+### 14.32 嵌套表格（读：有；写：Word 不认）
+
+表格里放表格，Word 不用任何容器记录：它只是把内层表格的段落写成**同样的
+单元格段落，只是 `sprmPItap`（`0x6649`）大一级**。外层是 1，里面那层是 2。
+
+读侧按深度递归切（`Doc::tables` → `fn table_at`，`TableCell::tables` 存内层表），
+两条 Word 自己也不写在文档里的规矩是实测出来的（`samples/ms/table-nested.doc`，
+Word 2016 造：外层 2×2，单元格 (2,1) 里再放一个 2×2）：
+
+| 现象 | 外层表格 | 嵌套表格 |
+|---|---|---|
+| 单元格怎么结尾 | 单元格标记 `U+0007` | **普通段落标记 `\r`** |
+| 行尾段落带什么 | `sprmPFTtp`（`0x2417`）+ `TDefTable` | 只有 `TDefTable`，另加 `sprmPFInnerTtp`（`0x244C`） |
+| 普通单元格段落带什么 | — | `sprmPFInnerTableCell`（`0x244B`） |
+
+```text
+samples/ms/table-nested.doc 的段落深度（`officedump paragraphs` 看不出，用 itap）：
+  outer-11   itap=1
+  outer-12   itap=1
+  (行尾)     itap=1  ttp=true   widths=[0,4153,8306]
+  in-11      itap=2  inner_cell=true
+  in-12      itap=2  inner_cell=true
+  (行尾)     itap=2  inner_ttp=true  widths=[0,1968,3937]
+  in-21      itap=2  inner_cell=true
+  in-22      itap=2  inner_cell=true
+  (行尾)     itap=2  inner_ttp=true  widths=[0,1968,3937]
+  (空)       itap=1   ← 外层单元格 (2,1) 自己的单元格标记
+  outer-22   itap=1
+  (行尾)     itap=1  ttp=true   widths=[0,4153,8306]
+```
+
+```rust
+let tables = doc.tables();                 // 只有一张顶层表
+let cell = &tables[0].rows[1].cells[0];    // 第 2 行第 1 格
+assert_eq!(cell.text(), "");
+assert_eq!(cell.tables[0].text_rows(), vec![
+    vec!["in-11".to_string(), "in-12".to_string()],
+    vec!["in-21".to_string(), "in-22".to_string()],
+]);
+```
+
+`officedump tables samples/ms/table-nested.doc`：
+
+```text
+table 1: 2 columns, 2 rows, widths [4153, 4153] twips
+  row 1: "outer-11" | "outer-12"
+  row 2: "" | "outer-22"
+    cell 2.1 inside: 2 columns, 2 rows
+    row 1: "in-11" | "in-12"
+    row 2: "in-21" | "in-22"
+```
+
+**写侧还不做**，原因是试过之后才明白的：只写深度不够。把 `sprmPItap` = 2、
+`0x244B`、`0x244C` 和 `
+` 结尾全都照抄之后，Word 打开我们写的文件仍然是
+「一张表」——`Tables.Count = 1`，内层两行的文字并进了外层单元格（只写深度、不写
+`0x244B`/`0x244C` 时是另一种拍平：`Tables.Count` 还是 1，但行数变成 4，内外两层的行
+排在一起）。差别落在**内层行尾的 `TDefTable`** 上：Word 自己写的那条
+声明 512 字节（`cb = 0x0200`）却只发 9 字节，紧跟一条 4 字节的 `0x646B`（三行分别是
+`0x3c`/`0x74`/`0xac`，每条差 56），而我们的行尾是一条完整的 70 字节 `TDefTable`。
+也就是说内层行的定义很可能不全在 `PAPX` 里，`0x646B` 是个指针；它指向哪里、要不要
+另外造一段数据，没有可抄的样本。所以 API 不提供 `Table::with_nested`：写出去只会
+得到一张被拍平的表格，不如不给。
+
+单测：`lib::tests::reads_a_nested_table_from_the_sample`、
+`crates/officedump/tests/formats.rs::doc_nested_tables_are_paragraphs_one_depth_deeper`。

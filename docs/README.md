@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 368 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 370 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -154,7 +154,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 段落格式 | ✅ .doc PAPX：对齐/缩进/间距/行距（单倍/倍数/固定值）/制表位/底纹/边框/列表级别/分页控制（与下段同页、段中不分页、段前分页）（doc.md §14.20、§14.22、§14.23、§14.29） |
 | 样式表 | ✅ .doc STSH：`istd` → 样式名（`正文`/`Normal`/`Table Grid`…），微软与 WPS 文件都通过；写入器写 13 条内建槽（`StdfBase` 高 4 位按 Word 逐条取值，否则 Word 整条丢掉内建样式）+ 用户样式（段落/字符），真 Word 认名字与大纲级别（doc.md §14.19、§14.19.5） |
 | 样式级格式 | ✅ .doc `STD.grupe` 的 `UPX` sprm（`正文` 的对齐/字号、`Balloon Text` 的 8pt），与直接格式正确分层 |
-| 表格 | ✅ .doc 读：`Doc::tables()` 按单元格标记（`U+0007`）切格、按 `sprmPFTtp` 收行，每格保留段落与字符格式，含列宽（`TDefTable`）、行高（`sprmTDyaRowHeight` 的符号即 HeightRule）与 `TCGRF` 合并位，`officedump tables`；写：`write::Table`（边框/底纹/纵向合并/横向合并/行高），`html` 输出 `<table>`/`<colgroup>`（doc.md §14.25、§14.26.4、§14.26.5） |
+| 表格 | ✅ .doc 读：`Doc::tables()` 按单元格标记（`U+0007`）切格、按 `sprmPFTtp` 收行，每格保留段落与字符格式，含列宽（`TDefTable`）、行高（`sprmTDyaRowHeight` 的符号即 HeightRule）与 `TCGRF` 合并位，`officedump tables`；写：`write::Table`（边框/底纹/纵向合并/横向合并/行高），`html` 输出 `<table>`/`<colgroup>`（doc.md §14.25、§14.26.4、§14.26.5）；嵌套表格能读（`TableCell::tables`，按 `sprmPItap` 递归），写侧不支持（§14.32） |
 | 文本故事 | ✅ .doc：主文档 / 脚注 / 页眉页脚 / 批注 / 尾注 / 文本框 |
 | 页眉页脚 | ✅ .doc 读：`Doc::header_footer` / `first_page_header_footer` / `even_page_header_footer`（`PlcfHdd` 槽位）；写：`Documents::first_page` / `even_pages`（`sprmSFTitlePage` + `DOP.fFacingPages`），Word 已验证（doc.md §14.7、§14.11） |
 | 多节文档 | ✅ .doc 读：`Doc::sections`（每节 `PageSetup`）；写：`write_document_sections(&[SectionSpec])`，每节独立纸张与方向，真 Word 读回验证（doc.md §14.13） |
@@ -217,7 +217,7 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 |---|---|
 | `.ppt` 写入器内嵌了一份 55 KB 模板 | 只借 `Document` 骨架、主母版、一个版式和一个备注母版（`crates/office-ppt/templates/minimal.bin`，微软空白稿的 `PowerPoint Document` 流，由 `examples/trimtemplate.rs` 裁到四个对象）；形状树自己生成，见 ppt.md §9.24/§9.25 |
 | 写入器的 globals 内嵌了一份真 Excel 的模板 | `crates/office-xls/templates/globals.bin`（14698 字节）；我们手写的 globals 被 Excel 拒绝，且逐条替换测试证明每条记录单独都合规 —— 缺的是一条说不清的记录，所以照 `.ppt` 的办法内嵌模板。见 xls.md §15.2 |
-| 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证）；`.xls` 图表数据来自单元格区域或 `ChartSpec::inline` 直接给的数值数组（§33.14），多条系列各用各的数（`ChartSpec::inline_series`，§33.14「多条系列」），但**一条系列只能用一种**（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29）与强调/退出/动作路径（`with_title_effect` / `with_body_effect`，`EffectKind::{Emphasis, Exit, MotionPath}`，写在 `ProgTags` 0x1388 的时间节点树里，ppt.md §9.30）（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头：`SlideSpec::with_auto_shape`，ppt.md §9.28））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
+| 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证；嵌套表格只能读，写出去 Word 会把内层拍平，doc.md §14.32）；`.xls` 图表数据来自单元格区域或 `ChartSpec::inline` 直接给的数值数组（§33.14），多条系列各用各的数（`ChartSpec::inline_series`，§33.14「多条系列」），但**一条系列只能用一种**（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29）与强调/退出/动作路径（`with_title_effect` / `with_body_effect`，`EffectKind::{Emphasis, Exit, MotionPath}`，写在 `ProgTags` 0x1388 的时间节点树里，ppt.md §9.30）（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头：`SlideSpec::with_auto_shape`，ppt.md §9.28））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
 | XOR 只测了合成流 | ~~已关闭~~：`samples/ms/xor.xls` 是微软 Excel 95 带修改密码保存的真文件（4 字节 `FILEPASS`），往返测试仍保留作无文件回归 |
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |
 | 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9）或自带的数值/类别数组（`Chart.inline_values`/`Chart.inline_categories`，§33.14），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`）和图例位置（`Chart.legend_pos`，`LegendPos`，由图例框落在图区框的哪一边推出，§33.10）；写侧图例位置固定为模板自带的那一个（柱形/折线/条形在右、饼图/圆环在角落），真正的开关 `0x089D` 那族记录只能在 Excel 的 globals 下生效（evidence.md §10.4.1）；标签的数字格式只读自定义的那一种（`Chart.label_format`，内建格式 Excel 不记录，§33.10）；写侧能画图例（`ChartSpec::legend`）、能印数据标签并给标签设数字格式（`ChartSpec::labels` / `label_format`，§33.10） |

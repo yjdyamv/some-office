@@ -2713,8 +2713,17 @@ fn para_grpprl(props: &ParaProps) -> Vec<u8> {
     }
     if let Some(v) = props.in_table {
         push_sprm(&mut out, 0x2416, &[v as u8]);
-        // Table depth. Word refuses a table whose paragraphs do not carry it.
-        push_sprm(&mut out, 0x6649, &1u32.to_le_bytes());
+        // Table depth. Word refuses a table whose paragraphs do not carry it;
+        // a table inside a cell is the same paragraphs one level deeper.
+        push_sprm(&mut out, 0x6649, &u32::from(props.itap.unwrap_or(1)).to_le_bytes());
+    }
+    // The two "inside another table" flags. Without them Word reads a nested
+    // table's rows as extra rows of the outer table, even with the depth set.
+    if let Some(v) = props.inner_cell {
+        push_sprm(&mut out, 0x244B, &[v as u8]);
+    }
+    if let Some(v) = props.inner_ttp {
+        push_sprm(&mut out, 0x244C, &[v as u8]);
     }
     if let Some(v) = props.ttp {
         push_sprm(&mut out, 0x2417, &[v as u8]);
@@ -3020,6 +3029,16 @@ impl Table {
     }
 
     /// The paragraphs this table turns into: one per cell, one per row end.
+    ///
+    /// A table nested inside a cell is *not* supported on the write side: Word
+    /// stores one in the same paragraphs with `sprmPItap` = 2 plus
+    /// `sprmPFInnerTableCell`/`sprmPFInnerTtp`, and it also moves the inner
+    /// row's `TDefTable` out of the `PAPX` (`sprmTDefTable` claims 512 bytes and
+    /// ships nine, next to a 4-byte `0x646B` pointer). Writing the depth and the
+    /// two flags alone makes Word flatten the inner table into the outer one —
+    /// it reads `Tables.Count` = 1 and the inner rows as extra rows — so the
+    /// reader parses nested tables (`Doc::tables`) but the writer does not
+    /// produce them yet. See docs/doc.md §14.25.
     pub fn paragraphs(&self) -> Vec<Paragraph> {
         let mut out = Vec::new();
         let props = ParaProps { in_table: Some(true), ..ParaProps::default() };
@@ -3035,6 +3054,7 @@ impl Table {
             // The table's borders and its cell shading live on the row-end
             // paragraph, in the `TAP`, so every row end repeats them.
             let mut end = Paragraph::row_end(&centres);
+            end.props.itap = props.itap;
             end.props.table_borders = self.borders;
             end.props.cell_merge = self.merge_words(r, &columns);
             end.props.row_height = self.heights.get(r).copied().flatten();

@@ -433,8 +433,19 @@ pub struct ParaProps {
     pub dya_after: Option<u16>,
     /// `sprmPFInTable`: the paragraph sits inside a table cell.
     pub in_table: Option<bool>,
+    /// `sprmPItap` (`0x6649`): which table the paragraph sits in. Word numbers
+    /// the outermost table 1 and one more for every table inside it; `None`
+    /// means the paragraph carries no depth of its own.
+    pub itap: Option<u16>,
     /// `sprmPFTtp`: this paragraph mark ends a table **row**.
     pub ttp: Option<bool>,
+    /// `sprmPFInnerTableCell` (`0x244B`): a cell of a table that sits inside
+    /// another table's cell.
+    pub inner_cell: Option<bool>,
+    /// `sprmPFInnerTtp` (`0x244C`): a row end of such a nested table. Word
+    /// writes this *instead of* `sprmPFTtp`, which is why the outer flag alone
+    /// makes Word treat the inner rows as more rows of the outer table.
+    pub inner_ttp: Option<bool>,
     /// `sprmTDefTable` (`0xD608`): the row's cell boundaries in twips, one
     /// more entry than there are cells.
     pub col_widths: Vec<i16>,
@@ -491,7 +502,10 @@ impl ParaProps {
             dya_before,
             dya_after,
             in_table,
+            itap,
             ttp,
+            inner_cell,
+            inner_ttp,
             row_height,
             ilvl,
             ilfo,
@@ -813,6 +827,13 @@ pub fn apply_para_sprms(props: &mut ParaProps, grpprl: &[u8]) {
             0xC60D => props.tabs = read_tabs(v),
             0x2416 => props.in_table = bit(v),
             0x2417 => props.ttp = bit(v),
+            0x244B => props.inner_cell = bit(v),
+            0x244C => props.inner_ttp = bit(v),
+            0x6649 => {
+                if v.len() >= 4 {
+                    props.itap = Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as u16);
+                }
+            }
             0xD608 => {
                 let (centres, rgf) = tdef_cells(v);
                 props.col_widths = centres;
@@ -1119,6 +1140,10 @@ pub fn style_upx(body: &[u8]) -> Vec<&[u8]> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableCell {
     pub paragraphs: Vec<Paragraph>,
+    /// Tables that sit inside this cell, in the order they appear. Word has no
+    /// container for them: a nested table is just cell paragraphs with a
+    /// deeper `sprmPItap` (`ParaProps::itap`), which is what makes it nested.
+    pub tables: Vec<Table>,
 }
 
 impl TableCell {

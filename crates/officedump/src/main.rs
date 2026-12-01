@@ -804,9 +804,33 @@ fn tables(
                 Some(h) => println!("  row {} ({} twips): {}", r + 1, h, cells.join(" | ")),
                 None => println!("  row {}: {}", r + 1, cells.join(" | ")),
             }
+            for (c, cell) in row.cells.iter().enumerate() {
+                for inner in &cell.tables {
+                    print_nested(inner, &format!("    cell {}.{} inside", r + 1, c + 1));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Print a table that sits inside a cell, one nesting level per indent.
+fn print_nested(table: &office_doc::fmt::Table, where_: &str) {
+    println!(
+        "{}: {} columns, {} rows",
+        where_,
+        table.column_count(),
+        table.rows.len()
+    );
+    for (r, row) in table.rows.iter().enumerate() {
+        let cells: Vec<String> = row.cells.iter().map(|c| format!("{:?}", c.text())).collect();
+        println!("    row {}: {}", r + 1, cells.join(" | "));
+        for (c, cell) in row.cells.iter().enumerate() {
+            for inner in &cell.tables {
+                print_nested(inner, &format!("      cell {}.{} inside", r + 1, c + 1));
+            }
+        }
+    }
 }
 
 /// List the style sheet: one line per `istd` that carries a name.
