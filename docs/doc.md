@@ -2451,8 +2451,9 @@ let bytes = write_document_with_footnotes(&body, &Documents::default().page_setu
 ```
 
 分栏是**节**属性，所以它和纸张、页边距一起活在 `SEPX` 里，`PageSetup` 上
-的 `columns` 字段就是它。只有「等宽栏」被支持（Word 的不等宽栏要一串
-`sprmSDxaColWidth`，我们还没写）。
+的 `columns` 字段就是它。等宽栏只需要三条 sprm（§14.24.1）；宽度不等时
+Word 另加一串 `sprmSDxaColWidth`/`sprmSDxaColSpacing`，`Columns::widths`
+写的就是它们（§14.24.3）。
 
 #### 14.24.1 三个 sprm
 
@@ -2488,7 +2489,7 @@ count=2 spacing=18 lineBetween=-1
 
 （`198.65` 磅 = A4 宽 595.3 减去两边各 90 磅页边距、再分两栏、减栏间距。）
 
-#### 14.24.1 不等宽分栏
+#### 14.24.3 不等宽分栏
 
 ```rust
 let page = PageSetup::a4().columns(Columns::new(3, 360).widths(&[2200, 1800, 2600]));

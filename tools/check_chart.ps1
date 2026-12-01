@@ -43,6 +43,15 @@ try {
         }
         Write-Host ("chart " + $i + ": type=" + $ch.ChartType + " hastitle=" + $ch.HasTitle + " haslegend=" + $ch.HasLegend + " legendentries=" + $count + " [" + $entries + "]" + $pos + " " + $scale)
         if ($ch.HasTitle) { Write-Host ("  title=[" + $ch.ChartTitle.Text + "]") }
+        $axcat = ""
+        $axval = ""
+        try {
+            if ($ch.Axes(1).HasTitle) { $axcat = $ch.Axes(1).AxisTitle.Text }
+        } catch { $axcat = "<none>" }
+        try {
+            if ($ch.Axes(2).HasTitle) { $axval = $ch.Axes(2).AxisTitle.Text }
+        } catch { $axval = "<none>" }
+        Write-Host ("  axes: cat=[" + $axcat + "] val=[" + $axval + "]")
         $sc = $ch.SeriesCollection()
         Write-Host ("  series=" + $sc.Count)
         for ($j = 1; $j -le $sc.Count; $j++) {
