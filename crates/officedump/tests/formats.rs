@@ -910,6 +910,18 @@ fn xls_rich_text_runs() {
     assert_eq!(odd[1].0, 6, "the run list is where the plain face resumes");
 }
 
+/// A tab colour is a `SHEETLAYOUT` record holding a 16-byte `Color`, so any
+/// RGB survives — `#123456` has no palette entry and still round-trips
+/// (docs/xls.md §37).
+#[test]
+fn xls_tab_colours_read_and_write() {
+    let bytes = std::fs::read(sample("written-tabs.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    assert_eq!(wb.sheets[0].tab_colour, None);
+    assert_eq!(wb.sheets[1].tab_colour, Some((0xFF, 0x00, 0x00)));
+    assert_eq!(wb.sheets[2].tab_colour, Some((0x12, 0x34, 0x56)));
+}
+
 /// A defined name is a `NAME` record whose text is a `ShortXLUnicodeString`
 /// (a width flag and then the characters, no second count) — reading it one
 /// byte off lost the first character of every name.

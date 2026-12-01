@@ -3178,3 +3178,91 @@ cell A3 [odd colour] len=10 fonts=2
 比对 `sst_runs` 的 `ich` 与 `Cell.runs` 的字体）；集成测
 `crates/officedump/tests/formats.rs::xls_rich_text_runs`（`samples/ms/rich.xls` 是
 Excel 自己写的三段字符串，`samples/written-rich.xls` 是我们写的）。
+
+## 37. 工作表标签颜色：`SHEETLAYOUT` 里一个 `Color`
+
+标签颜色是这个格式里少见的「一次就成」的功能：一条 40 字节的 `SHEETLAYOUT`
+（`0x0862`，即 `SheetExt`）记录，颜色写在记录里，不经过 `PALETTE`，所以
+`#123456` 这种默认表装不下的颜色也能用——正好和第 36 节里 `FONT.icv` 的死路
+相反。
+
+### 37.1 记录形状
+
+真 Excel 给工作表染色的文件（`tools/tabcolor.xls`，用
+`tools/tmp_tab.ps1` 存出来的）里，工作表子流结尾是：
+
+```
+… 023E WINDOW2   088B   001D   00EF   0862 SHEETLAYOUT   0867 FEATHEADR   000A EOF
+```
+
+`0x0862` 的记录体长 40 字节：
+
+```
++00  62 08 00 00     rt = 0x0862 + grbit（FrtHeader）
++04  00 00 00 00     保留
++08  00 00 00 00
++0c  28 00 00 00     cb —— 「下面可选块有 40 字节」
++10  38 00 00 00     icvPlain（7 位）
++14  b8 00 00 00     icvPlain12 + fCondFmtCalc + fNotPublished
++18  02 00 00 00     CFColor 的「组」字节
++1c  12 34 56 ff     R G B + alpha —— 颜色就在这儿
++20  00 00 00 00 00 00 00 00
+```
+
+`+28..+31` 那个 16 字节 `Color` 结构和 `XF`、`DXF` 用的是同一种写法（一个组字节
+＋ RGB ＋ `ff`），**不是调色板下标**：这也是为什么它不受第 36 节「Excel 只认自己
+的 56 色表」的限制。
+
+`+10`/`+14` 那对 dword 在真 Excel 的文件里每个工作表都不同（`17 00 00 00 | 97 00
+00 00`、`0c … | 8c …`、`3b … | bb …`），看上去是一对「图案/填充」下标；我们固定
+写 `38`/`b8`，Excel 一样接受。
+
+`0x0867`（`FEATHEADR`，23 字节的 `67 08 …` 全零尾巴）和 `0x088B`/`0x001D`/`0x00EF`
+是 Excel 自己每次都写的一组「表单特性」记录，实测**不需要**：只要单独一条
+`0x0862`，标签颜色就生效（见 37.3）。
+
+### 37.2 写与读
+
+写入端 `write.rs`：
+
+```rust
+SheetData::new("Odd", &cells).with_tab_colour((0x12, 0x34, 0x56))
+```
+
+`with_tab_colour` 只是把 `tab_colour: Option<(u8, u8, u8)>` 放进 `SheetData`；
+`sheet_substream` 在 `REC_EOF` 之前调 `write_sheet_layout(&mut out, colour)`，后者
+拼出上面那 40 字节。不染色就一条不写，文件里也就没有 `0x0862`。
+
+读取端 `lib.rs`：`REC_SHEETLAYOUT = 0x0862`，`parse_sheet_extras` 里若记录体够 32
+字节且 `+24` 的组字节非零，就把 `+28..+31` 记成 `Sheet::tab_colour`。`officedump
+info` 现在每个工作表都打一行 `tab #rrggbb`（或 `tab none`）。
+
+### 37.3 真 Excel 验证
+
+`tools/check_tab.ps1 -Path <file>` 用 COM 读 `$ws.Tab.Color`，输出
+`tab <名字> -> #rrggbb` 或 `no colour`。对 `samples/written-tabs.xls`：
+
+```
+tab Plain -> no colour
+tab Red -> #0000ff
+tab Odd -> #563412
+```
+
+（COM 的 `Tab.Color` 是 BGR 打包的 `int`：我们的 `#FF0000` 报成 `#0000ff`，
+`#123456` 报成 `#563412`，这正是它一路都按 BGR 传的表现。）三次都和我们写进去的
+颜色一致，第三种还是默认 56 色表里根本没有的颜色。
+
+踩过的两个坑：
+
+- **去掉 `0x0867` 不影响**，但**去掉整条 `0x0862` 之外别动工作表子流的其它记录**；
+  直接把 `0x0862` 插到我们自己的工作表子流里（`EOF` 之前）就行，`BOUNDSHEET.lbPlyPos`
+  在插入点之前的不用改，之后的要加插入长度。
+- 早期试验里我先把 `+1c` 的 `02 00 00 00` 清零，Excel 打开后五张表全部变成
+  `#000000`——颜色字节本身没错，是那个组字节被当成「没有颜色」的标记。
+
+单测：`write::tab_tests::a_tab_colour_round_trips_through_the_reader`（三种情况：
+不染色 / 默认表颜色 / 默认表里没有的颜色）和
+`write::tab_tests::the_tab_colour_is_not_a_palette_index`（把记录体逐字节钉住，
+尤其 `+18` 的组字节和 `+1c` 的 RGB＋`ff`）；集成测
+`crates/officedump/tests/formats.rs::xls_tab_colours_read_and_write`
+（`samples/written-tabs.xls`）。

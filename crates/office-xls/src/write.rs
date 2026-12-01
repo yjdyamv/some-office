@@ -156,6 +156,8 @@ const REC_FONT: u16 = 0x0031;
 const REC_PALETTE: u16 = 0x0092;
 /// `XF` — a cell's `xf` indexes this table, so it cannot be left out either.
 const REC_XF: u16 = 0x00E0;
+/// `SHEETLAYOUT` — carries the tab colour (`docs/xls.md` §37).
+const REC_SHEETLAYOUT: u16 = 0x0862;
 /// `STYLE` — names the built-in "Normal" style that owns XF 0.
 /// `DIMENSIONS` — the used range; Excel shows `#REF!` worksheets without it.
 const REC_DIMENSIONS: u16 = 0x0200;
@@ -694,6 +696,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         pictures: &[],
         defined_names: &[],
         hidden: false,
+        tab_colour: None,
     }])
 }
 
@@ -1107,6 +1110,8 @@ pub struct SheetData<'a> {
     pub defined_names: &'a [DefinedNameSpec<'a>],
     /// Keep the sheet's tab but hide it (`BOUNDSHEET.hsState = 1`).
     pub hidden: bool,
+    /// The tab's colour (`docs/xls.md` §37).
+    pub tab_colour: Option<(u8, u8, u8)>,
 }
 
 impl<'a> SheetData<'a> {
@@ -1130,12 +1135,20 @@ impl<'a> SheetData<'a> {
             pictures: &[],
             defined_names: &[],
             hidden: false,
+            tab_colour: None,
         }
     }
 
     /// Workbook-level defined names (`docs/xls.md` §35).
     pub fn with_defined_names(mut self, names: &'a [DefinedNameSpec<'a>]) -> Self {
         self.defined_names = names;
+        self
+    }
+
+    /// Paint the sheet's tab. Excel shows a tab colour as a strip under the
+    /// sheet name, so it is the one bit of sheet chrome a flat file still has.
+    pub fn with_tab_colour(mut self, colour: (u8, u8, u8)) -> Self {
+        self.tab_colour = Some(colour);
         self
     }
 
@@ -1993,8 +2006,37 @@ fn sheet_substream<'a>(
     for spec in sheet.conditional {
         write_conditional(&mut out, spec, palette);
     }
+    if let Some(colour) = sheet.tab_colour {
+        write_sheet_layout(&mut out, colour);
+    }
     rec(&mut out, REC_EOF, &[]);
     out
+}
+
+/// `SHEETLAYOUT`: the tab colour (`docs/xls.md` §37).
+///
+/// The record is an `FrtHeader` (`rt` + `grbit`) followed by `SheetExt`: `cb`
+/// (how many bytes of the optional block follow), `icvPlain`, and a `CFColor`
+/// for "the colour below the sheet name". The colour is a 16-byte `Color`
+/// (`02 00 00 00` + BGR + alpha), not a palette index — the same shape `XF` and
+/// `DXF` use, and the reason a tab colour survives in files that carry no
+/// `PALETTE` at all.
+///
+/// The `38`/`b8` pair at `+0x10`/`+0x14` is what Excel writes for its own
+/// sheets (`17`/`97`, `0c`/`8c`, `3b`/`bb` … vary per sheet); we keep one fixed
+/// pair, which Excel accepts.
+fn write_sheet_layout(out: &mut Vec<u8>, (r, g, b): (u8, u8, u8)) {
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&REC_SHEETLAYOUT.to_le_bytes()); // rt
+    body.extend_from_slice(&0u16.to_le_bytes()); // grbit
+    body.extend_from_slice(&[0u8; 8]); // reserved
+    body.extend_from_slice(&0x28u32.to_le_bytes()); // cb: 40 bytes of SheetExt
+    body.extend_from_slice(&0x38u32.to_le_bytes()); // icvPlain
+    body.extend_from_slice(&0xb8u32.to_le_bytes());
+    body.extend_from_slice(&0x02u32.to_le_bytes()); // fAuto / colour group
+    body.extend_from_slice(&[r, g, b, 0xFF]); // the colour itself
+    body.extend_from_slice(&[0u8; 8]);
+    rec(out, REC_SHEETLAYOUT, &body);
 }
 
 /// A `CondFmt` and the one `CF` that belongs to it (`docs/xls.md` §29).
@@ -3708,6 +3750,53 @@ mod sheets_tests {
         let one = write_workbook(&[SheetData::new("Sheet1", &cells)]);
         let direct = write_minimal("Sheet1", &cells);
         assert_eq!(one, direct, "the one-sheet path must stay byte-identical");
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    fn one_cell(text: &str) -> Vec<Cell> {
+        vec![Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text(text.into()),
+            runs: None,
+        }]
+    }
+
+    #[test]
+    fn a_tab_colour_round_trips_through_the_reader() {
+        let plain = one_cell("plain");
+        let red = one_cell("red");
+        let odd = one_cell("odd");
+        let bytes = write_workbook(&[
+            SheetData::new("Plain", &plain),
+            SheetData::new("Red", &red).with_tab_colour((0xFF, 0x00, 0x00)),
+            SheetData::new("Odd", &odd).with_tab_colour((0x12, 0x34, 0x56)),
+        ]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        assert_eq!(wb.sheets[0].tab_colour, None, "an unpainted tab stays unpainted");
+        assert_eq!(wb.sheets[1].tab_colour, Some((0xFF, 0x00, 0x00)));
+        assert_eq!(wb.sheets[2].tab_colour, Some((0x12, 0x34, 0x56)));
+    }
+
+    /// The colour is a 16-byte `Color` (`02 00 00 00` + RGB + alpha) inside a
+    /// 40-byte `SHEETLAYOUT`, not a palette index: Excel has no palette entry
+    /// for `#123456` and still paints the tab with it (docs/xls.md §37).
+    #[test]
+    fn the_tab_colour_is_not_a_palette_index() {
+        let cells = one_cell("odd");
+        let bytes =
+            write_workbook(&[SheetData::new("Odd", &cells).with_tab_colour((0x12, 0x34, 0x56))]);
+        let mut out = Vec::new();
+        write_sheet_layout(&mut out, (0x12, 0x34, 0x56));
+        assert_eq!(out.len(), 44, "4-byte header + a 40-byte body");
+        assert_eq!(&out[..4], &[0x62, 0x08, 0x28, 0x00]);
+        assert_eq!(&out[4 + 24..4 + 32], &[0x02, 0, 0, 0, 0x12, 0x34, 0x56, 0xFF]);
+        assert!(bytes.windows(4).any(|w| w == [0x62, 0x08, 0x28, 0x00]));
     }
 }
 

@@ -215,7 +215,17 @@ fn info(
             println!("date system  {}", if wb.date_1904 { "1904" } else { "1900" });
             println!("strings      {} unique", wb.sst.len());
             for s in &wb.sheets {
-                println!("sheet       {:<16} {:?} @ {} ({} cells)", s.name, s.kind, s.offset, s.cells.len());
+                let tab = match s.tab_colour {
+                    Some((r, g, b)) => format!("#{r:02x}{g:02x}{b:02x}"),
+                    None => "none".to_string(),
+                };
+                println!(
+                    "sheet       {:<16} {:?} @ {} ({} cells, tab {tab})",
+                    s.name,
+                    s.kind,
+                    s.offset,
+                    s.cells.len()
+                );
             }
             println!("charts      {}", wb.charts.len());
             for c in &wb.charts {

@@ -142,6 +142,8 @@ pub const REC_XF: u16 = 0x00E0;
 pub const REC_FONT: u16 = 0x0031;
 /// `PALETTE` — overrides the default colour table from index 8 on.
 pub const REC_PALETTE: u16 = 0x0092;
+/// `SHEETLAYOUT` ([MS-XLS] §2.4.208 `SheetExt`): a sheet's tab colour.
+pub const REC_SHEETLAYOUT: u16 = 0x0862;
 /// `Name` (MS-XLS §2.4.150): defined names, including `_FilterDatabase`.
 pub const REC_NAME: u16 = 0x0018;
 pub const REC_EXTERNSHEET: u16 = 0x0017;
@@ -794,6 +796,8 @@ pub struct Sheet {
     pub conditional: Vec<ConditionalRange>,
     /// `BOUNDSHEET.hsState != 0`: Excel keeps the tab but hides it.
     pub hidden: bool,
+    /// The tab's colour (`SHEETLAYOUT`), if it has one.
+    pub tab_colour: Option<(u8, u8, u8)>,
 }
 
 /// One conditional formatting range (`CondFmt`) and the rules over it (`CF`).
@@ -1880,6 +1884,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
             protected: extras.protected,
             password_hash: extras.password_hash,
             conditional: extras.conditional,
+            tab_colour: extras.tab_colour,
         });
     }
 
@@ -1918,6 +1923,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                         protected: extras.protected,
                         password_hash: extras.password_hash,
                         conditional: extras.conditional,
+                        tab_colour: extras.tab_colour,
                     });
                 }
             }
@@ -2249,6 +2255,7 @@ struct Extras {
     protected: bool,
     password_hash: Option<u16>,
     conditional: Vec<ConditionalRange>,
+    tab_colour: Option<(u8, u8, u8)>,
 }
 
 fn parse_sheet_extras(
@@ -2269,6 +2276,7 @@ fn parse_sheet_extras(
     let mut protected = false;
     let mut password_hash = None;
     let mut conditional: Vec<ConditionalRange> = Vec::new();
+    let mut tab_colour = None;
     let mut at = start;
     while at < recs.len() {
         let r = recs[at];
@@ -2317,6 +2325,16 @@ fn parse_sheet_extras(
                 }
                 if let (Some(id), Some(text)) = (last_obj, decode_txo_text(&body, cch, biff8)) {
                     texts.push((id, text));
+                }
+            }
+            // `SHEETLAYOUT`: the tab colour is "the colour below the sheet
+            // name". `cb` at +12 says how much of the optional block is really
+            // there, and the `CFColor` at +24 is a 16-byte `Color`
+            // (`02 00 00 00` + RGB + alpha) — the same shape `XF`/`DXF` use,
+            // not a palette index (`docs/xls.md` §37).
+            REC_SHEETLAYOUT if r.data.len() >= 32 => {
+                if u32::from_le_bytes([r.data[24], r.data[25], r.data[26], r.data[27]]) != 0 {
+                    tab_colour = Some((r.data[28], r.data[29], r.data[30]));
                 }
             }
             // `PROTECT`: non-zero when the sheet's cells are protected.
@@ -2413,6 +2431,7 @@ fn parse_sheet_extras(
         protected,
         password_hash,
         conditional,
+        tab_colour,
     }
 }
 

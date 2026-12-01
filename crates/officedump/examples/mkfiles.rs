@@ -1429,6 +1429,40 @@ line two").author("amy"),
         println!("samples/written-rich.xls ({} bytes)", xls.len());
     }
 
+    // Tab colours: the sheet's `SHEETLAYOUT` record carries a `Color`, not a
+    // palette index, so any RGB survives (docs/xls.md §37).
+    {
+        use office_xls::write::SheetData;
+        let plain = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("plain".into()),
+            runs: None,
+        }];
+        let red = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("red".into()),
+            runs: None,
+        }];
+        let odd = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("odd".into()),
+            runs: None,
+        }];
+        let xls = office_xls::write::write_workbook(&[
+            SheetData::new("Plain", &plain),
+            SheetData::new("Red", &red).with_tab_colour((0xFF, 0x00, 0x00)),
+            SheetData::new("Odd", &odd).with_tab_colour((0x12, 0x34, 0x56)),
+        ]);
+        std::fs::write("samples/written-tabs.xls", &xls).unwrap();
+        println!("samples/written-tabs.xls ({} bytes)", xls.len());
+    }
+
     // Data labels: the label block lives inside the series, so it comes from
     // the template like the legend does; a label's custom number format is a
     // workbook-level `FORMAT` record the chart points at (docs/xls.md §33.10).
