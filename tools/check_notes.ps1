@@ -13,8 +13,12 @@ try {
       foreach ($s in $p.Slides) {
         $n = ""
         try {
+          $k = 0
           foreach ($sh in $s.NotesPage.Shapes) {
-            if ($sh.HasTextFrame -eq -1 -and $sh.TextFrame.HasText -eq -1) {
+            # A notes page is the master's placeholders (slide picture, notes
+            # body, page number); only the body carries what was typed.
+            $k += 1
+            if ($k -eq 2 -and $sh.HasTextFrame -eq -1 -and $sh.TextFrame.HasText -eq -1) {
               $r = $sh.TextFrame.TextRange
               $n += "[" + $r.Text + "] size=" + $r.Font.Size + " bold=" + $r.Font.Bold + " colour=" + $r.Font.Color.RGB
             }

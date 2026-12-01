@@ -1582,6 +1582,7 @@ picture_size_comes_from_the_client_anchor}` 继续覆盖生成路径，
 | `0x1388` | 最后 | `ProgTags` → `0x138A` → `0x0FBA` `"___PPT10"` + `0x138B` 二进制块 |
 
 备注文字装在形状的 `ClientTextbox`（`F00D`）里，`TextHeaderAtom` 的类型是 **2**（notes）。
+一页备注页上只有**第二个**形状是它；第一个是幻灯片缩略图占位符，第三个是页码占位符（§9.25.2）。
 
 `Document` 侧要改三处：
 
@@ -1634,6 +1635,49 @@ OK  written-notes.ppt slides=3 path=C:\Program Files\Microsoft Office\Root\Offic
   slide 1 notes: [remember to mention the shape tree] size=12 bold=0 colour=0
   slide 3 notes: [first note paragraph<CR>second note paragraph] size=12 bold=0 colour=0
 ```
+
+### 9.25.2 备注页是母版的三个占位符，不是一个文本框
+
+（本节记录 2026-12 的改动：写入器原来只放一个裸文本框。）
+
+PowerPoint 打开 `samples/ms/notes2.ppt` 的任何一页备注，`NotesPage.Shapes` 都是三个
+**占位符**（`Type = 14`）：
+
+| 顺序 | `PlaceholderFormat.Type` | 名字 | 位置 (pt) | 内容 |
+|---|---|---|---|---|
+| 1 | 1 | 幻灯片图片占位符 | 54, 90, 432×243 | 空（缩略图由 PowerPoint 现画） |
+| 2 | 2 | 备注占位符 | 54, 346, 432×284 | 备注正文 |
+| 3 | 13 | 页码占位符 | 306, 684, 234×36 | `*`（域标记，显示成页码） |
+
+我们原来 `notes_record` 只造一个 `inheriting_text_shape`（一个矩形文本框），
+PowerPoint 于是报告 `Rectangle 1, type=1`——文字在，但**缩略图和页码都没了**。
+现在把母版里的这三个 `SpContainer` 原样抄成模板
+（`templates/notes-image.bin` 178 B、`notes-text.bin` 314 B、`notes-number.bin` 253 B，
+都从 `samples/ms/notes2.ppt` 的备注页里取出，id 在 0x4000 段），写入时：
+
+* `renumber_shape` 把它们搬到本页的簇（和 `renumber` 同一套：`F008` 的实例 = 簇号、
+  末尾 id 跟着平移，`F00A` 的 spid 也平移）；
+* 只对第二个形状调用 `replace_textbox`，用 `client_textbox(TEXT_TYPE_NOTES, …)`
+  换掉整个 `F00D`（零掩码格式，字号仍继承母版，§9.25.1）；
+* `dg_container` 因此拿到 4 个 id（组 + 三个占位符），`FDGG` 里该簇 `used = 4`。
+
+`replace_textbox` 用 `splice` 换掉整条 `F00D`，再改外层容器的长度字段——
+只改内层长度会让顶层记录错位（§9.16 的教训）。
+
+真 PowerPoint 2016 读回（`tools/check_notes_page.ps1`，逐形状打印 `NotesPage.Shapes`）：
+
+```text
+slide 1 notesShapes=3
+  shape 1 ... type=14 ph=1  l=54 t=90  w=432 h=243 text=[]
+  shape 2 ... type=14 ph=2  l=54 t=346 w=432 h=284 text=[remember to mention the shape tree]
+  shape 3 ... type=14 ph=13 l=306 t=684 w=234 h=36 text=[1]
+```
+
+`tools/check_notes.ps1` 也随之只读第二个形状（原来是「第一个有文字的形状」，
+页码占位符进来后会多打一段），输出仍是
+`slide 1 notes: [remember to mention the shape tree] size=12 bold=0 colour=0`。
+页码占位符的 `*` 在文件里是真实字符，读侧 `is_field_placeholder` 一直把它当域标记跳过
+（§9.20 的 `is_field_placeholder`），所以 `Slide::notes` 不受影响。
 
 公开 API：`inheriting_text_shape(spid, text_type, text, anchor)`（零掩码的文本形状）、
 `SlideSpec::with_notes(&[&str])`（一段一行）、`notes_record(cluster, slide_id, text)`、

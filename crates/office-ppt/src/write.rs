@@ -1273,20 +1273,74 @@ pub fn slide_record_effects(
 /// which the `SlideAtom.notesIdRef` field and the notes list in the `Document`
 /// both have to agree with.
 pub fn notes_record(cluster: u16, slide_id: u32, text: &str) -> Vec<u8> {
-    let base = (cluster as u32) << 10;
-    // The notes placeholder sits below the slide thumbnail, as in a real deck.
-    // No run properties: the notes master styles the text (docs/ppt.md §9.25).
-    let shape = inheriting_text_shape(base + 1, TEXT_TYPE_NOTES, text, [0x0AD4, 0x01B0, 0x0F30]);
+    // A real notes page is the notes master's three placeholders: the slide
+    // picture on top, the notes body under it and the page number at the
+    // bottom. Writing a lone text box put our text on the page but lost the
+    // picture and the numbering, so the placeholders are copied from a file
+    // PowerPoint wrote (`samples/ms/notes2.ppt`) and only renumbered and
+    // re-texted here (docs/ppt.md §9.25.2).
+    let mut shapes = Vec::with_capacity(3);
+    for (template, body) in [
+        (NOTES_IMAGE_TEMPLATE, false),
+        (NOTES_TEXT_TEMPLATE, true),
+        (NOTES_NUMBER_TEMPLATE, false),
+    ] {
+        let mut shape = template.to_vec();
+        renumber_shape(&mut shape, cluster);
+        if body {
+            // No run properties: the notes master styles the text (§9.25.1).
+            replace_textbox(&mut shape, &client_textbox(TEXT_TYPE_NOTES, text, None));
+        }
+        shapes.push(shape);
+    }
     let mut atom = Vec::new();
     atom.extend_from_slice(&u32b(slide_id));
     atom.extend_from_slice(&u32b(7));
     let mut body = ppt(1, 0, RT_NOTES_ATOM, &atom);
-    body.extend_from_slice(&container(
-        RT_PPDRAWING,
-        &[dg_container(cluster, std::slice::from_ref(&shape))],
-    ));
+    body.extend_from_slice(&container(RT_PPDRAWING, &[dg_container(cluster, &shapes)]));
     body.extend_from_slice(&ppt(0, 1, RT_SLIDE_SHOW_SLIDE_INFO, &SLIDE_SHOW_INFO));
     ppt(0xF, 0, RT_NOTES, &body)
+}
+
+/// Move one `SpContainer` into another id cluster, the way `renumber` does it
+/// for a whole drawing.
+fn renumber_shape(shape: &mut [u8], cluster: u16) {
+    let (mut old, mut shapes, mut last) = (None, 0u32, 0u32);
+    let _ = renumber(shape, 0, shape.len(), cluster, &mut old, &mut shapes, &mut last);
+}
+
+/// Replace a shape's `ClientTextbox` with `textbox`, leaving the rest of the
+/// shape untouched.
+fn replace_textbox(shape: &mut Vec<u8>, textbox: &[u8]) {
+    let end = shape.len();
+    let mut pos = 8;
+    while pos + 8 <= end {
+        let kind = u16::from_le_bytes([shape[pos + 2], shape[pos + 3]]);
+        let len = u32::from_le_bytes([
+            shape[pos + 4],
+            shape[pos + 5],
+            shape[pos + 6],
+            shape[pos + 7],
+        ]) as usize;
+        let stop = (pos + 8 + len).min(end);
+        if kind == ESCHER_CLIENT_TEXTBOX {
+            shape.splice(pos..stop, textbox.iter().copied());
+            fix_lengths(shape);
+            return;
+        }
+        pos = stop;
+        if len == 0 {
+            break;
+        }
+    }
+}
+
+/// Rewrite the length of a container and of every container around it.
+fn fix_lengths(shape: &mut [u8]) {
+    let total = shape.len();
+    if total >= 8 {
+        shape[4..8].copy_from_slice(&((total - 8) as u32).to_le_bytes());
+    }
 }
 
 /// The `DgContainer` (F002) of one drawing: a group shape owning the cluster,
@@ -1534,6 +1588,12 @@ pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
 
 /// `OfficeArtSpContainer` of a picture shape, taken from `samples/ms/pic.ppt`.
 const PICTURE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/picture-shape.bin");
+
+/// The three placeholders of a notes page, taken from `samples/ms/notes2.ppt`:
+/// the slide picture, the notes body and the page number.
+const NOTES_IMAGE_TEMPLATE: &[u8] = include_bytes!("../templates/notes-image.bin");
+const NOTES_TEXT_TEMPLATE: &[u8] = include_bytes!("../templates/notes-text.bin");
+const NOTES_NUMBER_TEMPLATE: &[u8] = include_bytes!("../templates/notes-number.bin");
 
 /// Split a `Pictures` stream into its individual BLIP records.
 fn split_blips(pictures: &[u8]) -> Vec<Vec<u8>> {
@@ -2298,6 +2358,21 @@ fn text_shape_with(
     client_children.push(ppt(0, 0, 0x041F, &u32b(1)));
     let client_data = container(ESCHER_CLIENT_DATA, &client_children);
 
+    let textbox = client_textbox(text_type, text, style_props);
+
+    container(
+        ESCHER_SP_CONTAINER,
+        &[
+            ppt(2, 1, ESCHER_SP, &sp),
+            ppt(3, 15, ESCHER_FOPT, &fopt),
+            escher(0, ESCHER_CLIENT_ANCHOR, &anchor_bytes),
+            client_data,
+            textbox,
+        ],
+    )
+}
+
+fn client_textbox(text_type: u32, text: &str, style_props: Option<(u16, bool)>) -> Vec<u8> {
     // Both `cch` fields count the paragraph mark, and both atoms follow it: a
     // count one short makes PowerPoint declare the file damaged (§9.20).
     let cch = text.chars().count() as u32 + 1;
@@ -2353,16 +2428,7 @@ fn text_shape_with(
         &[0xF0, 0x00, 0x00, 0x00, 0xB0, 0x01, 0xD0, 0x02, 0xF0, 0x03, 0x10, 0x05],
     ));
 
-    container(
-        ESCHER_SP_CONTAINER,
-        &[
-            ppt(2, 1, ESCHER_SP, &sp),
-            ppt(3, 15, ESCHER_FOPT, &fopt),
-            escher(0, ESCHER_CLIENT_ANCHOR, &anchor_bytes),
-            client_data,
-            container(ESCHER_CLIENT_TEXTBOX, &textbox),
-        ],
-    )
+    container(ESCHER_CLIENT_TEXTBOX, &textbox)
 }
 
 pub fn current_user(offset_to_current_edit: u32, name: &str) -> Vec<u8> {
@@ -3872,9 +3938,49 @@ mod generated_tests {
             .collect();
         assert_eq!(pages.len(), 2, "one drawing per notes page: {pages:?}");
         // Slide 1 is cluster 4, its notes 5, slide 2 cluster 6 (no notes),
-        // slide 3 cluster 7 and its notes 8.
-        assert_eq!(pages[0], (5, 0x1401, 2));
-        assert_eq!(pages[1], (8, 0x2001, 2));
+        // slide 3 cluster 7 and its notes 8. A notes page is the group plus
+        // the master's three placeholders (§9.25.2).
+        assert_eq!(pages[0], (5, 0x1404, 4));
+        assert_eq!(pages[1], (8, 0x2004, 4));
+    }
+
+    /// A notes page is the notes master's three placeholders — slide picture,
+    /// notes body, page number — and only the middle one carries a text box
+    /// (`docs/ppt.md` §9.25.2).
+    #[test]
+    fn notes_pages_carry_the_masters_three_placeholders() {
+        fn collect(data: &[u8], start: usize, end: usize, spids: &mut Vec<u32>, boxes: &mut usize) {
+            for rec in crate::records(data, start, end) {
+                let body = rec.offset + 8;
+                if rec.kind == ESCHER_SP && rec.len >= 8 {
+                    let id = u32::from_le_bytes(data[body..body + 4].try_into().unwrap());
+                    spids.push(id & 0x3FF);
+                }
+                if rec.kind == ESCHER_CLIENT_TEXTBOX {
+                    *boxes += 1;
+                }
+                if rec.ver == 0xF {
+                    collect(data, body, body + rec.len, spids, boxes);
+                }
+            }
+        }
+
+        let deck = vec![SlideSpec::new("one").with_body(&["a"]).with_notes(&["a note"])];
+        let bytes = write_presentation(&deck).expect("write");
+        let stream = stream(&bytes);
+        let page = crate::records(&stream, 0, stream.len())
+            .into_iter()
+            .filter(|r| r.kind == RT_NOTES)
+            .min_by_key(|r| r.len)
+            .expect("notes page");
+        let (mut spids, mut boxes) = (Vec::new(), 0usize);
+        collect(&stream, page.offset + 8, page.offset + 8 + page.len, &mut spids, &mut boxes);
+        // The group shape owns id 0 and the three placeholders follow it.
+        assert_eq!(spids[0], 0, "the group shape: {spids:?}");
+        assert_eq!(spids.len(), 4, "group plus three placeholders: {spids:?}");
+        // The notes body and the page number carry text; the slide picture
+        // does not.
+        assert_eq!(boxes, 2, "notes body and page number hold text");
     }
 
     /// The notes list of the `Document` and the slide's `notesIdRef` have to

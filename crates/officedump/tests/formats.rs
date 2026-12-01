@@ -1092,3 +1092,49 @@ fn ppt_cloned_slides_keep_their_own_clusters() {
     clusters.dedup();
     assert_eq!(clusters.len(), 3, "one cluster per slide, got {clusters:?}");
 }
+
+#[test]
+fn ppt_notes_pages_are_the_masters_placeholders() {
+    let p = sample("ms/notes2.ppt");
+    if !p.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&p).unwrap();
+    let cfb = office_cfb::Cfb::parse(bytes).unwrap();
+    let stream = cfb.stream("PowerPoint Document").unwrap();
+    let deck = office_ppt::parse_stream(&stream, None).unwrap();
+    assert_eq!(deck.slides.len(), 3);
+    assert_eq!(deck.slides[0].notes_plain_text(), "speaker note for slide 1");
+
+    // Every notes page holds the group shape plus the notes master's three
+    // placeholders (picture, notes body, page number), and only the body and
+    // the number carry text boxes (`docs/ppt.md` §9.25.2).
+    let pages: Vec<_> = office_ppt::records(&stream, 0, stream.len())
+        .into_iter()
+        .filter(|r| r.kind == 0x03F0)
+        .filter(|r| {
+            // The notes master is the big one; the pages are ~1 KB.
+            r.len < 4096
+        })
+        .collect();
+    assert_eq!(pages.len(), 3, "one notes page per slide");
+    for page in pages {
+        let (mut shapes, mut boxes) = (0usize, 0usize);
+        let mut stack = vec![(page.offset + 8, page.offset + 8 + page.len)];
+        while let Some((start, end)) = stack.pop() {
+            for rec in office_ppt::records(&stream, start, end) {
+                if rec.kind == 0xF00A {
+                    shapes += 1;
+                }
+                if rec.kind == 0xF00D {
+                    boxes += 1;
+                }
+                if rec.ver == 0xF {
+                    stack.push((rec.offset + 8, rec.offset + 8 + rec.len));
+                }
+            }
+        }
+        assert_eq!(shapes, 4, "group plus three placeholders");
+        assert_eq!(boxes, 2, "the notes body and the page number");
+    }
+}

@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 366 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 368 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -165,7 +165,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | `.doc` 域 | ✅ 读：`Doc::fields()` 列全部域（指令 + 缓存结果，含嵌套 `IF { PAGE }`、`TOC`、`SEQ`），`officedump fields`（doc.md §14.14.1）；写：`field(code, cached)` 手写任意域，缓存结果靠 FIB 第 16 对 `PlcffldMom` 才显示（doc.md §14.14.2） |
 | 文档属性 | ✅ 三种格式共用 `office-oleps`：写 `Documents::summary(Summary)` / `.doc_summary(DocSummary)`、`write_workbook_with`、`write_presentation_with`，读 `Doc::summary` / `Workbook::summary` / `Presentation::summary`（`SummaryInformation` / `DocumentSummaryInformation` 两条流：标题、作者、关键字、模板、修订号、公司、经理、时间、页数/字数；真 Word / Excel / PowerPoint 另存后全部保留，doc.md §14.17、xls.md §28、ppt.md §9.27） |
 | 批注 | ✅ .doc 读：`Doc::comments`（`DocComment { anchor, initials, text }`，`PlcfandRef`/`PlcfandTxt` + `ATRDPre10` + `GrpXstAtnOwners`）；写：`Documents::comments(&[CommentSpec])`，正文用 `COMMENT_MARK`（`U+0006`）标锚点，真 Word 读回验证（doc.md §14.16）；.xls 见 `Sheet::comments`（只读） |
-| 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对），文本样式按 `TextMasterStyleAtom` instance 2 继承；写：`SlideSpec::with_notes` 生成 `Notes` 页，形状不带 run 属性，字号/颜色/对齐全部继承母版，真 PowerPoint 读回验证（ppt.md §9.25、§9.25.1） |
+| 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对），文本样式按 `TextMasterStyleAtom` instance 2 继承；写：`SlideSpec::with_notes` 生成 `Notes` 页，页上是备注母版的三个占位符（幻灯片缩略图、备注正文、页码），只有正文那个换成文本框且不带 run 属性，字号/颜色/对齐全部继承母版，真 PowerPoint 读回验证（ppt.md §9.25、§9.25.1、§9.25.2） |
 | .ppt 文字格式 | ✅ `StyleTextPropAtom`：粗/斜/下划线/字号/颜色/对齐，`html` 输出内联样式；微软样本与 WPS 样本都对拍通过 |
 | .ppt 占位符继承 | ✅ 主母版 `TextMasterStyleAtom`（`recInstance` 定类型、按缩进级别查表），run 未写的属性从母版补（`你好.ppt` 标题 44pt、正文 28/24/20/18 阶梯） |
 | 图片 | ✅ 读：.ppt `Pictures` 流、.doc `Data` 流（sprmCPicLocation）、.xls 绘图组（`office_xls::picture`）→ PNG/JPEG/GIF/BMP/TIFF/EMF/WMF 原样导出；写：.doc 内联图片、.ppt 图片形状、.xls 浮动图片（Word/PowerPoint/Excel 已验证） |

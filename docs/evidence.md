@@ -785,3 +785,42 @@ FIB 读取函数时报 `function not found`。因此本文档里 FIB 偏移（`0
 教训：**取证目标越小越好**；`POWERPNT.EXE` 只有 7 KB `.text`（它是个启动器，
 真正实现格式的代码在 `MSO.DLL` 里），90 个函数秒级分析完，而 `wwlib.dll` 属于
 "要么等一小时，要么换工具"。
+
+## 12.2 备注页的三个占位符：少一个 PowerPoint 不说，只是画不出来
+
+`docs/ppt.md` §9.25.2 的结论：一页备注只能是备注母版的三个占位符，写入器原来
+只放一个裸文本框，PowerPoint 照样打开文件，只是缩略图和页码没了。取证靠的是
+**同一份文件在两个程序里的形状清单**，而不是规范：
+
+```console
+$ powershell -NoProfile -ExecutionPolicy Bypass -File tools/check_notes_page.ps1 samples/ms/notes2.ppt
+slide 1 notesShapes=3
+  shape 1 name=[幻灯片图像占位符 1] type=14 ph=1  l=54  t=90  w=432 h=243 text=[]
+  shape 2 name=[备注占位符 2]     type=14 ph=2  l=54  t=346 w=432 h=284 text=[speaker note for slide 1]
+  shape 3 name=[幻灯片编号占位符 3] type=14 ph=13 l=306 t=684 w=234 h=36  text=[1]
+```
+
+同一脚本读我们写的 `samples/written-notes.ppt`（改之前）：
+
+```text
+slide 1 notesShapes=1
+  shape 1 name=[Rectangle 1] type=1 ph= l=346 t=72 w=0 h=414 text=[remember to mention the shape tree]
+```
+
+`type=1` 是普通矩形，`ph=` 空 —— 这不是占位符，是文本框。两个可用的旁证：
+
+1. **页码不是我们写的。** 改之前第 1、3 页连「1」「3」都没有，改之后立刻出现，
+   而写入器从来没写页码 ⇒ 页码来自母版占位符被实例化。
+2. **`notes2.ppt` 里这三个形状就在 `Notes` 对象里，不是母版里。** 逐字节看
+   `Notes`（0x03F0）的 `PPDrawing → F002 → F003` 有四个 `F004`：组形状
+   （spid 0x4000）+ 三个占位符（0x4002/0x4003/0x4004），`F008` 写 `0400000004400000`
+   （4 个 id、spidMax 0x4004）。所以「页上有几个形状」是**文件里写死的**，
+   母版只提供尺寸与样式。
+
+**为什么照抄形状可行而手写不行**：三个 `SpContainer` 里有 `F00B`（15 条 FOPT，
+含 `0x0301`、`0xC380` 这类我们没解完的属性）、`F011` 里的 `0x0BC3`（名字/序号对）
+和 `0xF122`（内嵌模板块）。§9.15 已经证明「克隆真实形状可以、合成树被拒」，
+这次直接照抄，只改 spid 与 `F00D`。
+
+复现：`tools/check_notes_page.ps1 <相对路径>` 打印每页每个形状的 `type/ph/位置/文字`；
+`tools/check_notes.ps1 <相对路径>` 只读第二个形状的文字与字号。

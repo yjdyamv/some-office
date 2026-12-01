@@ -877,6 +877,8 @@ impl Slide {
 /// literal text `*` — the reader sees a stray asterisk in every notes page and
 /// in any master that carries one. Treat such a run as a field, not as text.
 fn is_field_placeholder(text: &str) -> bool {
+    // A notes page's page-number placeholder holds a lone `*` in the file; it
+    // is PowerPoint's field marker, not something anyone typed.
     text.trim() == "*"
 }
 
