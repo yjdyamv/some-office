@@ -164,7 +164,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 超链接 | ✅ .doc 读：`Doc::hyperlinks()`（`HYPERLINK` 域）；写：`hyperlink(url, text)`，Word 打开即成可点链接（doc.md §14.14）；.xls 见 `Sheet::hyperlinks` / `SheetData::with_links` |
 | `.doc` 域 | ✅ 读：`Doc::fields()` 列全部域（指令 + 缓存结果，含嵌套 `IF { PAGE }`、`TOC`、`SEQ`），`officedump fields`（doc.md §14.14.1）；写：`field(code, cached)` 手写任意域，缓存结果靠 FIB 第 16 对 `PlcffldMom` 才显示（doc.md §14.14.2） |
 | 文档属性 | ✅ 三种格式共用 `office-oleps`：写 `Documents::summary(Summary)` / `.doc_summary(DocSummary)`、`write_workbook_with`、`write_presentation_with`，读 `Doc::summary` / `Workbook::summary` / `Presentation::summary`（`SummaryInformation` / `DocumentSummaryInformation` 两条流：标题、作者、关键字、模板、修订号、公司、经理、时间、页数/字数；真 Word / Excel / PowerPoint 另存后全部保留，doc.md §14.17、xls.md §28、ppt.md §9.27） |
-| 批注 | ✅ .doc 读：`Doc::comments`（`DocComment { anchor, initials, text }`，`PlcfandRef`/`PlcfandTxt` + `ATRDPre10` + `GrpXstAtnOwners`）；写：`Documents::comments(&[CommentSpec])`，正文用 `COMMENT_MARK`（`U+0006`）标锚点，真 Word 读回验证（doc.md §14.16）；.xls 见 `Sheet::comments`（只读） |
+| 批注 | ✅ .doc 读：`Doc::comments`（`DocComment { anchor, initials, text }`，`PlcfandRef`/`PlcfandTxt` + `ATRDPre10` + `GrpXstAtnOwners`）；写：`Documents::comments(&[CommentSpec])`，正文用 `COMMENT_MARK`（`U+0006`）标锚点，真 Word 读回验证（doc.md §14.16）；.xls 见 `Sheet::comments`（读）与 `SheetData::with_comments`（写，§32） |
 | 演讲者备注 | ✅ .ppt 读：`Notes` 持久对象（`SlideListWithText` instance 2 定序，`SlideAtom.notesIdRef` 配对），文本样式按 `TextMasterStyleAtom` instance 2 继承；写：`SlideSpec::with_notes` 生成 `Notes` 页，页上是备注母版的三个占位符（幻灯片缩略图、备注正文、页码），只有正文那个换成文本框且不带 run 属性，字号/颜色/对齐全部继承母版，真 PowerPoint 读回验证（ppt.md §9.25、§9.25.1、§9.25.2） |
 | .ppt 文字格式 | ✅ `StyleTextPropAtom`：粗/斜/下划线/字号/颜色/对齐，`html` 输出内联样式；微软样本与 WPS 样本都对拍通过 |
 | .ppt 占位符继承 | ✅ 主母版 `TextMasterStyleAtom`（`recInstance` 定类型、按缩进级别查表），run 未写的属性从母版补（`你好.ppt` 标题 44pt、正文 28/24/20/18 阶梯） |
@@ -193,7 +193,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 标签颜色 | ✅ 读：`Sheet::tab_colour`（`SHEETLAYOUT` 里的 16 字节 `Color`）；写：`SheetData::with_tab_colour`，任意 RGB 都行（颜色不经调色板），真 Excel 读回验证（xls.md §37） |
 | HTML 输出 | ✅ 三种格式都带样式（doc 富文本、xls 表格、ppt 分页） |
 | 页序 / 工作表序 | ✅ .ppt 走 persist 目录，.xls 走 BOUNDSHEET |
-| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注、图片、图表、打印设置、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换、隐藏幻灯片、自动形状、形状出场动画（含强调/退出/动作路径）与文档属性，PowerPoint 已验证） |
+| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注、图片、图表、打印设置、标签颜色、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换、隐藏幻灯片、自动形状、形状出场动画（含强调/退出/动作路径）与文档属性，PowerPoint 已验证） |
 | 加密 | ✅ 旧式 RC4 v1.1 / RC4 CryptoAPI 128 位（三种格式）、XOR 混淆（.xls 逐记录解密；.doc 的 `fObfuscated` 走 `lKey` 校验 + 整体去混淆） |
 
 ## 测试策略
