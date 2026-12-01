@@ -640,6 +640,12 @@ const DEFAULT_PALETTE: [(u8, u8, u8); 56] = [
     (0x33, 0x33, 0x33), // 63
 ];
 
+/// The 56 colours a workbook without a `PALETTE` record uses, indices 8..=63
+/// (`docs/xls.md` §18).
+pub fn builtin_palette() -> &'static [(u8, u8, u8); 56] {
+    &DEFAULT_PALETTE
+}
+
 /// One `FONT` record: the face a cell's `XF` points at with its `font` index.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Font {
@@ -709,7 +715,16 @@ pub struct Cell {
     pub col: u16,
     pub xf: u16,
     pub value: CellValue,
+    /// Rich-text runs of that character data, for fonts
+    /// (`docs/xls.md` §36). The default struct value for cells you construct
+    /// yourself is none.
+    pub runs: Option<RichText>,
 }
+
+/// Per-character fonts of a shared string: a `(ich, Font)` pair per run, where
+/// `ich` is the character offset the font starts at (the text before the first
+/// run keeps the cell's own font).
+pub type RichText = Vec<(u16, Font)>;
 
 /// How a sheet is printed.
 ///
@@ -1181,6 +1196,12 @@ pub struct Workbook {
     /// true = 1904 date system (Mac), false = 1900.
     pub date_1904: bool,
     pub sst: Vec<String>,
+    /// Rich-text runs of each pool entry, index for index with [`sst`](Self::sst).
+    ///
+    /// A run is `(ich, ifnt)`: the character offset inside the string where a
+    /// font starts, and the index into [`fonts`](Self::fonts) it uses until the
+    /// next run (`docs/xls.md` §36). A string drawn in one font has no runs.
+    pub sst_runs: Vec<Vec<(u16, u16)>>,
     /// `FORMAT` records: `ifmt` → format code. Overrides [`numfmt::builtin`].
     pub formats: HashMap<u16, String>,
     /// `XF` records, indexed by the `xf` field of a cell.
@@ -1530,6 +1551,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
     let mut codepage = 1252u16;
     let mut date_1904 = false;
     let mut sst: Vec<String> = Vec::new();
+    let mut sst_runs: Vec<Vec<(u16, u16)>> = Vec::new();
     let mut boundsheets: Vec<(u32, SheetKind, String, bool)> = Vec::new();
     let mut formats: HashMap<u16, String> = HashMap::new();
     let mut xfs: Vec<Xf> = Vec::new();
@@ -1711,7 +1733,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                     segs.push(recs[j].data);
                     j += 1;
                 }
-                sst = parse_sst(&segs)?;
+                (sst, sst_runs) = parse_sst(&segs)?;
                 i = j;
                 continue;
             }
@@ -1804,6 +1826,21 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
     let index_of: HashMap<usize, usize> =
         recs.iter().enumerate().map(|(k, r)| (r.offset, k)).collect();
 
+    // `PALETTE` may follow the `FONT` records it colours, so resolve last — but
+    // still before the first cell is parsed: a rich-text run clones its `FONT`
+    // out of `fonts`, so a colour resolved afterwards would never reach
+    // `Cell::runs` (`docs/xls.md` §36). A `PALETTE` entry redefines the default
+    // colour of its slot, so it wins over the built-in table.
+    let colour_of = |icv: u16, palette: &HashMap<u16, (u8, u8, u8)>| -> Option<(u8, u8, u8)> {
+        palette
+            .get(&icv)
+            .copied()
+            .or_else(|| icv.checked_sub(8).and_then(|n| DEFAULT_PALETTE.get(n as usize)).copied())
+    };
+    for font in &mut fonts {
+        font.colour = colour_of(font.colour_index, &palette);
+    }
+
     let mut sheets = Vec::new();
     for (off, kind, name, hidden) in boundsheets {
         let start = index_of.get(&(off as usize)).copied().unwrap_or(0);
@@ -1815,7 +1852,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
             extern_sheets: &extern_sheets,
             biff8,
         };
-        let (cells, furniture) = parse_sheet_cells(&recs[start..], &sst, biff8, &ctx)?;
+        let (cells, furniture) = parse_sheet_cells(&recs[start..], &sst, &sst_runs, &fonts, biff8, &ctx)?;
         let extras = parse_sheet_extras(&recs, start, biff8, &ctx, &palette);
         sheets.push(Sheet {
             name,
@@ -1862,7 +1899,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                         extern_sheets: &extern_sheets,
                         biff8,
                     };
-                    let (cells, furniture) = parse_sheet_cells(&recs[k..], &sst, biff8, &ctx)?;
+                    let (cells, furniture) = parse_sheet_cells(&recs[k..], &sst, &sst_runs, &fonts, biff8, &ctx)?;
                     let extras = parse_sheet_extras(&recs, k, biff8, &ctx, &palette);
                     sheets.push(Sheet {
                         name,
@@ -1900,15 +1937,6 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
         }
     }
 
-    // `PALETTE` may follow the `FONT` records it colours, so resolve last.
-    let colour_of = |icv: u16, palette: &HashMap<u16, (u8, u8, u8)>| -> Option<(u8, u8, u8)> {
-        palette.get(&icv).copied().or_else(|| {
-            icv.checked_sub(8).and_then(|n| DEFAULT_PALETTE.get(n as usize)).copied()
-        })
-    };
-    for font in &mut fonts {
-        font.colour = colour_of(font.colour_index, &palette);
-    }
     // Border colours are `icv` indices too, but their "automatic" value is 0x40
     // rather than 0x7FFF (`docs/xls.md` §19).
     for (xf, raw) in xfs.iter_mut().zip(&xf_colours) {
@@ -1941,6 +1969,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
         codepage,
         date_1904,
         sst,
+        sst_runs,
         formats,
         xfs,
         fonts,
@@ -2101,7 +2130,9 @@ impl<'a> SegReader<'a> {
         Some(out)
     }
 
-    fn string(&mut self) -> Option<String> {
+    /// One `XLUnicodeRichExtendedString`: its characters and, when the string
+    /// carries rich-text runs, the `(ich, ifnt)` pairs that start them.
+    fn rich_string(&mut self) -> Option<(String, Vec<(u16, u16)>)> {
         let cch = self.u16()? as usize;
         let flags = self.u8()?;
         let mut high = flags & 0x01 != 0;
@@ -2160,17 +2191,27 @@ impl<'a> SegReader<'a> {
             }
             self.pos += take * if high { 2 } else { 1 };
         }
-        if c_run > 0 {
-            self.take(c_run * 4)?;
+        // Each run is `ich u16, ifnt u16`: the character offset it starts at and
+        // the `FONT` index it applies until the next run.
+        let mut runs = Vec::with_capacity(c_run);
+        for _ in 0..c_run {
+            let ich = self.u16()?;
+            let ifnt = self.u16()?;
+            runs.push((ich, ifnt));
         }
         if cb_ext > 0 {
             self.take(cb_ext)?;
         }
-        Some(chars.into_iter().collect())
+        Some((chars.into_iter().collect(), runs))
     }
 }
 
-fn parse_sst(segs: &[&[u8]]) -> Result<Vec<String>> {
+/// The pool's strings and, index for index, each one's rich-text runs.
+///
+/// A run is `(ich, ifnt)`: the character offset inside the string where a font
+/// starts, and the index into `Workbook::fonts` it uses until the next run. An
+/// unformatted string has no runs at all.
+fn parse_sst(segs: &[&[u8]]) -> Result<(Vec<String>, Vec<Vec<(u16, u16)>>)> {
     let mut r = SegReader::new(segs.to_vec());
     // Both counters are 4 bytes wide (MS-XLS 2.4.265), not 2 — a 2-byte read
     // makes every BIFF8 pool look empty because cstUnique comes out 0.
@@ -2178,13 +2219,17 @@ fn parse_sst(segs: &[&[u8]]) -> Result<Vec<String>> {
     let unique = r.u32().ok_or(Error::Truncated("SST cstUnique"))?;
     let unique = unique.min(1_000_000); // sanity cap against corrupt pools
     let mut out = Vec::with_capacity(unique as usize);
+    let mut runs = Vec::with_capacity(unique as usize);
     for _ in 0..unique {
-        match r.string() {
-            Some(s) => out.push(s),
+        match r.rich_string() {
+            Some((s, r)) => {
+                out.push(s);
+                runs.push(r);
+            }
             None => break, // tolerate a truncated pool rather than failing the file
         }
     }
-    Ok(out)
+    Ok((out, runs))
 }
 
 /// Parse cells of one substream starting at its `BOF`, together with the sheet's
@@ -2767,6 +2812,8 @@ fn read_utf16z(data: &[u8], cch: usize) -> Option<String> {
 fn parse_sheet_cells(
     recs: &[Record<'_>],
     sst: &[String],
+    sst_runs: &[Vec<(u16, u16)>],
+    fonts: &[Font],
     biff8: bool,
     ctx: &FormulaCtx<'_>,
 ) -> Result<(Vec<Cell>, Furniture)> {
@@ -2860,10 +2907,16 @@ fn parse_sheet_cells(
                 let xf = u16::from_le_bytes([r.data[4], r.data[5]]);
                 let isst = u32::from_le_bytes([r.data[6], r.data[7], r.data[8], r.data[9]]);
                 let text = sst.get(isst as usize).cloned().unwrap_or_default();
+                let runs = sst_runs.get(isst as usize).filter(|r| !r.is_empty()).map(|r| {
+                    r.iter()
+                        .filter_map(|&(ich, ifnt)| Some((ich, fonts.get(ifnt as usize)?.clone())))
+                        .collect::<RichText>()
+                });
                 cells.push(Cell {
                     row,
                     col,
                     xf,
+                    runs,
                     value: CellValue::Text(text),
                 });
             }
@@ -2888,6 +2941,7 @@ fn parse_sheet_cells(
                     row,
                     col,
                     xf,
+                    runs: None,
                     value: CellValue::Text(text),
                 });
             }
@@ -2903,6 +2957,7 @@ fn parse_sheet_cells(
                     row,
                     col,
                     xf,
+                    runs: None,
                     value: CellValue::Number(v),
                 });
             }
@@ -2918,6 +2973,7 @@ fn parse_sheet_cells(
                     row,
                     col,
                     xf,
+                    runs: None,
                     value: CellValue::Number(decode_rk(rk)),
                 });
             }
@@ -2942,6 +2998,7 @@ fn parse_sheet_cells(
                         col: first + j as u16,
                         xf,
                         value: CellValue::Number(decode_rk(rk)),
+                        runs: None,
                     });
                 }
             }
@@ -2958,6 +3015,7 @@ fn parse_sheet_cells(
                     row,
                     col,
                     xf,
+                    runs: None,
                     value: if is_err {
                         CellValue::Error(val)
                     } else {
@@ -2974,6 +3032,7 @@ fn parse_sheet_cells(
                     col: u16::from_le_bytes([r.data[2], r.data[3]]),
                     xf: u16::from_le_bytes([r.data[4], r.data[5]]),
                     value: CellValue::Blank,
+                    runs: None,
                 });
             }
             REC_MULBLANK => {
@@ -2990,6 +3049,7 @@ fn parse_sheet_cells(
                         col: first + j as u16,
                         xf: u16::from_le_bytes([r.data[o], r.data[o + 1]]),
                         value: CellValue::Blank,
+                        runs: None,
                     });
                 }
             }
@@ -3020,6 +3080,7 @@ fn parse_sheet_cells(
                     row,
                     col,
                     xf,
+                    runs: None,
                     value: CellValue::Formula {
                         cached,
                         rgce,

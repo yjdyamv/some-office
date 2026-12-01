@@ -3032,3 +3032,149 @@ sheet [Rates] A1..A3=[10,20,]
 单测：`write::style_tests::defined_names_land_in_the_name_table`、
 `tests::reads_the_autofilter_range_from_the_sample`（内置名偏移回归）、
 集成测 `crates/officedump/tests/formats.rs::xls_defined_names_read_and_write`。
+
+## 36. 富文本：一个 `SST` 字符串里几种字体
+
+到 §36 之前，`SST` 里的字符串一律两样东西都不带：`SegReader::string()` 读完字符就
+`take(c_run * 4)` 把格式段扔掉，`sst_string()` 也只写「标志 0x01 + UTF-16」。结果是
+Excel 里一个单元格里既有粗体又有大字号时，读出来只是一串纯文本，写出去的也永远只有
+一种字体。
+
+### 36.1 记录形状：`XLUnicodeRichExtendedString`
+
+字符串后面挂着两个可选的尾巴，`grbit` 的两个位各管一个：
+
+| 位 | 名字 | 后面跟什么 |
+|----|------|-----------|
+| `0x01` | `fHighByte` | 字符是 UTF-16LE（我们一直写这个） |
+| `0x04` | `fExtSt` | `cbExtRst u32` + 拼音块 |
+| `0x08` | `fRichSt` | `cRun u16` + `cRun` 个 `(ich u16, ifnt u16)` |
+
+`ich` 是这条字体从第几个字符开始算（前一段的字符沿用上一个字体，第一段的 `ich`
+就是 0），`ifnt` 是工作簿 `FONT` 表的序号。`cRun` 不是「字体个数」而是「变化点
+个数」：`"plain BOLD tail"` 只有 `(6, 粗体)`、`(10, 默认)` 两段也完全合法，Excel
+自己写的是三段（它把 `"tail"` 后面那一格也单列出来）。
+
+读侧：
+
+```rust
+let wb = office_xls::parse(&bytes)?;
+for cell in &wb.sheets[0].cells {
+    if let Some(runs) = &cell.runs {
+        // (起始字符, 那一截的 Font)
+        let (ich, font) = &runs[0];
+        println!("{} 从第 {ich} 个字符起是 {} {}pt", cell.value.text(), font.name, font.size);
+    }
+}
+// 不落进任何单元格的字符串（图例、批注引用……）也能看到原始段：
+let raw = &wb.sst_runs; // Vec<Vec<(u16 ich, u16 ifnt)>>
+```
+
+`Cell.runs` 的字体已经按 `ifnt` 解析成 [`Font`]（粗体、斜体、字号、颜色都在里面）；
+`Workbook::sst_runs` 留的是原始 `(ich, ifnt)`，下标与 `Workbook::sst` 一一对应。
+
+写侧把同样的东西塞进 `Cell::runs`：
+
+```rust
+use office_xls::{Cell, CellValue, Font};
+use office_xls::write::{SheetData, write_workbook};
+
+let plain = Font::default_face();
+let bold = Font { bold: true, ..plain.clone() };
+let big = Font { size: 18.0, colour: Some((0xFF, 0x00, 0x00)), ..plain.clone() };
+let cells = [
+    Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("plain BOLD".into()),
+           runs: Some(vec![(6, bold), (10, plain.clone())]) },
+    Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("big red".into()),
+           runs: Some(vec![(0, big), (3, plain.clone())]) },
+];
+let bytes = write_workbook(&[SheetData::new("Rich", &cells)]);
+```
+
+### 36.2 两条踩过的坑
+
+**（一）富文本的字体永远单独占一个 `FONT` 位置。** 普通单元格的 `XF` 可以复用四个
+基础字形（Arial 10 常规 / 粗 / 常规 / 粗，序号 0..3），富文本的段不行：段里写的
+`ifnt` 走 `BASE_FONTS + FONT_PAIR * i + 1`，也就是 5、7、9…… 因为 Excel **对
+0..3 号字体上的颜色视而不见**——同一个红色字体，挂在 4 号上写出来是黑的，挂到 8 号
+上就是红的（`tools/check_rich.ps1` 逐字符打印 `colour=`，一眼就能看出来）。多几
+条重复的 `FONT` 记录换一个能用的颜色，值得。
+
+**（二）颜色先查默认调色板。** `FONT.icv` 是一个调色板下标，而 Excel 解析它时先查
+56 色的默认表。写侧因此把 `colour_index()` 做成两步：默认表里有（红 10、绿 17、
+白 9……）就写默认下标，默认表里没有的颜色才加一条 `PALETTE` 并从 8 号开始。
+
+这条「落到 `PALETTE`」的路其实**不通**，§36.4 是实测记录：默认表里没有的颜色
+（`#123456`、`#C00000`）在真 Excel 里永远是黑的，段上的字号、粗体、斜体却照常生效。
+所以 `PALETTE` 现在只用来把工作簿写「诚实」——颜色本身能不能显示，取决于它是否在
+默认表里。
+
+> 注意 `PALETTE` 记录本身只有一个「从 8 号起」的语义（§19）。不要为了避免歧义
+> 把 56 色默认表整段写进 `PALETTE`：Excel 会把它们当成 8..63 号重定义，
+> `Workbook::palette` 随即从 1 条变成 57 条，填充色和边框色也一起跟着错位。
+
+### 36.3 真 Excel 读回
+
+`samples/written-rich.xls`（`tools/check_rich.ps1 samples/written-rich.xls`，逐字符
+打印 `Characters(i,1).Font`）：
+
+```
+sheet [Rich] used=A1:A3
+cell A1 [plain BOLD tail] len=15 fonts=2
+   ch1 'p' bold=False italic=False size=10 colour=black(brgb=0)
+   ch7 'B' bold=True  italic=False size=10 colour=black(brgb=0)
+   ch11 ' ' bold=False italic=False size=10 colour=black(brgb=0)
+cell A2 [big red] len=7 fonts=2
+   ch1 'b' bold=False italic=False size=18 colour=#ff0000
+   ch4 ' ' bold=False italic=False size=18 colour=#ff0000
+   ch5 'r' bold=False italic=False size=10 colour=black(brgb=0)
+cell A3 [odd colour] len=10 fonts=2
+   ch1 'o' bold=False italic=True size=14 colour=black(brgb=0)
+   ch6 'o' bold=False italic=True size=14 colour=black(brgb=0)
+   ch7 'l' bold=False italic=False size=10 colour=black(brgb=0)
+   ch10 'r' bold=False italic=False size=10 colour=black(brgb=0)
+```
+
+`#ff0000` 是默认表的第 10 条，逐字符读回来就是红的；A3 的 `#123456` 默认表里没有，
+颜色丢成黑色——但 14pt 斜体照样到达了每一个字符。
+
+### 36.4 没能做到的事：默认表之外的颜色（`PALETTE` / XFEXT）
+
+结论先说：**在 `.xls` 里，不落在 56 色默认表上的颜色，我们写不出去。** 这不是
+`PALETTE` 的字节序或位置问题，是 Excel 的行为，逐条实测：
+
+| 试验 | 结果 |
+|------|------|
+| `PALETTE` 第 8 条写 `#123456`，`FONT.icv=8` | 黑色；`Workbook.Colors(8)` 仍是 Excel 自己的 `#FFFF00` |
+| 同上，再把 `PALETTE` 第 8 条改成别的颜色 | 仍然黑色、`Colors` 仍然不变（记录整条被忽略） |
+| `PALETTE` 截短到 `ccv=1`（只声明 8 号） | 没区别 |
+| 往文件里插一条/十八条 `PALETTE`（改 `lbPlyPos` 后仍然能打开） | 没区别 |
+| 让真 Excel 自己写 `Colors(8)` 并另存（`tools/tmp_pal8.ps1`） | 它写出 `ccv=56` 的 `PALETTE`，第 8 条确实是我们的颜色；再把这条记录里的字节改掉重开，Excel 仍然用旧颜色——**记录本身被缓存/忽略** |
+| 真 Excel 自己用 `Characters(1,3).Font.Color = 0x563412` 上色（`tools/xl-cust.xls`） | 上色成功，但文件里**没有 `PALETTE` 记录**：颜色写在每个 `XF` 的 `0x087D`（XFEXT）记录里 |
+
+`0x087D` 的形状（`tools/xl-cust.xls`，45 字节版）：
+
+```
++00  7d 08 00 00                     记录自身的 ver/instance
++04  00 00 00 00 00 00 00 00 00 00   10 个零字节
++0e  3e 00                           这个 XFEXT 属于哪个 XF（ixfe）
++10  00 00
++12  02 00 0d 00 14 00               「下面一组是字体颜色」的属性块
++18  02 00 00 00                     run 数
++1c  12 34 56 ff                     R G B + ff —— 颜色就在这儿
++20  2e 30 30 5c 29 5f 20 2a 0e 00 05 00 02
+```
+
+我们把这段从 Excel 自己的文件里整段复制、按 ixfe 逐个写进我们的工作簿（`0x087C`
+之后、`0x0293`/`0x0892` 之前，一个 XF 一条，并把 `BOUNDSHEET.lbPlyPos` 全部加上
+插入长度）**文件能打开，颜色仍然不生效**；少写几条、或只改颜色字节，Excel 直接
+拒绝打开（`Office 检测到文件数据有一个问题`）。所以 XFEXT 不是「加一条记录」就能
+用起来的东西，它和 XF 的其余属性块必须整体自洽——这条线目前判定为**不做**。
+
+要不要保留 `PALETTE` 的写入？保留：`Workbook::palette` 读回来至少是文件自己声明的
+颜色，而且默认表里的颜色（红/绿/蓝……）走的仍是正常的 `FONT.icv`，不受影响。
+
+单测：`write::style_tests::rich_runs_land_in_the_shared_string`（写出去再读回来，
+比对 `sst_runs` 的 `ich` 与 `Cell.runs` 的字体）；集成测
+`crates/officedump/tests/formats.rs::xls_rich_text_runs`（`samples/ms/rich.xls` 是
+Excel 自己写的三段字符串，`samples/written-rich.xls` 是我们写的）。

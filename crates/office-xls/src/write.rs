@@ -266,6 +266,9 @@ const FONT_PAIR: u16 = 2;
 const ICV_AUTOMATIC: u16 = 0x7FFF;
 /// `PALETTE` entries replace the default table from this index on.
 const FIRST_PALETTE_INDEX: u16 = 8;
+
+/// Index of the first colour that is *ours*: right after the 56 defaults.
+const FIRST_CUSTOM_INDEX: u16 = FIRST_PALETTE_INDEX;
 const REC_FORMAT: u16 = 0x041E;
 
 /// BIFF8 version word, the one Excel 97-2003 writes.
@@ -306,11 +309,19 @@ fn push_utf16(out: &mut Vec<u8>, s: &str) {
 }
 
 /// `XLUnicodeRichExtendedString` without the rich/extended tails, as used in `SST`.
-fn sst_string(out: &mut Vec<u8>, s: &str) {
+fn sst_string_rich(out: &mut Vec<u8>, s: &str, runs: &[(u16, u16)]) {
     out.extend_from_slice(&(s.chars().count() as u16).to_le_bytes());
-    // Always UTF-16: one code path, and CJK needs no code page.
-    out.push(0x01);
+    // Always UTF-16: one code path, and CJK needs no code page. Bit 3 says the
+    // formatting-run block follows the characters.
+    out.push(if runs.is_empty() { 0x01 } else { 0x09 });
+    if !runs.is_empty() {
+        out.extend_from_slice(&(runs.len() as u16).to_le_bytes());
+    }
     push_utf16(out, s);
+    for (ich, ifnt) in runs {
+        out.extend_from_slice(&ich.to_le_bytes());
+        out.extend_from_slice(&ifnt.to_le_bytes());
+    }
 }
 
 fn rk_number(out: &mut Vec<u8>, row: u16, col: u16, n: f64) {
@@ -376,12 +387,20 @@ fn write_custom_font(out: &mut Vec<u8>, font: &Font, icv: u16) {
     rec(out, REC_FONT, &p);
 }
 
-/// `PALETTE`: our custom colours, from index 8 on. `ccv` may be shorter than the
-/// 56 entries the format allows — the ones we do not name keep their default.
+/// `PALETTE`: only the colours the default table cannot name, from index 8 on.
+///
+/// Excel pins its own colour table and never installs this record — a cell
+/// painted through slot 8 comes back black whatever we declare, and
+/// `Workbook.Colors` still reports Excel's defaults after we patch the record
+/// (`tools/check_rich.ps1`, `tools/tmp_col.ps1`). Keeping the record short is
+/// therefore not a workaround for that; it just keeps the workbook honest.
+/// Never pad it with the defaults: that used to shift the builtin slots, so a
+/// font asking for `#003366` (builtin 56) painted `#3366FF`.
 fn write_palette(out: &mut Vec<u8>, colours: &[(u8, u8, u8)]) {
     let mut p = Vec::new();
-    p.extend_from_slice(&(colours.len() as u16).to_le_bytes());
-    for &(r, g, b) in colours {
+    let full = colours;
+    p.extend_from_slice(&(full.len() as u16).to_le_bytes());
+    for &(r, g, b) in full {
         p.push(r); // red first: the bytes of the little-endian u32 `0x00BBGGRR`
         p.push(g);
         p.push(b);
@@ -809,10 +828,7 @@ fn xf_tail(xf: &XfSpec, palette: &[(u8, u8, u8)]) -> [u8; 16] {
         match colour {
             // 0x40 is Excel's "automatic" for borders (`FONT.icv` uses 0x7FFF).
             None => 0x40,
-            Some(rgb) => {
-                let at = palette.iter().position(|p| *p == rgb).unwrap_or(0);
-                8 + at as u16
-            }
+            Some(rgb) => colour_index(rgb, palette),
         }
     };
     let mut tail = CELL_TAIL;
@@ -840,10 +856,7 @@ fn xf_tail(xf: &XfSpec, palette: &[(u8, u8, u8)]) -> [u8; 16] {
         match colour {
             // 0x40 / 0x41 are the two "automatic" values for fills.
             None => 0x40,
-            Some(rgb) => {
-                let at = palette.iter().position(|p| *p == rgb).unwrap_or(0);
-                8 + at as u16
-            }
+            Some(rgb) => colour_index(rgb, palette),
         }
     };
     tail[14..16].copy_from_slice(
@@ -1251,23 +1264,26 @@ pub fn write_workbook_with<'a>(
     // One SST serves every sheet, so its indexes are global.
     let mut texts: Vec<&str> = Vec::new();
     let mut total = 0usize;
+    // The runs of each unique text, index for index with `texts`. They are only
+    // written out once the font table is known, because a run names a `FONT`.
+    let mut rich: Vec<Option<&crate::RichText>> = Vec::new();
     for sheet in sheets {
         for c in sheet.cells {
             if let CellValue::Text(t) = &c.value {
                 total += 1;
-                if !texts.contains(&t.as_str()) {
-                    texts.push(t);
+                let runs = c.runs.as_ref().filter(|r| !r.is_empty());
+                match texts.iter().position(|x| *x == t.as_str()) {
+                    Some(at) => {
+                        if runs.is_some() && rich[at].is_none() {
+                            rich[at] = runs;
+                        }
+                    }
+                    None => {
+                        texts.push(t);
+                        rich.push(runs);
+                    }
                 }
             }
-        }
-    }
-
-    let mut sst = Vec::new();
-    if !texts.is_empty() {
-        sst.extend_from_slice(&(total as u32).to_le_bytes()); // cstTotal
-        sst.extend_from_slice(&(texts.len() as u32).to_le_bytes()); // cstUnique
-        for t in &texts {
-            sst_string(&mut sst, t);
         }
     }
 
@@ -1324,6 +1340,41 @@ pub fn write_workbook_with<'a>(
         };
         pairs.push((ifmt, ifnt));
     }
+    // Rich-text runs name a font the same way an XF does. They always get a
+    // custom slot (`BASE_FONTS + FONT_PAIR * i + 1`, so index 5 and up) instead
+    // of reusing the four base faces: Excel ignores a *colour* on fonts 0..4 —
+    // a run whose font sat at index 4 came back black in `tools/check_rich.ps1`
+    // while the same face at index 8 stayed red. Bold and italic on a base face
+    // do work, so this costs a few duplicate `FONT` records and nothing else.
+    // Doing it after `pairs` keeps the indices already handed out for `XF`s
+    // stable.
+    let run_ifnts: Vec<Vec<(u16, u16)>> = rich
+        .iter()
+        .map(|runs| {
+            runs.map_or(&[][..], |r| r.as_slice())
+                .iter()
+                .map(|(ich, font)| {
+                    let at = match fonts.iter().position(|f| f == font) {
+                        Some(at) => at,
+                        None => {
+                            fonts.push(font.clone());
+                            fonts.len() - 1
+                        }
+                    };
+                    (*ich, BASE_FONTS + FONT_PAIR * at as u16 + 1)
+                })
+                .collect()
+        })
+        .collect();
+    let mut sst = Vec::new();
+    if !texts.is_empty() {
+        sst.extend_from_slice(&(total as u32).to_le_bytes()); // cstTotal
+        sst.extend_from_slice(&(texts.len() as u32).to_le_bytes()); // cstUnique
+        for (t, runs) in texts.iter().zip(&run_ifnts) {
+            sst_string_rich(&mut sst, t, runs);
+        }
+    }
+
     // A data label's number format is a workbook-level `FORMAT` record as well:
     // the chart only carries its `ifmt`, in the 8-byte form of `0x1051`
     // (`docs/xls.md` §33.10). Custom formats share the same table as the cells'.
@@ -1357,7 +1408,9 @@ pub fn write_workbook_with<'a>(
     };
     for font in &fonts {
         if let Some(c) = font.colour {
-            add_colour(c, &mut palette);
+            if !crate::builtin_palette().contains(&c) {
+                add_colour(c, &mut palette);
+            }
         }
     }
     // Border colours share the same palette (`docs/xls.md` §19).
@@ -1370,12 +1423,16 @@ pub fn write_workbook_with<'a>(
             spec.border.diagonal,
         ] {
             if let Some(c) = border.colour {
-                add_colour(c, &mut palette);
+                if !crate::builtin_palette().contains(&c) {
+                    add_colour(c, &mut palette);
+                }
             }
         }
         // Fill colours live in the same palette (`docs/xls.md` §20).
         for c in [spec.fill.fore, spec.fill.back].into_iter().flatten() {
-            add_colour(c, &mut palette);
+            if !crate::builtin_palette().contains(&c) {
+                add_colour(c, &mut palette);
+            }
         }
     }
     // A conditional format paints with the same palette (`docs/xls.md` §29).
@@ -1388,7 +1445,9 @@ pub fn write_workbook_with<'a>(
                 .chain(borders.into_iter().flatten().map(|b| b.colour))
                 .flatten()
             {
-                add_colour(c, &mut palette);
+                if !crate::builtin_palette().contains(&c) {
+                    add_colour(c, &mut palette);
+                }
             }
         }
     }
@@ -1414,7 +1473,7 @@ pub fn write_workbook_with<'a>(
     let has_charts = sheets.iter().any(|s| !s.charts.is_empty());
     for font in base_fonts().iter().chain(fonts.iter().flat_map(|f| [f, f])) {
         let icv = match font.colour {
-            Some(c) => FIRST_PALETTE_INDEX + palette.iter().position(|p| *p == c).unwrap() as u16,
+            Some(c) => colour_index(c, &palette),
             None => ICV_AUTOMATIC,
         };
         write_custom_font(&mut head, font, icv);
@@ -1429,10 +1488,10 @@ pub fn write_workbook_with<'a>(
             write_custom_font(&mut head, &base_fonts()[0], ICV_AUTOMATIC);
         }
     }
+    write_xfs(&mut head, &formats, &combos, &pairs, &palette);
     if !palette.is_empty() {
         write_palette(&mut head, &palette);
     }
-    write_xfs(&mut head, &formats, &combos, &pairs, &palette);
     // Every comment box lives in one workbook-wide drawing; Excel writes the
     // group just before the string table, so we do too.
     // Every comment box and every chart frame lives in one workbook-wide
@@ -1979,12 +2038,24 @@ fn conditional_tokens(text: &str, anchor: (u16, u16)) -> Vec<u8> {
     crate::formula::to_relative(&rgce, anchor)
 }
 
+/// A colour's `icv`: the default table first (indices 8..=63), then whatever
+/// `PALETTE` entries we had to add. Excel resolves a *font* colour against the
+/// default table before ours — a red run written with a custom `PALETTE` slot 8
+/// came back black in `tools/check_rich.ps1`, and the same file with `icv` 10
+/// came back red, because 10 is the default table's red.
+fn colour_index(colour: (u8, u8, u8), palette: &[(u8, u8, u8)]) -> u16 {
+    match crate::builtin_palette().iter().position(|p| *p == colour) {
+        Some(at) => FIRST_PALETTE_INDEX + at as u16,
+        None => {
+            FIRST_CUSTOM_INDEX + palette.iter().position(|p| *p == colour).unwrap_or_default() as u16
+        }
+    }
+}
+
 /// A colour's index in the sheet palette, or the "automatic" index.
 fn dxf_icv(colour: Option<(u8, u8, u8)>, palette: &[(u8, u8, u8)]) -> u16 {
     match colour {
-        Some(c) => {
-            FIRST_PALETTE_INDEX + palette.iter().position(|p| *p == c).unwrap_or_default() as u16
-        }
+        Some(c) => colour_index(c, palette),
         None => 0x40,
     }
 }
@@ -3325,10 +3396,10 @@ mod tests {
     #[test]
     fn writes_a_workbook_the_reader_accepts() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("写出的单元格".into()) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(1234.5) },
-            Cell { row: 2, col: 0, xf: 0, value: CellValue::Bool(true) },
-            Cell { row: 3, col: 0, xf: 0, value: CellValue::Bool(false) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("写出的单元格".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(1234.5), runs: None },
+            Cell { row: 2, col: 0, xf: 0, value: CellValue::Bool(true), runs: None },
+            Cell { row: 3, col: 0, xf: 0, value: CellValue::Bool(false), runs: None },
         ];
         let bytes = write_minimal("Sheet1", &cells);
         let wb = crate::parse(&bytes).unwrap();
@@ -3345,9 +3416,9 @@ mod tests {
     #[test]
     fn texts_are_deduplicated_in_the_sst() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("same".into()) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("same".into()) },
-            Cell { row: 2, col: 0, xf: 0, value: CellValue::Text("other".into()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("same".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("same".into()), runs: None },
+            Cell { row: 2, col: 0, xf: 0, value: CellValue::Text("other".into()), runs: None },
         ];
         let bytes = write_minimal("S", &cells);
         let wb = crate::parse(&bytes).unwrap();
@@ -3358,9 +3429,9 @@ mod tests {
     #[test]
     fn writes_custom_number_formats() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(45356.0) },
-            Cell { row: 1, col: 0, xf: 1, value: CellValue::Number(0.25) },
-            Cell { row: 2, col: 0, xf: 9, value: CellValue::Number(1234.5) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(45356.0), runs: None },
+            Cell { row: 1, col: 0, xf: 1, value: CellValue::Number(0.25), runs: None },
+            Cell { row: 2, col: 0, xf: 9, value: CellValue::Number(1234.5), runs: None },
         ];
         let bytes = write_with_formats("Fmt", &cells, &["yyyy-mm-dd", "0.00%"]);
         let wb = crate::parse(&bytes).unwrap();
@@ -3376,8 +3447,8 @@ mod tests {
     #[test]
     fn writes_real_formulas() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(10.0) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(20.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(10.0), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(20.0), runs: None },
             Cell {
                 row: 2,
                 col: 0,
@@ -3386,8 +3457,7 @@ mod tests {
                     cached: CachedValue::Number(30.0),
                     rgce: Vec::new(),
                     text: "SUM(A1:A2)".into(),
-                },
-            },
+                }, runs: None },
             Cell {
                 row: 3,
                 col: 0,
@@ -3396,8 +3466,7 @@ mod tests {
                     cached: CachedValue::Number(200.0),
                     rgce: Vec::new(),
                     text: "A1*A2".into(),
-                },
-            },
+                }, runs: None },
         ];
         let bytes = write_minimal("F", &cells);
         let wb = crate::parse(&bytes).unwrap();
@@ -3420,7 +3489,7 @@ mod tests {
     /// bit and every number came out as "General".
     #[test]
     fn cell_xfs_do_not_claim_fstyle() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let bytes = write_with_formats("F", &cells, &["0.00"]);
         let wb = crate::parse(&bytes).unwrap();
         // 16 default XFs + one per format; the last one is what a formatted cell uses.
@@ -3436,7 +3505,7 @@ mod tests {
     /// `ifmt` while reading and falls back to General otherwise.
     #[test]
     fn formats_precede_the_xfs_that_use_them() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let bytes = write_with_formats("F", &cells, &["0.00"]);
         let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
         let fmt_at = stream
@@ -3457,9 +3526,9 @@ mod layout_tests {
 
     fn cells() -> Vec<Cell> {
         vec![
-            Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("title".into()) },
-            Cell { row: 2, col: 0, xf: 15, value: CellValue::Text("left".into()) },
-            Cell { row: 2, col: 2, xf: 15, value: CellValue::Number(42.0) },
+            Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("title".into()), runs: None },
+            Cell { row: 2, col: 0, xf: 15, value: CellValue::Text("left".into()), runs: None },
+            Cell { row: 2, col: 2, xf: 15, value: CellValue::Number(42.0), runs: None },
         ]
     }
 
@@ -3494,8 +3563,8 @@ mod layout_tests {
     #[test]
     fn protection_round_trips() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("locked".into()) },
-            Cell { row: 1, col: 0, xf: 1, value: CellValue::Text("open".into()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("locked".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 1, value: CellValue::Text("open".into()), runs: None },
         ];
         let xfs = [XfSpec::plain(), XfSpec::plain().unlocked()];
         let sheet = SheetData::new("Guard", &cells)
@@ -3514,7 +3583,7 @@ mod layout_tests {
 
     #[test]
     fn hidden_rows_and_columns_round_trip() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()), runs: None }];
         let layout = Layout::default().column(1, 12.0).hide_column(1).hide_column(3).hide_row(1);
         let bytes = write_with_layout("Hidden", &cells, &[], &layout);
         let wb = crate::parse(&bytes).expect("parse back");
@@ -3530,7 +3599,7 @@ mod layout_tests {
 
     #[test]
     fn outline_levels_round_trip() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let layout = Layout::default()
             .group_rows(1, 3, 1)
             .group_rows(2, 3, 2)
@@ -3552,7 +3621,7 @@ mod layout_tests {
 
     #[test]
     fn the_sheet_view_round_trips() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()), runs: None }];
         let layout = Layout::default()
             .gridlines(false)
             .headings(false)
@@ -3582,7 +3651,7 @@ mod sheets_tests {
     use super::*;
 
     fn text(row: u16, s: &str) -> Cell {
-        Cell { row, col: 0, xf: 0, value: CellValue::Text(s.into()) }
+        Cell { row, col: 0, xf: 0, value: CellValue::Text(s.into()), runs: None }
     }
 
     #[test]
@@ -3604,8 +3673,8 @@ mod sheets_tests {
     fn each_sheet_keeps_its_own_number_formats() {
         const DATES: &[&str] = &["yyyy-mm-dd"];
         const PCT: &[&str] = &["0.00%"];
-        let dates = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(45356.0) }];
-        let pct = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.25) }];
+        let dates = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(45356.0), runs: None }];
+        let pct = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.25), runs: None }];
         let bytes = write_workbook(&[
             SheetData::new("Dates", &dates).with_formats(DATES),
             SheetData::new("Pct", &pct).with_formats(PCT),
@@ -3647,10 +3716,40 @@ mod style_tests {
     use super::*;
 
     #[test]
+    fn rich_runs_land_in_the_shared_string() {
+        // Two fonts inside one string: the run table is `(ich, ifnt)` pairs, and
+        // the font they name has to be found again on the way back
+        // (`docs/xls.md` §36).
+        let plain = crate::Font::default_face();
+        let bold = crate::Font { bold: true, ..plain.clone() };
+        let cells = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("plain BOLD tail".into()),
+            runs: Some(vec![(6, bold), (10, plain.clone())]),
+        }];
+        let bytes = write_workbook(&[SheetData::new("S", &cells)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let ichs: Vec<u16> = wb.sst_runs[0].iter().map(|(ich, _)| *ich).collect();
+        assert_eq!(ichs, vec![6, 10]);
+        let runs = wb.sheets[0].cells[0].runs.as_ref().expect("runs read back");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].0, 6);
+        assert!(runs[0].1.bold);
+        assert!(!runs[1].1.bold);
+        // A run never reuses one of the four base faces: Excel ignores a colour
+        // on those, so every run font gets its own slot.
+        for (_, ifnt) in &wb.sst_runs[0] {
+            assert!(*ifnt >= BASE_FONTS, "run font {ifnt} is a base face");
+        }
+    }
+
+    #[test]
     fn defined_names_land_in_the_name_table() {
         let cells = vec![
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(2.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(2.0), runs: None },
         ];
         let names = [
             DefinedNameSpec::new("MyRange", "Sheet1!$A$1:$A$2"),
@@ -3707,13 +3806,13 @@ mod style_tests {
         let fill = Fill {
             pattern: Pattern::DarkGrid,
             fore: Some((0xFF, 0xFF, 0)),
-            back: Some((0, 0, 0xFF)),
+            back: Some((0x11, 0x22, 0x33)),
         };
         let xfs = [XfSpec::plain().fill(fill)];
         let bytes = write_workbook(&[SheetData::new("S", &cells()[..1]).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
         assert_eq!(wb.xfs[wb.sheets[0].cells[0].xf as usize].fill, fill);
-        assert_eq!(wb.palette.len(), 2, "{:?}", wb.palette);
+        assert_eq!(wb.palette.len(), 1, "{:?}", wb.palette);
     }
 
     #[test]
@@ -3741,7 +3840,7 @@ mod style_tests {
         let xfs: Vec<XfSpec> =
             all.iter().map(|p| XfSpec::plain().fill(Fill { pattern: *p, ..Fill::default() })).collect();
         let cells: Vec<Cell> = (0..all.len() as u16)
-            .map(|i| Cell { row: 0, col: i, xf: i, value: CellValue::Text("x".into()) })
+            .map(|i| Cell { row: 0, col: i, xf: i, value: CellValue::Text("x".into()), runs: None })
             .collect();
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
@@ -3753,8 +3852,8 @@ mod style_tests {
 
     fn cells() -> Vec<Cell> {
         vec![
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("header".into()) },
-            Cell { row: 1, col: 0, xf: 1, value: CellValue::Text("body".into()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("header".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 1, value: CellValue::Text("body".into()), runs: None },
         ]
     }
 
@@ -3790,14 +3889,17 @@ mod style_tests {
 
     #[test]
     fn a_custom_colour_becomes_a_palette_entry() {
+        // Red is already default-table entry 10, so it needs no `PALETTE` entry:
+        // Excel resolves a font colour against the default table first, and the
+        // old writer's own colours started at 8 and shifted all of them.
         let red = Font { colour: Some((0xFF, 0x00, 0x00)), ..Font::default_face() };
-        let blue = Font { colour: Some((0x00, 0x00, 0xFF)), ..Font::default_face() };
-        let xfs = [XfSpec::plain().font(red), XfSpec::plain().font(blue)];
+        let odd = Font { colour: Some((0x11, 0x22, 0x33)), ..Font::default_face() };
+        let xfs = [XfSpec::plain().font(red), XfSpec::plain().font(odd)];
         let bytes = write_workbook(&[SheetData::new("S", &cells()).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
-        assert_eq!(wb.palette.len(), 2, "{:?}", wb.palette);
+        assert_eq!(wb.palette.len(), 1, "{:?}", wb.palette);
         assert_eq!(wb.font(wb.sheets[0].cells[0].xf).unwrap().colour, Some((0xFF, 0, 0)));
-        assert_eq!(wb.font(wb.sheets[0].cells[1].xf).unwrap().colour, Some((0, 0, 0xFF)));
+        assert_eq!(wb.font(wb.sheets[0].cells[1].xf).unwrap().colour, Some((0x11, 0x22, 0x33)));
     }
 
     #[test]
@@ -3806,21 +3908,23 @@ mod style_tests {
         // the little-endian u32 `0x00BBGGRR`. Getting this backwards used to
         // pass every round-trip test (both sides were flipped) while Excel
         // painted the "red" cell blue, so pin the bytes themselves.
-        let red = Font { colour: Some((0xC0, 0x00, 0x00)), ..Font::default_face() };
+        let red = Font { colour: Some((0xC0, 0x00, 0x11)), ..Font::default_face() };
         let xfs = [XfSpec::plain().font(red)];
         let bytes = write_workbook(&[SheetData::new("S", &cells()).with_xfs(&xfs)]);
-        let wanted = [0x92, 0x00, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00, 0x00];
+        // `ccv = 1`: `#C00011` is not in the default table (index 10 is
+        // `#FF0000`), so it is the only entry and it lands in slot 8.
+        let wanted = [0x92, 0x00, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x11, 0x00];
         assert!(
             bytes.windows(wanted.len()).any(|w| w == wanted),
-            "PALETTE should hold c0 00 00 00 for #C00000"
+            "PALETTE should hold c0 00 11 00 for #C00011"
         );
     }
 
     #[test]
     fn one_font_record_serves_every_sheet() {
         let bold = XfSpec::plain().font(Font { bold: true, ..Font::default_face() });
-        let a = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("a".into()) }];
-        let b = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("b".into()) }];
+        let a = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("a".into()), runs: None }];
+        let b = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("b".into()), runs: None }];
         let xfs = [bold];
         let bytes = write_workbook(&[
             SheetData::new("A", &a).with_xfs(&xfs),
@@ -3839,7 +3943,7 @@ mod style_tests {
 
     #[test]
     fn print_titles_round_trip() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("titles".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("titles".into()), runs: None }];
         let rows = PrintTitles { rows: Some((0, 0)), cols: None };
         let bytes = write_workbook(&[SheetData::new("Print", &cells).with_print_titles(rows)]);
         assert_eq!(crate::parse(&bytes).unwrap().sheets[0].print_titles, Some(rows));
@@ -3850,7 +3954,7 @@ mod style_tests {
 
     #[test]
     fn print_area_round_trips() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("area".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("area".into()), runs: None }];
         let area = PrintArea { first: (0, 0), last: (4, 2) };
         let bytes = write_workbook(&[SheetData::new("Print", &cells).with_print_area(area)]);
         let wb = crate::parse(&bytes).expect("parse back");
@@ -3862,7 +3966,7 @@ mod style_tests {
 
     #[test]
     fn print_setup_round_trips() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("print".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("print".into()), runs: None }];
         let mut print = PrintSetup::a4();
         print.landscape = true;
         print.left_margin = 0.5;
@@ -3889,7 +3993,7 @@ mod style_tests {
 
     #[test]
     fn hyperlinks_round_trip() {
-        let cells = [Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("click me".into()) }];
+        let cells = [Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("click me".into()), runs: None }];
         let links = [
             Link { row: 1, col: 1, url: "https://example.com/page", text: "click me" },
             Link { row: 4, col: 1, url: "mailto:someone@example.com", text: "" },
@@ -3919,7 +4023,7 @@ mod style_tests {
             company: "Example Ltd".into(),
             ..office_oleps::DocSummary::default()
         };
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()), runs: None }];
         let bytes = write_workbook_with(
             &[SheetData::new("Sheet1", &cells)],
             Some(&summary),
@@ -3932,7 +4036,7 @@ mod style_tests {
 
     #[test]
     fn a_workbook_without_metadata_has_no_property_streams() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()), runs: None }];
         let bytes = write_workbook(&[SheetData::new("Sheet1", &cells)]);
         let cfb = office_cfb::Cfb::parse(bytes.clone()).unwrap();
         assert!(cfb.stream(office_oleps::SUMMARY_STREAM).is_err());
@@ -3945,8 +4049,8 @@ mod style_tests {
     #[test]
     fn autofilter_round_trips() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("name".into()) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("alpha".into()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("name".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("alpha".into()), runs: None },
         ];
         let filter = AutoFilter { first: (0, 0), last: (1, 2) };
         let bytes = write_workbook(&[SheetData::new("F", &cells).with_filter(filter)]);
@@ -3957,8 +4061,8 @@ mod style_tests {
     #[test]
     fn validations_round_trip() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("red".into()) },
-            Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(4.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("red".into()), runs: None },
+            Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(4.0), runs: None },
         ];
         let choices = ["red", "green", "blue"];
         let rules = [
@@ -3990,8 +4094,8 @@ mod style_tests {
     #[test]
     fn comments_round_trip() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("first".into()) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second".into()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("first".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second".into()), runs: None },
         ];
         let notes = [
             CommentSpec::new(0, 0, "look at this").author("bob"),
@@ -4015,7 +4119,7 @@ here");
 
     #[test]
     fn a_sheet_without_comments_has_no_note_records() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let sheet = SheetData::new("Plain", &cells);
         let bytes = write_workbook(&[sheet]);
         let wb = crate::parse(&bytes).unwrap();
@@ -4024,7 +4128,7 @@ here");
 
     #[test]
     fn conditional_formats_round_trip() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(50.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(50.0), runs: None }];
         let rules = [
             ConditionalSpec::compare(
                 (0, 0),
@@ -4069,7 +4173,7 @@ here");
 
     #[test]
     fn a_workbook_without_conditions_has_no_condfmt_records() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let bytes = write_workbook(&[SheetData::new("N", &cells)]);
         assert!(!bytes.windows(2).any(|w| w == [0xB0, 0x01] || w == [0xB1, 0x01]));
         let wb = crate::parse(&bytes).expect("parse back");
@@ -4079,9 +4183,9 @@ here");
     #[test]
     fn a_chart_brings_a_drawing_group_a_frame_and_its_substream() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Month".into()) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("Jan".into()) },
-            Cell { row: 1, col: 1, xf: 0, value: CellValue::Number(10.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Month".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("Jan".into()), runs: None },
+            Cell { row: 1, col: 1, xf: 0, value: CellValue::Number(10.0), runs: None },
         ];
         let charts = [ChartSpec::new(ChartKind::Line, (1, 1, 1, 1), (4, 0))
             .title("CHART-TITLE")
@@ -4123,7 +4227,7 @@ here");
     /// the template's "number the points" link into a real cell range.
     #[test]
     fn a_chart_round_trips_its_cell_ranges() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0))
             .categories(1, 6, 0)
             .title("RANGES")];
@@ -4142,7 +4246,7 @@ here");
 
     #[test]
     fn a_chart_can_pin_its_value_axis() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let charts =
             [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0)).axis(7.0, 123.0, 11.0)];
         let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
@@ -4166,7 +4270,7 @@ here");
 
     #[test]
     fn a_chart_can_draw_a_legend() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Pie, (1, 6, 1, 1), (2, 0))
             .series("Sales")
             .title("WITH-LEGEND")
@@ -4191,7 +4295,7 @@ here");
     fn a_chart_can_carry_its_own_numbers() {
         // No cells at all: the series' data rides in the trailing literal-data
         // group, so the sheet only needs the chart anchors (docs/xls.md §33.14).
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
             .inline(&[5.0, 15.0, 25.0])
             .inline_categories(&["alpha", "beta", "gamma"])
@@ -4227,7 +4331,7 @@ here");
         // Each extra series needs its own block of `Series` records beside the
         // first, and every cached point says which series it belongs to
         // (docs/xls.md §33.14).
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
             .inline(&[5.0, 15.0])
             .inline_categories(&["alpha", "beta"])
@@ -4257,7 +4361,7 @@ here");
 
     #[test]
     fn a_chart_can_print_its_data_labels() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0))
             .series("Sales")
             .title("WITH-LABELS")
@@ -4273,7 +4377,7 @@ here");
 
     #[test]
     fn a_label_format_becomes_a_format_record() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.125) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.125), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Bar, (1, 6, 1, 1), (2, 0))
             .series("Sales")
             .legend()
@@ -4294,8 +4398,8 @@ here");
         // A scatter series links its Y values with `id = 1` and its X values
         // with `id = 2`, so `values`/`categories` carry them as they are.
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) },
-            Cell { row: 0, col: 1, xf: 0, value: CellValue::Number(10.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Number(10.0), runs: None },
         ];
         let charts = [ChartSpec::new(ChartKind::Scatter, (1, 6, 1, 1), (2, 0))
             .categories(1, 6, 0)
@@ -4316,8 +4420,8 @@ here");
     #[test]
     fn a_radar_chart_round_trips() {
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Cat".into()) },
-            Cell { row: 0, col: 1, xf: 0, value: CellValue::Number(10.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Cat".into()), runs: None },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Number(10.0), runs: None },
         ];
         let charts = [ChartSpec::new(ChartKind::Radar, (1, 6, 1, 1), (2, 0))
             .categories(1, 6, 0)
@@ -4334,7 +4438,7 @@ here");
 
     #[test]
     fn two_charts_get_two_frames_and_two_substreams() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let charts = [
             ChartSpec::new(ChartKind::Line, (0, 0, 0, 0), (2, 0)).title("FIRST"),
             ChartSpec::new(ChartKind::Pie, (0, 0, 0, 0), (2, 4)).title("SECOND"),
@@ -4391,7 +4495,7 @@ here");
     #[test]
     fn a_picture_round_trips_through_the_drawing_group() {
         let image = crate::picture::tests::pixel_png();
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("p".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("p".into()), runs: None }];
         let pictures = [PictureSpec::new(&image, (2, 1), (3, 2))];
         let bytes =
             write_workbook(&[SheetData::new("Pics", &cells).with_pictures(&pictures)]);
@@ -4419,7 +4523,7 @@ here");
     #[test]
     fn two_pictures_get_two_frames_and_two_objects() {
         let image = crate::picture::tests::pixel_png();
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let pictures = [
             PictureSpec::new(&image, (0, 0), (2, 2)),
             PictureSpec::new(&image, (6, 3), (2, 2)),
@@ -4470,7 +4574,7 @@ here");
         // Excel keeps every shape of a sheet in one `DgContainer`; a picture in
         // a container of its own makes the file unopenable (`docs/xls.md` §34).
         let image = crate::picture::tests::pixel_png();
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let pictures = [PictureSpec::new(&image, (1, 1), (2, 2))];
         let charts = [ChartSpec::new(ChartKind::Column, (0, 3, 5, 5), (2, 6)).title("PIC")];
         let bytes = write_workbook(&[SheetData::new("M", &cells)
@@ -4507,8 +4611,7 @@ here");
             row: 0,
             col: 0,
             xf: 0,
-            value: CellValue::Text(text.to_string()),
-        };
+            value: CellValue::Text(text.to_string()), runs: None };
         let cells = [cell("here")];
         let other = [cell("there")];
         let sheets = [
@@ -4538,7 +4641,7 @@ here");
     #[test]
     fn a_picture_next_to_a_comment_keeps_both() {
         let image = crate::picture::tests::pixel_png();
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let comments = [CommentSpec { row: 0, col: 2, author: "me", text: "note" }];
         let pictures = [PictureSpec::new(&image, (5, 1), (2, 2))];
         let bytes = write_workbook(&[SheetData::new("M", &cells)
@@ -4565,13 +4668,14 @@ here");
 
     #[test]
     fn a_workbook_without_a_chart_has_no_drawing_group() {
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let bytes = write_workbook(&[SheetData::new("N", &cells)]);
         assert!(!bytes.windows(2).any(|w| w == [0xEB, 0x00]));
     }
 
     #[test]
     fn borders_round_trip() {
+        // Red is default-table entry 10, so a red border writes no `PALETTE`.
         let red = Border::thin().colour((0xFF, 0x00, 0x00));
         let xfs = [XfSpec::plain().border(BoxBorder {
             left: red,
@@ -4579,7 +4683,7 @@ here");
             bottom: Border::new(BorderStyle::Double),
             ..BoxBorder::default()
         })];
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("b".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("b".into()), runs: None }];
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
         let b = wb.xfs[wb.sheets[0].cells[0].xf as usize].border;
@@ -4589,7 +4693,7 @@ here");
         assert_eq!(b.top.colour, None, "automatic border colour");
         assert_eq!(b.bottom.style, BorderStyle::Double);
         assert_eq!(b.right.style, BorderStyle::None);
-        assert_eq!(wb.palette.len(), 1, "{:?}", wb.palette);
+        assert!(wb.palette.is_empty(), "{:?}", wb.palette);
     }
 
     #[test]
@@ -4608,7 +4712,7 @@ here");
             .map(|s| XfSpec::plain().border(BoxBorder::all(Border::new(*s))))
             .collect();
         let cells: Vec<Cell> = (0..styles.len() as u16)
-            .map(|i| Cell { row: i, col: 0, xf: i, value: CellValue::Text("x".into()) })
+            .map(|i| Cell { row: i, col: 0, xf: i, value: CellValue::Text("x".into()), runs: None })
             .collect();
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
@@ -4631,7 +4735,7 @@ here");
                 diagonal_down: true,
                 ..BoxBorder::default()
             })];
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("a".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("a".into()), runs: None }];
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
         let xf = wb.xfs[wb.sheets[0].cells[0].xf as usize];
@@ -4655,7 +4759,7 @@ here");
             XfSpec::plain().stacked(),
         ];
         let cells: Vec<Cell> = (0..xfs.len() as u16)
-            .map(|i| Cell { row: i, col: 0, xf: i, value: CellValue::Text("x".into()) })
+            .map(|i| Cell { row: i, col: 0, xf: i, value: CellValue::Text("x".into()), runs: None })
             .collect();
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
@@ -4673,7 +4777,7 @@ here");
     #[test]
     fn custom_faces_occupy_two_records() {
         let xfs = [XfSpec::plain().font(Font { size: 14.0, ..Font::default_face() })];
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("big".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("big".into()), runs: None }];
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
         // Four base faces, then the custom face twice (`FONT_PAIR`, §18).
@@ -4689,7 +4793,7 @@ here");
     fn format_and_font_combine_in_one_xf() {
         const CODES: &[&str] = &["0.00%"];
         let xfs = [XfSpec::format(CODES[0]).font(Font { bold: true, ..Font::default_face() })];
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.25) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(0.25), runs: None }];
         let bytes = write_workbook(&[SheetData::new("S", &cells).with_xfs(&xfs)]);
         let wb = crate::parse(&bytes).expect("parse back");
         let cell = &wb.sheets[0].cells[0];

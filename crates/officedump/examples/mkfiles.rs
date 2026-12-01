@@ -157,10 +157,10 @@ fn main() {
 
     use office_xls::{Cell, CellValue};
     let cells = vec![
-        Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("WRITER-XLS-001".into()) },
-        Cell { row: 1, col: 0, xf: 15, value: CellValue::Number(1234.5) },
-        Cell { row: 2, col: 0, xf: 15, value: CellValue::Number(42.0) },
-        Cell { row: 3, col: 0, xf: 15, value: CellValue::Bool(true) },
+        Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("WRITER-XLS-001".into()), runs: None },
+        Cell { row: 1, col: 0, xf: 15, value: CellValue::Number(1234.5), runs: None },
+        Cell { row: 2, col: 0, xf: 15, value: CellValue::Number(42.0), runs: None },
+        Cell { row: 3, col: 0, xf: 15, value: CellValue::Bool(true), runs: None },
     ];
     // A table: paragraphs whose mark is the cell mark, plus a row-end mark
     // carrying TDefTable.
@@ -736,8 +736,7 @@ fn main() {
             row: 0,
             col: 0,
             xf: 15,
-            value: office_xls::CellValue::Text("XLS-META-001".into()),
-        }];
+            value: office_xls::CellValue::Text("XLS-META-001".into()), runs: None }];
         let sheet = SheetData::new("Ledger", &cells);
         let bytes = write_workbook_with(&[sheet], Some(&summary), Some(&doc_summary));
         std::fs::write("samples/written-xls-metadata.xls", &bytes).unwrap();
@@ -771,9 +770,8 @@ fn main() {
                 row: 0,
                 col: 0,
                 xf: 15,
-                value: office_xls::CellValue::Text("PRINT-XLS-001".into()),
-            },
-            office_xls::Cell { row: 1, col: 0, xf: 15, value: office_xls::CellValue::Number(42.0) },
+                value: office_xls::CellValue::Text("PRINT-XLS-001".into()), runs: None },
+            office_xls::Cell { row: 1, col: 0, xf: 15, value: office_xls::CellValue::Number(42.0), runs: None },
         ];
         let mut print = office_xls::PrintSetup::a4();
         print.landscape = true;
@@ -869,11 +867,12 @@ fn main() {
             rgce: Vec::new(),
             text: text.into(),
         },
+        runs: None,
     };
     let cells = vec![
-        Cell { row: 0, col: 0, xf: 15, value: CellValue::Number(10.0) },
-        Cell { row: 1, col: 0, xf: 15, value: CellValue::Number(20.0) },
-        Cell { row: 2, col: 0, xf: 15, value: CellValue::Number(1234.5678) },
+        Cell { row: 0, col: 0, xf: 15, value: CellValue::Number(10.0), runs: None },
+        Cell { row: 1, col: 0, xf: 15, value: CellValue::Number(20.0), runs: None },
+        Cell { row: 2, col: 0, xf: 15, value: CellValue::Number(1234.5678), runs: None },
         formula(0, "A1+A2", 30.0),
         formula(1, "A1*A2", 200.0),
         formula(2, "ROUND(A3,1)", 1234.6),
@@ -885,10 +884,10 @@ fn main() {
     println!("samples/written-formulas.xls ({} bytes)", xls.len());
 
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(45356.0) },
-        Cell { row: 1, col: 0, xf: 1, value: CellValue::Number(0.25) },
-        Cell { row: 2, col: 0, xf: 2, value: CellValue::Number(1234.5) },
-        Cell { row: 3, col: 0, xf: 3, value: CellValue::Number(-42.0) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(45356.0), runs: None },
+        Cell { row: 1, col: 0, xf: 1, value: CellValue::Number(0.25), runs: None },
+        Cell { row: 2, col: 0, xf: 2, value: CellValue::Number(1234.5), runs: None },
+        Cell { row: 3, col: 0, xf: 3, value: CellValue::Number(-42.0), runs: None },
     ];
     let xls = office_xls::write_with_formats(
         "Formats",
@@ -954,10 +953,10 @@ fn main() {
     // Sheet furniture: a merged title, two column widths, two row heights and
     // frozen panes (docs/xls.md §15.4).
     let cells = [
-        Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("WRITER-XLS-LAYOUT".into()) },
-        Cell { row: 2, col: 0, xf: 15, value: CellValue::Text("left".into()) },
-        Cell { row: 2, col: 1, xf: 15, value: CellValue::Number(42.0) },
-        Cell { row: 2, col: 2, xf: 15, value: CellValue::Text("wide".into()) },
+        Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("WRITER-XLS-LAYOUT".into()), runs: None },
+        Cell { row: 2, col: 0, xf: 15, value: CellValue::Text("left".into()), runs: None },
+        Cell { row: 2, col: 1, xf: 15, value: CellValue::Number(42.0), runs: None },
+        Cell { row: 2, col: 2, xf: 15, value: CellValue::Text("wide".into()), runs: None },
     ];
     let layout = office_xls::write::Layout::default()
         .merge(0, 0, 0, 2)
@@ -1125,9 +1124,9 @@ fn main() {
     // A sheet with a hidden column and a hidden row.
     {
         let cells = vec![
-            Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("A1".into()) },
-            Cell { row: 0, col: 1, xf: 15, value: CellValue::Text("hidden column".into()) },
-            Cell { row: 1, col: 0, xf: 15, value: CellValue::Text("hidden row".into()) },
+            Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("A1".into()), runs: None },
+            Cell { row: 0, col: 1, xf: 15, value: CellValue::Text("hidden column".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 15, value: CellValue::Text("hidden row".into()), runs: None },
         ];
         let layout = office_xls::write::Layout::default()
             .column(1, 12.0)
@@ -1143,7 +1142,7 @@ fn main() {
     {
         use office_xls::write::{write_with_layout, Layout};
         let cells: Vec<Cell> = (0..8u16)
-            .map(|row| Cell { row, col: 0, xf: 0, value: CellValue::Number(f64::from(row) + 1.0) })
+            .map(|row| Cell { row, col: 0, xf: 0, value: CellValue::Number(f64::from(row) + 1.0), runs: None })
             .collect();
         let layout = Layout::default()
             .group_rows(1, 3, 1)
@@ -1159,7 +1158,7 @@ fn main() {
     // (docs/xls.md §31).
     {
         use office_xls::write::{write_with_layout, Layout};
-        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("VIEW-001".into()) }];
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("VIEW-001".into()), runs: None }];
         let layout = Layout::default()
             .gridlines(false)
             .headings(false)
@@ -1173,8 +1172,8 @@ fn main() {
     // A protected sheet: A1 stays locked, A2 is marked unlocked.
     {
         let cells = vec![
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("locked".into()) },
-            Cell { row: 1, col: 0, xf: 1, value: CellValue::Number(0.5) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("locked".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 1, value: CellValue::Number(0.5), runs: None },
         ];
         // The unlocked entry also carries a number format, so the sample shows
         // that clearing the lock bits does not cost the format.
@@ -1197,8 +1196,8 @@ fn main() {
             .flat_map(|row| {
                 let value = 10.0 + 10.0 * f64::from(row);
                 [
-                    Cell { row, col: 0, xf: 0, value: CellValue::Number(value) },
-                    Cell { row, col: 1, xf: 0, value: CellValue::Number(value) },
+                    Cell { row, col: 0, xf: 0, value: CellValue::Number(value), runs: None },
+                    Cell { row, col: 1, xf: 0, value: CellValue::Number(value), runs: None },
                 ]
             })
             .collect();
@@ -1235,9 +1234,9 @@ fn main() {
     {
         use office_xls::write::{CommentSpec, SheetData};
         let cells = [
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("remark target".into()) },
-            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second target".into()) },
-            Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(42.0) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("remark target".into()), runs: None },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second target".into()), runs: None },
+            Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(42.0), runs: None },
         ];
         let notes = [
             CommentSpec::new(0, 0, "first remark").author("bob"),
@@ -1269,16 +1268,14 @@ line two").author("amy"),
             row,
             col,
             xf: 0,
-            value: CellValue::Text(text.to_string()),
-        })
+            value: CellValue::Text(text.to_string()), runs: None })
         .collect();
         for row in 1u16..=6 {
             cells.push(Cell {
                 row,
                 col: 1,
                 xf: 0,
-                value: CellValue::Number(f64::from(row) * 10.0),
-            });
+                value: CellValue::Number(f64::from(row) * 10.0), runs: None });
         }
         let charts = [
             ChartSpec::new(ChartKind::Line, (1, 6, 1, 1), (8, 0))
@@ -1306,8 +1303,7 @@ line two").author("amy"),
             row: 0,
             col: 0,
             xf: 0,
-            value: CellValue::Text("no cells needed".to_string()),
-        }];
+            value: CellValue::Text("no cells needed".to_string()), runs: None }];
         let charts = [
             ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
                 .inline(&[5.0, 15.0, 25.0, 35.0])
@@ -1335,8 +1331,7 @@ line two").author("amy"),
             row: 0,
             col: 0,
             xf: 0,
-            value: CellValue::Text("three literal series".to_string()),
-        }];
+            value: CellValue::Text("three literal series".to_string()), runs: None }];
         let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
             .inline(&[5.0, 15.0, 25.0, 35.0])
             .inline_categories(&["alpha", "beta", "gamma", "delta"])
@@ -1361,8 +1356,7 @@ line two").author("amy"),
                 row,
                 col: 0,
                 xf: 0,
-                value: CellValue::Number(value),
-            })
+                value: CellValue::Number(value), runs: None })
             .collect();
         let rates: Vec<Cell> = [(0u16, 10.0), (1, 20.0)]
             .into_iter()
@@ -1370,8 +1364,7 @@ line two").author("amy"),
                 row,
                 col: 0,
                 xf: 0,
-                value: CellValue::Number(value),
-            })
+                value: CellValue::Number(value), runs: None })
             .collect();
         let names = [
             DefinedNameSpec::new("MyRange", "Data!$A$1:$B$3"),
@@ -1389,6 +1382,53 @@ line two").author("amy"),
         println!("samples/written-names.xls ({} bytes)", xls.len());
     }
 
+    // Rich text: one shared string, several fonts inside it. A run names a
+    // `FONT` record; the text before the first run keeps the cell's own font
+    // (docs/xls.md §36).
+    {
+        use office_xls::write::SheetData;
+        use office_xls::Font;
+        let plain = Font::default_face();
+        let bold = Font { bold: true, ..plain.clone() };
+        let big_red =
+            Font { size: 18.0, colour: Some((0xFF, 0x00, 0x00)), ..plain.clone() };
+        // A colour the 56-entry default table cannot name: Excel pins its own
+        // table, so this one comes back black (docs/xls.md §36.4). The size and
+        // the italic still arrive, which is why the run is worth keeping.
+        let odd = Font {
+            size: 14.0,
+            italic: true,
+            colour: Some((0x12, 0x34, 0x56)),
+            ..plain.clone()
+        };
+        let cells = [
+            Cell {
+                row: 0,
+                col: 0,
+                xf: 0,
+                value: CellValue::Text("plain BOLD tail".into()),
+                runs: Some(vec![(6, bold.clone()), (10, plain.clone())]),
+            },
+            Cell {
+                row: 1,
+                col: 0,
+                xf: 0,
+                value: CellValue::Text("big red".into()),
+                runs: Some(vec![(0, big_red), (4, plain.clone())]),
+            },
+            Cell {
+                row: 2,
+                col: 0,
+                xf: 0,
+                value: CellValue::Text("odd colour".into()),
+                runs: Some(vec![(0, odd), (6, plain.clone())]),
+            },
+        ];
+        let xls = office_xls::write::write_workbook(&[SheetData::new("Rich", &cells)]);
+        std::fs::write("samples/written-rich.xls", &xls).unwrap();
+        println!("samples/written-rich.xls ({} bytes)", xls.len());
+    }
+
     // Data labels: the label block lives inside the series, so it comes from
     // the template like the legend does; a label's custom number format is a
     // workbook-level `FORMAT` record the chart points at (docs/xls.md §33.10).
@@ -1400,22 +1440,19 @@ line two").author("amy"),
                 row,
                 col,
                 xf: 0,
-                value: CellValue::Text(text.to_string()),
-            })
+                value: CellValue::Text(text.to_string()), runs: None })
             .collect();
         for row in 1u16..=3 {
             cells.push(Cell {
                 row,
                 col: 0,
                 xf: 0,
-                value: CellValue::Text(format!("Q{row}")),
-            });
+                value: CellValue::Text(format!("Q{row}")), runs: None });
             cells.push(Cell {
                 row,
                 col: 1,
                 xf: 0,
-                value: CellValue::Number(f64::from(row) * 0.125),
-            });
+                value: CellValue::Number(f64::from(row) * 0.125), runs: None });
         }
         let charts = [
             ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (6, 0))
@@ -1440,17 +1477,16 @@ line two").author("amy"),
     {
         use office_xls::write::{ChartKind, ChartSpec, SheetData};
         let mut cells = vec![
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("X".to_string()) },
-            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Y".to_string()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("X".to_string()), runs: None },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Y".to_string()), runs: None },
         ];
         for row in 1u16..=6 {
-            cells.push(Cell { row, col: 0, xf: 0, value: CellValue::Number(f64::from(row)) });
+            cells.push(Cell { row, col: 0, xf: 0, value: CellValue::Number(f64::from(row)), runs: None });
             cells.push(Cell {
                 row,
                 col: 1,
                 xf: 0,
-                value: CellValue::Number(f64::from(row) * 10.0),
-            });
+                value: CellValue::Number(f64::from(row) * 10.0), runs: None });
         }
         let charts = [
             ChartSpec::new(ChartKind::Scatter, (1, 6, 1, 1), (8, 0))
@@ -1474,22 +1510,20 @@ line two").author("amy"),
     {
         use office_xls::write::{ChartKind, ChartSpec, SheetData};
         let mut cells = vec![
-            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Cat".to_string()) },
-            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Sales".to_string()) },
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Cat".to_string()), runs: None },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Sales".to_string()), runs: None },
         ];
         for row in 1u16..=6 {
             cells.push(Cell {
                 row,
                 col: 0,
                 xf: 0,
-                value: CellValue::Text(format!("M{}", row + 1)),
-            });
+                value: CellValue::Text(format!("M{}", row + 1)), runs: None });
             cells.push(Cell {
                 row,
                 col: 1,
                 xf: 0,
-                value: CellValue::Number(f64::from(row) * 10.0),
-            });
+                value: CellValue::Number(f64::from(row) * 10.0), runs: None });
         }
         let charts = [
             ChartSpec::new(ChartKind::Radar, (1, 6, 1, 1), (8, 0))
@@ -1515,14 +1549,12 @@ line two").author("amy"),
             row: 0,
             col: 0,
             xf: 0,
-            value: CellValue::Text("on the visible sheet".to_string()),
-        }];
+            value: CellValue::Text("on the visible sheet".to_string()), runs: None }];
         let hidden_cells = [Cell {
             row: 0,
             col: 0,
             xf: 0,
-            value: CellValue::Text("on the hidden sheet".to_string()),
-        }];
+            value: CellValue::Text("on the hidden sheet".to_string()), runs: None }];
         let sheets = [
             office_xls::write::SheetData::new("Visible", &cells),
             office_xls::write::SheetData::new("Hidden", &hidden_cells).hidden(),
@@ -1539,8 +1571,7 @@ line two").author("amy"),
             row: 0,
             col: 0,
             xf: 0,
-            value: CellValue::Text("a picture below".to_string()),
-        }];
+            value: CellValue::Text("a picture below".to_string()), runs: None }];
         let pictures = [office_xls::write::PictureSpec::new(&png, (2, 1), (3, 2))];
         let sheet = office_xls::write::SheetData::new("Picture", &cells).with_pictures(&pictures);
         let xls = office_xls::write::write_workbook(&[sheet]);
@@ -1553,15 +1584,15 @@ line two").author("amy"),
     let first = [
         // `xf` indexes the sheet's `formats`; 15 is past the end, so the
         // title stays General (docs/xls.md §17).
-        Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("WRITER-XLS-SHEETS".into()) },
-        Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(45356.0) },
-        Cell { row: 2, col: 0, xf: 1, value: CellValue::Number(0.25) },
+        Cell { row: 0, col: 0, xf: 15, value: CellValue::Text("WRITER-XLS-SHEETS".into()), runs: None },
+        Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(45356.0), runs: None },
+        Cell { row: 2, col: 0, xf: 1, value: CellValue::Number(0.25), runs: None },
     ];
     let second = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("second sheet".into()) },
-        Cell { row: 1, col: 0, xf: 0, value: CellValue::Bool(true) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("second sheet".into()), runs: None },
+        Cell { row: 1, col: 0, xf: 0, value: CellValue::Bool(true), runs: None },
     ];
-    let third = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(3.0) }];
+    let third = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(3.0), runs: None }];
     let xls = office_xls::write::write_workbook(&[
         office_xls::write::SheetData::new("First", &first)
             .with_formats(&["yyyy-mm-dd", "0.00%"]),
@@ -1577,10 +1608,10 @@ line two").author("amy"),
     use office_xls::write::XfSpec;
     use office_xls::Font;
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("WRITER-XLS-STYLES".into()) },
-        Cell { row: 1, col: 0, xf: 1, value: CellValue::Text("italic 14pt".into()) },
-        Cell { row: 2, col: 0, xf: 2, value: CellValue::Text("red".into()) },
-        Cell { row: 3, col: 0, xf: 3, value: CellValue::Number(0.25) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("WRITER-XLS-STYLES".into()), runs: None },
+        Cell { row: 1, col: 0, xf: 1, value: CellValue::Text("italic 14pt".into()), runs: None },
+        Cell { row: 2, col: 0, xf: 2, value: CellValue::Text("red".into()), runs: None },
+        Cell { row: 3, col: 0, xf: 3, value: CellValue::Number(0.25), runs: None },
     ];
     let xfs = [
         XfSpec::plain().font(Font { bold: true, size: 14.0, ..Font::default_face() }),
@@ -1597,16 +1628,16 @@ line two").author("amy"),
     // Borders and alignment (docs/xls.md §19).
     use office_xls::{Align, Border, BorderStyle, BoxBorder, VAlign};
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("boxed".into()) },
-        Cell { row: 2, col: 0, xf: 1, value: CellValue::Text("thick".into()) },
-        Cell { row: 4, col: 0, xf: 2, value: CellValue::Text("underline".into()) },
-        Cell { row: 6, col: 0, xf: 3, value: CellValue::Text("centred and wrapped text".into()) },
-        Cell { row: 8, col: 0, xf: 4, value: CellValue::Text("indented".into()) },
-        Cell { row: 10, col: 0, xf: 5, value: CellValue::Text("red edge".into()) },
-        Cell { row: 0, col: 2, xf: 6, value: CellValue::Text("diagonal".into()) },
-        Cell { row: 12, col: 0, xf: 7, value: CellValue::Text("turned 45".into()) },
-        Cell { row: 14, col: 0, xf: 8, value: CellValue::Text("turned -45".into()) },
-        Cell { row: 16, col: 0, xf: 9, value: CellValue::Text("stacked".into()) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("boxed".into()), runs: None },
+        Cell { row: 2, col: 0, xf: 1, value: CellValue::Text("thick".into()), runs: None },
+        Cell { row: 4, col: 0, xf: 2, value: CellValue::Text("underline".into()), runs: None },
+        Cell { row: 6, col: 0, xf: 3, value: CellValue::Text("centred and wrapped text".into()), runs: None },
+        Cell { row: 8, col: 0, xf: 4, value: CellValue::Text("indented".into()), runs: None },
+        Cell { row: 10, col: 0, xf: 5, value: CellValue::Text("red edge".into()), runs: None },
+        Cell { row: 0, col: 2, xf: 6, value: CellValue::Text("diagonal".into()), runs: None },
+        Cell { row: 12, col: 0, xf: 7, value: CellValue::Text("turned 45".into()), runs: None },
+        Cell { row: 14, col: 0, xf: 8, value: CellValue::Text("turned -45".into()), runs: None },
+        Cell { row: 16, col: 0, xf: 9, value: CellValue::Text("stacked".into()), runs: None },
     ];
     let xfs = [
         XfSpec::plain().border(BoxBorder::thin_box()),
@@ -1638,11 +1669,11 @@ line two").author("amy"),
     // ---- .xls cell fills ---------------------------------------------------
     use office_xls::write::{Fill, Pattern};
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("solid red".into()) },
-        Cell { row: 2, col: 0, xf: 1, value: CellValue::Text("grey 50%".into()) },
-        Cell { row: 4, col: 0, xf: 2, value: CellValue::Text("dark grid".into()) },
-        Cell { row: 6, col: 0, xf: 3, value: CellValue::Text("light trellis".into()) },
-        Cell { row: 8, col: 0, xf: 4, value: CellValue::Text("no fill".into()) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("solid red".into()), runs: None },
+        Cell { row: 2, col: 0, xf: 1, value: CellValue::Text("grey 50%".into()), runs: None },
+        Cell { row: 4, col: 0, xf: 2, value: CellValue::Text("dark grid".into()), runs: None },
+        Cell { row: 6, col: 0, xf: 3, value: CellValue::Text("light trellis".into()), runs: None },
+        Cell { row: 8, col: 0, xf: 4, value: CellValue::Text("no fill".into()), runs: None },
     ];
     let xfs = [
         XfSpec::plain().fill(Fill::solid((0xFF, 0x00, 0x00))),
@@ -1674,9 +1705,9 @@ line two").author("amy"),
     // ---- .xls hyperlinks ---------------------------------------------------
     use office_xls::write::Link;
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("links below".into()) },
-        Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("example.com".into()) },
-        Cell { row: 3, col: 1, xf: 0, value: CellValue::Text("mail us".into()) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("links below".into()), runs: None },
+        Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("example.com".into()), runs: None },
+        Cell { row: 3, col: 1, xf: 0, value: CellValue::Text("mail us".into()), runs: None },
     ];
     let links = [
         Link { row: 1, col: 1, url: "https://example.com/page", text: "example.com" },
@@ -1692,12 +1723,12 @@ line two").author("amy"),
     // ---- .xls data validation ---------------------------------------------
     use office_xls::write::ValidationSpec;
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("green".into()) },
-        Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(4.0) },
-        Cell { row: 4, col: 0, xf: 0, value: CellValue::Text("beta".into()) },
-        Cell { row: 0, col: 3, xf: 0, value: CellValue::Text("alpha".into()) },
-        Cell { row: 1, col: 3, xf: 0, value: CellValue::Text("beta".into()) },
-        Cell { row: 2, col: 3, xf: 0, value: CellValue::Text("gamma".into()) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("green".into()), runs: None },
+        Cell { row: 2, col: 0, xf: 0, value: CellValue::Number(4.0), runs: None },
+        Cell { row: 4, col: 0, xf: 0, value: CellValue::Text("beta".into()), runs: None },
+        Cell { row: 0, col: 3, xf: 0, value: CellValue::Text("alpha".into()), runs: None },
+        Cell { row: 1, col: 3, xf: 0, value: CellValue::Text("beta".into()), runs: None },
+        Cell { row: 2, col: 3, xf: 0, value: CellValue::Text("gamma".into()), runs: None },
     ];
     let choices = ["red", "green", "blue"];
     let rules = [
@@ -1717,18 +1748,18 @@ line two").author("amy"),
     // ---- .xls AutoFilter ---------------------------------------------------
     use office_xls::AutoFilter;
     let cells = [
-        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("name".into()) },
-        Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("kind".into()) },
-        Cell { row: 0, col: 2, xf: 0, value: CellValue::Text("size".into()) },
-        Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("alpha".into()) },
-        Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("red".into()) },
-        Cell { row: 1, col: 2, xf: 0, value: CellValue::Number(10.0) },
-        Cell { row: 2, col: 0, xf: 0, value: CellValue::Text("beta".into()) },
-        Cell { row: 2, col: 1, xf: 0, value: CellValue::Text("green".into()) },
-        Cell { row: 2, col: 2, xf: 0, value: CellValue::Number(20.0) },
-        Cell { row: 3, col: 0, xf: 0, value: CellValue::Text("gamma".into()) },
-        Cell { row: 3, col: 1, xf: 0, value: CellValue::Text("blue".into()) },
-        Cell { row: 3, col: 2, xf: 0, value: CellValue::Number(30.0) },
+        Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("name".into()), runs: None },
+        Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("kind".into()), runs: None },
+        Cell { row: 0, col: 2, xf: 0, value: CellValue::Text("size".into()), runs: None },
+        Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("alpha".into()), runs: None },
+        Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("red".into()), runs: None },
+        Cell { row: 1, col: 2, xf: 0, value: CellValue::Number(10.0), runs: None },
+        Cell { row: 2, col: 0, xf: 0, value: CellValue::Text("beta".into()), runs: None },
+        Cell { row: 2, col: 1, xf: 0, value: CellValue::Text("green".into()), runs: None },
+        Cell { row: 2, col: 2, xf: 0, value: CellValue::Number(20.0), runs: None },
+        Cell { row: 3, col: 0, xf: 0, value: CellValue::Text("gamma".into()), runs: None },
+        Cell { row: 3, col: 1, xf: 0, value: CellValue::Text("blue".into()), runs: None },
+        Cell { row: 3, col: 2, xf: 0, value: CellValue::Number(30.0), runs: None },
     ];
     let xls = office_xls::write::write_workbook(&[office_xls::write::SheetData::new(
         "Filtered", &cells,

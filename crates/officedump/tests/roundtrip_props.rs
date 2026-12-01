@@ -77,7 +77,7 @@ fn xls_round_trips_random_cells() {
                 2 => office_xls::CellValue::Bool(rng.below(2) == 0),
                 _ => office_xls::CellValue::Number(rng.below(1000) as f64),
             };
-            cells.push(office_xls::Cell { row, col, xf: 15, value });
+            cells.push(office_xls::Cell { row, col, xf: 15, value, runs: None });
         }
         if cells.is_empty() {
             continue;

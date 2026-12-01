@@ -21,7 +21,7 @@ fn main() {
         let col = i as u16;
         layout.columns.push((col, *width));
         layout.rows.push((col, *width)); // same number as a row height, in points
-        cells.push(Cell { row: col, col, xf: 15, value: CellValue::Text(format!("{width}")) });
+        cells.push(Cell { row: col, col, xf: 15, value: CellValue::Text(format!("{width}")), runs: None });
     }
     let bytes = office_xls::write::write_with_layout("Widths", &cells, &[], &layout);
     std::fs::write(out, &bytes).unwrap();

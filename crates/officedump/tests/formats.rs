@@ -851,6 +851,65 @@ fn microsoft_charts_can_cache_their_own_numbers() {
     assert!(chart.summary().contains("values=[5,15,25,35]"));
 }
 
+/// A shared string can carry several fonts inside it (`fRichSt`): the `SST`
+/// keeps one `(ich, ifnt)` pair per change of font, and the cell must expose the
+/// fonts it names (`docs/xls.md` §36).
+#[test]
+fn xls_rich_text_runs() {
+    // Excel's own file: "plain BOLD tail" changes font at 6 and 10, "big red"
+    // at 3.
+    let bytes = std::fs::read(sample("ms/rich.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    let ichs: Vec<u16> = wb.sst_runs[0].iter().map(|(ich, _)| *ich).collect();
+    assert_eq!(ichs, vec![6, 10, 11]);
+    let cell = wb.sheets[0]
+        .cells
+        .iter()
+        .find(|c| matches!(&c.value, office_xls::CellValue::Text(t) if t == "plain BOLD tail"))
+        .expect("the rich cell");
+    let runs = cell.runs.as_ref().expect("runs read back");
+    assert_eq!(runs[0].0, 6);
+    assert_eq!(runs[0].1.italic, true, "{:?}", runs[0].1);
+    // What we write: bold from character 6, plain from 10, a size change on the
+    // second cell, and a colour the builtin table cannot name (14pt italic
+    // there too, because the colour itself never reaches Excel — docs/xls.md
+    // §36.4).
+    let bytes = std::fs::read(sample("written-rich.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    let bold = wb.sheets[0]
+        .cells
+        .iter()
+        .find(|c| matches!(&c.value, office_xls::CellValue::Text(t) if t == "plain BOLD tail"))
+        .unwrap()
+        .runs
+        .clone()
+        .expect("runs read back");
+    assert!(bold[0].1.bold);
+    assert!(!bold[1].1.bold);
+    let big = wb.sheets[0]
+        .cells
+        .iter()
+        .find(|c| matches!(&c.value, office_xls::CellValue::Text(t) if t == "big red"))
+        .unwrap()
+        .runs
+        .clone()
+        .unwrap();
+    assert_eq!(big[0].1.size, 18.0);
+    assert_eq!(big[0].1.colour, Some((0xFF, 0x00, 0x00)));
+    let odd = wb.sheets[0]
+        .cells
+        .iter()
+        .find(|c| matches!(&c.value, office_xls::CellValue::Text(t) if t == "odd colour"))
+        .unwrap()
+        .runs
+        .clone()
+        .unwrap();
+    assert_eq!(odd[0].1.colour, Some((0x12, 0x34, 0x56)));
+    assert_eq!(odd[0].1.size, 14.0);
+    assert!(odd[0].1.italic);
+    assert_eq!(odd[1].0, 6, "the run list is where the plain face resumes");
+}
+
 /// A defined name is a `NAME` record whose text is a `ShortXLUnicodeString`
 /// (a width flag and then the characters, no second count) — reading it one
 /// byte off lost the first character of every name.
@@ -1087,11 +1146,10 @@ fn written_workbook_formulas_survive_the_round_trip() {
             cached: CachedValue::Number(cached),
             rgce: Vec::new(),
             text: text.into(),
-        },
-    };
+        }, runs: None };
     let cells = vec![
-        Cell { row: 0, col: 0, xf: 15, value: CellValue::Number(10.0) },
-        Cell { row: 1, col: 0, xf: 15, value: CellValue::Number(20.0) },
+        Cell { row: 0, col: 0, xf: 15, value: CellValue::Number(10.0), runs: None },
+        Cell { row: 1, col: 0, xf: 15, value: CellValue::Number(20.0), runs: None },
         formula(0, "A1+A2", 30.0),
         formula(1, "SUM(A1:A2)*2", 60.0),
         formula(2, "IF(A1>5,\"big\",\"small\")", 0.0),
