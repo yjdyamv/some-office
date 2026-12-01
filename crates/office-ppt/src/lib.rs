@@ -83,6 +83,49 @@ pub const RT_ANIMATION_INFO: u16 = 0x1014;
 /// `AnimationInfoAtom`: one shape's entry effect, 28 bytes.
 pub const RT_ANIMATION_INFO_ATOM: u16 = 0x0FF1;
 
+/// `ProgTags`: a slide's private extension list, where PowerPoint 10 and
+/// later keep the timing tree (`docs/ppt.md` §9.30).
+pub const RT_PROG_TAGS: u16 = 0x1388;
+/// `ProgBinaryTag`: one named extension inside [`RT_PROG_TAGS`].
+pub const RT_PROG_BINARY_TAG: u16 = 0x138A;
+/// `BinaryTagDataBlob`: the payload of a `ProgBinaryTag`.
+pub const RT_BINARY_TAG_DATA: u16 = 0x138B;
+/// `ExtTimeNodeContainer`: one node of the timing tree.
+pub const RT_TIME_NODE_CONTAINER: u16 = 0xF144;
+/// `TimeNodeAtom`: type and duration of one node in the timing tree.
+pub const RT_TIME_NODE_ATOM: u16 = 0xF127;
+/// `TimeEffectBehaviorContainer`: a "fade" style effect (the entry, the exit
+/// and the emphasis all use it).
+pub const RT_TIME_EFFECT_BEHAVIOR: u16 = 0xF12D;
+/// `TimeSetBehaviorContainer`: sets a property, e.g. `style.visibility`.
+pub const RT_TIME_SET_BEHAVIOR: u16 = 0xF131;
+/// `TimeAnimateBehaviorContainer`: interpolates a property — a motion path.
+pub const RT_TIME_ANIMATE_BEHAVIOR: u16 = 0xF12B;
+/// `TimeEffectBehaviorAtom`: bit 0..3 flags plus the transition operand
+/// (`0` = in, `1` = out).
+pub const RT_TIME_EFFECT_BEHAVIOR_ATOM: u16 = 0xF136;
+/// `TimeSetBehaviorAtom`: the emphasis behaviour's atom.
+pub const RT_TIME_SET_BEHAVIOR_ATOM: u16 = 0xF13A;
+/// `TimeAnimateBehaviorAtom`: the motion-path behaviour's atom.
+pub const RT_TIME_ANIMATE_BEHAVIOR_ATOM: u16 = 0xF134;
+/// `TimeStringListContainer`: the property names a behaviour targets.
+pub const RT_TIME_STRING_LIST: u16 = 0xF13E;
+/// `ClientVisualElementContainer` → `VisualShapeAtom`: which shape an
+/// effect applies to.
+pub const RT_CLIENT_VISUAL_ELEMENT: u16 = 0xF13C;
+pub const RT_VISUAL_SHAPE_ATOM: u16 = 0x2AFB;
+/// `TimePropertyList4TimeNodeContainer` / `TimeVariant4TimeNode`: the
+/// property bag of one node.
+pub const RT_TIME_PROPERTY_LIST: u16 = 0xF13D;
+pub const RT_TIME_VARIANT: u16 = 0xF142;
+/// `TimeVariant4TimeNode` instances inside the innermost property list:
+/// `9` is the effect type (`10` fade, `24` motion path, `22` barn …) and `11`
+/// the effect class (`1` entrance or emphasis, `2` exit).
+pub const TIME_PROP_EFFECT_TYPE: u16 = 9;
+pub const TIME_PROP_EFFECT_CLASS: u16 = 11;
+/// `TimeAnimateBehaviorAtom`'s property id for a motion path.
+pub const TIME_PROP_MOTION_PATH: u32 = 0x2C;
+
 /// `CurrentUserAtom.headerToken`; PowerPoint refuses the stream without it.
 pub const CURRENT_USER_TOKEN: u32 = 0xE391_C05F;
 
@@ -332,6 +375,10 @@ pub struct Slide {
     /// PowerPoint keeps the slide in the deck but skips it in a show
     /// (`SlideShowSlideInfoAtom` byte 10, bit 2).
     pub hidden: bool,
+    /// Emphasis, exit and motion-path effects, in the slide's order
+    /// (`docs/ppt.md` §9.30). Entry effects live on the shape instead
+    /// ([`TextRun::animation`]).
+    pub effects: Vec<SlideEffect>,
 }
 
 /// How a slide comes onto the screen.
@@ -637,6 +684,162 @@ impl Animation {
             dim_rgb,
         })
     }
+}
+
+/// One effect in a slide's timing tree: an emphasis, an exit or a motion
+/// path (`docs/ppt.md` §9.30).
+///
+/// Entry effects live in the shape's [`AnimationInfoAtom`] instead — the
+/// timing tree also carries a fade for them, but that one is only the
+/// software fallback PowerPoint writes next to the atom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlideEffect {
+    /// Which shape the effect applies to: the `VisualShapeAtom`'s shape id,
+    /// the same number as [`TextRun::animation`]'s owner shape.
+    pub spid: u32,
+    pub kind: EffectKind,
+    /// How the effect looks: `0` is "fade", and the leaf records only carry
+    /// the fade today.
+    pub effect: u8,
+    /// How long the effect runs, in milliseconds.
+    pub duration_ms: u32,
+    /// Where the effect sits in the slide's order.
+    pub order: usize,
+}
+
+/// What a [`SlideEffect`] does to its shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectKind {
+    /// A `TimeSetBehavior` — PowerPoint's "emphasis" through a visibility
+    /// change, e.g. the emphasis that hides and shows a shape.
+    Emphasis,
+    /// A `TimeEffectBehavior` with its transition operand set to "out".
+    Exit,
+    /// A `TimeAnimateBehavior` over property `0x2C`, the motion path.
+    MotionPath,
+}
+
+impl EffectKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            EffectKind::Emphasis => "emphasis",
+            EffectKind::Exit => "exit",
+            EffectKind::MotionPath => "motion-path",
+        }
+    }
+}
+
+impl SlideEffect {
+    /// Classify one behaviour group (the `F144` that hangs off the sequence
+    /// node) and read the shape, duration and effect it names.
+    fn from_group(data: &[u8], group: Record, order: usize) -> Option<Self> {
+        let start = group.offset + 8;
+        let end = start + group.len;
+        let spid = find_record(data, start, end, &[RT_VISUAL_SHAPE_ATOM]).and_then(|atom| {
+            let payload = atom.payload(data);
+            (payload.len() >= 12)
+                .then(|| u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]))
+        })?;
+        let effect = variant(data, start, end, TIME_PROP_EFFECT_TYPE).unwrap_or(0) as u8;
+        let class = variant(data, start, end, TIME_PROP_EFFECT_CLASS);
+        let kind = if let Some(atom) = find_record(data, start, end, &[RT_TIME_ANIMATE_BEHAVIOR_ATOM])
+        {
+            let payload = atom.payload(data);
+            let property = if payload.len() >= 8 {
+                u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+            } else {
+                0
+            };
+            if property == TIME_PROP_MOTION_PATH {
+                EffectKind::MotionPath
+            } else {
+                EffectKind::Emphasis
+            }
+        } else if class == Some(2) {
+            // `TimeVariant4TimeNode` instance 11 = 2 marks an exit; the fade
+            // it carries is the same one an entry uses.
+            EffectKind::Exit
+        } else if find_record(data, start, end, &[RT_TIME_SET_BEHAVIOR_ATOM]).is_some() {
+            EffectKind::Emphasis
+        } else {
+            // A bare fade-in: the entry effect, which the shape's
+            // `AnimationInfoAtom` already describes.
+            return None;
+        };
+        Some(SlideEffect {
+            spid,
+            kind,
+            effect,
+            duration_ms: longest_leaf(data, start, end),
+            order,
+        })
+    }
+}
+
+/// One integer property of the innermost node's property list, by
+/// `TimeVariant4TimeNode` instance.
+fn variant(data: &[u8], start: usize, end: usize, instance: u16) -> Option<u32> {
+    fn innermost(data: &[u8], start: usize, end: usize) -> Option<Record> {
+        let mut found = None;
+        for child in records(data, start, end) {
+            if child.kind == RT_TIME_PROPERTY_LIST && child.len > 0 {
+                found = Some(child);
+            }
+            if child.ver == 0xF {
+                if let Some(inner) = innermost(data, child.offset + 8, child.offset + 8 + child.len) {
+                    found = Some(inner);
+                }
+            }
+        }
+        found
+    }
+    let list = innermost(data, start, end)?;
+    let list_end = list.offset + 8 + list.len;
+    for entry in records(data, list.offset + 8, list_end) {
+        if entry.kind == RT_TIME_VARIANT && entry.instance == instance {
+            let payload = entry.payload(data);
+            if payload.len() >= 5 && payload[0] == 0x01 {
+                return Some(u32::from_le_bytes([
+                    payload[1], payload[2], payload[3], payload[4],
+                ]));
+            }
+        }
+    }
+    None
+}
+
+/// The longest `TimeNodeAtom` duration inside a group, in milliseconds.
+fn longest_leaf(data: &[u8], start: usize, end: usize) -> u32 {
+    let mut longest = 0u32;
+    for child in records(data, start, end) {
+        if child.kind == RT_TIME_NODE_ATOM {
+            longest = longest.max(TimeNode::from_atom(child.payload(data)).duration.max(0) as u32);
+        }
+        if child.ver == 0xF {
+            longest = longest.max(longest_leaf(
+                data,
+                child.offset + 8,
+                child.offset + 8 + child.len,
+            ));
+        }
+    }
+    longest
+}
+
+/// Depth-first search for the first record of one of `kinds`.
+fn find_record(data: &[u8], start: usize, end: usize, kinds: &[u16]) -> Option<Record> {
+    for child in records(data, start, end) {
+        if kinds.contains(&child.kind) {
+            return Some(child);
+        }
+        if child.ver == 0xF {
+            if let Some(found) = find_record(data, child.offset + 8, child.offset + 8 + child.len, kinds)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 impl Slide {
@@ -1114,6 +1317,7 @@ fn build_slide(data: &[u8], rec: Record, index: usize, persist_id: Option<u32>) 
         pictures,
         notes: Vec::new(),
         transition: transition_of(data, rec),
+        effects: effects_of(data, rec),
         hidden: hidden_of(data, rec),
     }
 }
@@ -1166,6 +1370,78 @@ fn transition_of(data: &[u8], rec: Record) -> Option<Transition> {
         }
     }
     None
+}
+
+/// The slide's effect list, read from its `PP10SlideBinaryTagExtension`.
+///
+/// PowerPoint keeps emphasis, exit and motion-path effects in a timing tree
+/// (`docs/ppt.md` §9.30), not in the shape's `AnimationInfoAtom` — the atom
+/// only ever describes an entry effect. The tree lives in
+/// `ProgTags (0x1388) → ProgBinaryTag (0x138A) → BinaryTagDataBlob (0x138B)`,
+/// a child of the `Slide` record.
+fn effects_of(data: &[u8], rec: Record) -> Vec<SlideEffect> {
+    let mut out = Vec::new();
+    for child in records(data, rec.offset + 8, rec.offset + 8 + rec.len) {
+        if child.kind != RT_PROG_TAGS {
+            continue;
+        }
+        for tag in records(data, child.offset + 8, child.offset + 8 + child.len) {
+            if tag.kind != RT_PROG_BINARY_TAG {
+                continue;
+            }
+            for blob in records(data, tag.offset + 8, tag.offset + 8 + tag.len) {
+                if blob.kind == RT_BINARY_TAG_DATA {
+                    read_time_nodes(data, blob, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Walk the time-node tree of one `BinaryTagDataBlob`, collecting the
+/// behaviour groups (the `ExtTimeNodeContainer`s that hang off the sequence
+/// node, one per effect).
+fn read_time_nodes(data: &[u8], blob: Record, out: &mut Vec<SlideEffect>) {
+    let start = blob.offset + 8;
+    let end = start + blob.len;
+    let mut order = 0;
+    for root in records(data, start, end) {
+        if root.kind != RT_TIME_NODE_CONTAINER {
+            continue;
+        }
+        for sequence in records(data, root.offset + 8, root.offset + 8 + root.len) {
+            if sequence.kind != RT_TIME_NODE_CONTAINER {
+                continue;
+            }
+            for group in records(data, sequence.offset + 8, sequence.offset + 8 + sequence.len) {
+                if group.kind != RT_TIME_NODE_CONTAINER {
+                    continue;
+                }
+                if let Some(effect) = SlideEffect::from_group(data, group, order) {
+                    order += 1;
+                    out.push(effect);
+                }
+            }
+        }
+    }
+}
+
+/// A `TimeNodeAtom` reduced to the fields a reader needs.
+#[derive(Debug, Clone, Copy, Default)]
+struct TimeNode {
+    /// The duration in milliseconds, `-1` for "as long as its children".
+    duration: i32,
+}
+
+impl TimeNode {
+    fn from_atom(payload: &[u8]) -> Self {
+        if payload.len() < 32 {
+            return TimeNode::default();
+        }
+        let duration = i32::from_le_bytes([payload[24], payload[25], payload[26], payload[27]]);
+        TimeNode { duration }
+    }
 }
 
 /// The text of a `Notes` object: same shape as a slide, without pictures.

@@ -2026,3 +2026,145 @@ text_level_effect, atom, from_atom}`，`Animation::entry(com_effect)` 加
 ```text
 slide 1  offset 39730  persist Some(5) runs 2 notes 0 transition none animation #1 entry 1793; #2 entry 1537 build 3 after 2 delay 1500ms dim #808080
 ```
+
+## 9.30 强调、退出、路径动画（`1388` 时间节点树）
+
+`AnimationInfoAtom`（§9.29）只说明「这个形状进场时怎么出现」。PowerPoint 把
+「强调」「退出」「动作路径」写在**另一个地方**：幻灯片记录里的
+`ProgTags`（**0x1388**）容器，套着 `ProgBinaryTag`（**0x138A**）里的
+`BinaryTagDataBlob`（**0x138B**），名字串是 `___PPT10`：
+
+```text
+Slide (0x03EE)
+├ SlideAtom     (0x03EF)
+├ PPDrawing     (0x040C)
+├ SlideShowSlideInfo (0x07F0)
+├ ProgTags      (0x1388)         <- 动画在这里
+│ └ ProgBinaryTag (0x138A)
+│   ├ 0x0FBA  "___PPT10" (UTF-16)
+│   └ BinaryTagDataBlob (0x138B)
+│     ├ SlideTime10Atom (0x2EEB, 8 字节时间戳)
+│     ├ HashCodeAtom    (0x2B00, 4 字节)
+│     ├ ExtTimeNodeContainer (0xF144)   <- 时间节点树的根
+│     └ BuildListContainer   (0x2B02)   <- 每个被动画的形状一条
+└ SlideFlags    (0x041D)
+```
+
+顺序是死的：`1388` 必须排在 `07F0` **之后**、`041D` **之前**。
+
+### 9.30.1 时间节点树的三层骨架
+
+根节点与序列节点都是 `ExtTimeNodeContainer`（0xF144，`recInstance` **必须是 1**），
+里面放 `TimeNodeAtom`（0xF127，32 字节）、`TimePropertyList`（0xF13D）和子节点：
+
+| 层 | 节点 | `F127` 的 word2/word3/dur/flags | 说明 |
+| --- | --- | --- | --- |
+| 根 | `F144` | `3 / 0 / -1 / 0x12` | 并行容器，装着整张幻灯片的动画 |
+| 序列 | `F144` | `1 / 0 / -1 / 0x18` | 顺序容器，外加 `F141` 与两个 `F125` 条件 |
+| 行为组 | `F144` | `0 / 3 / 0 / 0x01` | 一个效果一个组，通常套三层 |
+| 最内层 | `F144` | `0 / 3 / 0 / 0x01` | 这里的 `F13D` 才有 5 个 `F142` 属性 |
+| 叶子 | `F144` | `3 / 3 / 1 / 0x19` | 真正干活的容器（`F12D` / `F131` / `F12B`） |
+
+序列节点的另外两个子记录：`F141`（`TimeSequenceDataAtom`，20 字节，倒数第三个
+dword 是 3）和两段 `F125`（`TimeConditionContainer`，各 44 字节，里面一个
+`F128`，dword1 分别是 9 和 10，尾巴挂一个 `F13C{2B01 01000000}`）。
+
+最内层的 `F13D` 有 5 个 `TimeVariant`（0xF142），按 tag 顺序是 20、9、10、11、19：
+
+| tag | 含义 | 取值 |
+| --- | --- | --- |
+| 20 | 属性类 | 1 |
+| 9 | 效果种类 | 10 强调/退出，24 动作路径 |
+| 10 | 保留 | 0 |
+| 11 | 效果类 | 1 进入/强调，2 退出 |
+| 19 | 子类 | 0 进入，1 强调 |
+
+**强调和进入的字节几乎一样**：两组的 `F12D{F136 = 03 00 00 00 | 00 00 00 00}`、
+`F142 i1 = "fade"` 完全相同，只有上面 `i19` 的 0/1 和 `F133` 的首 dword
+（`00000000` vs `04000000`）区分二者。
+
+### 9.30.2 三个叶子容器
+
+`TimeEffectBehaviorContainer`（0xF12D，103 字节）——进出场淡入淡出：
+
+```text
+F136 TimeEffectBehaviorAtom  03 00 00 00 | 00 00 00 00   <- 末 dword 0 = 进，1 = 出
+F142 i1                      "fade"
+F12A [ F133 16B | F13C[2AFB 形状 id] ]
+```
+
+**退出 = 同一段字节但 `F136` 末 dword 是 1**，再加一个
+`TimeSetBehaviorContainer`（0xF131，158 字节）：`F13A`（`01000000 01000000`）、
+`F142 i1 = "hidden"`、`F12A[ F133 | F13E{ F142 i0 = "style.visibility" } | F13C[2AFB] ]`，
+外面还跟着三个 `TimeModifierAtom`（0xF129，8 字节，首字节 03/04/05）。
+
+`TimeAnimateBehaviorContainer`（0xF12B，118 字节）——动作路径：
+`F134`（`01000000 | 2c000000 | 01000000`，0x2C 是属性号）、`F142 i3`（空串）、
+`F12A[ F133 | F13E{ F142 i0（空串，路径点在这） } | F13C[2AFB] ]`。
+
+每个 `F12C ClientVisualElement`（0xF13C）里那枚 `VisualShapeAtom`（0x2AFB，20 字节）
+的第三 dword 才是**形状 id**：`00000000 | 01000000 | <spid> | ffffffff...`。
+
+### 9.30.3 构建列表与「每个克隆一份簇」
+
+`BuildListContainer`（0x2B02）里每个被动画的形状一条 `ParaBuildContainer`
+（0x2B08，48 字节）= `BuildAtom`（0x2B03，`01000000 | 序号 | spid | 01000000`）
++ `ParaBuildAtom`（0x2B09，**`recVer` 1、`recInstance` 0**，`03000000 01000000 0×8`）。
+`2B09` 的 ver/instance 写反是 PowerPoint 报「Office 检测到文件中的问题」的经典原因。
+
+克隆模板时还有一个坑：**每张幻灯片必须待在自己的绘图簇里**。文档级
+`PPDrawingGroup`（0x040B）的 `OfficeArtFDGGBlock`（0xF006）按簇记录 id 发放情况，
+克隆出来的幻灯片如果全留在模板的簇（例如全在 13 号），PowerPoint 只认第一张的
+`1388`——其余幻灯片的动画在界面和 `TimeLine.MainSequence` 里都看不到，
+但字节都在。所以写入器把第 2 张起的克隆整体平移 `cluster << 10`（`F008` 的
+`recInstance` 与末个 id、每个 `F00A` 的 spid），再往 `F006` 里补
+`(cluster, cspid)` 并更新 `spidMax`/`cspidCur`/`ids issued` 三项。
+
+`F006` 头四个 dword 是 `spidMax`、`cspidCur`、`ids issued`、`clusters`，而
+**`cspidCur` 不是 id 数，是「簇数 + 1」**（`minimal.ppt` 13 个簇写 14）。
+补簇的时候若只加 `clusters` 不改 `cspidCur`，文件同样被判损坏。
+
+### 9.30.4 写：两条路径
+
+```rust
+use office_ppt::{write::SlideSpec, EffectKind};
+
+let slide = SlideSpec::new("effect")
+    .with_body(&["one", "two"])
+    .with_body_effect(EffectKind::Emphasis)   // 或 Exit / MotionPath
+    .with_title_effect(EffectKind::Exit);      // 一个形状可以只一条
+```
+
+`write_presentation`（从零拼）在 `slide_record_effects` 里把 `1388` 塞进
+`PPDrawing` 之后；`write_from_slide_template`（克隆）在 `trailing_with_tags`
+里把模板的尾部记录重排一遍，遇到 `041D` 之前插入标签，同时
+`renumber_cluster` 把第 2 张起的克隆挪进新簇。
+
+### 9.30.5 读
+
+`Slide::effects: Vec<SlideEffect>`，每条是
+`{ spid, kind: EffectKind, effect: u8, duration_ms: u32, order: usize }`。
+`EffectKind::{Emphasis, Exit, MotionPath}` 由最内层 `F13D` 的 tag 9/tag 11 决定。
+
+### 9.30.6 验证
+
+`tools/check_animations.ps1` 走 `TimeLine.MainSequence`：
+
+```text
+file fx-on.ppt slides=3
+slide 1 effects=1
+  effect type=10 exit=0 dur=0ms shape=4098
+slide 2 effects=1
+  effect type=10 exit=-1 dur=0ms shape=5122
+slide 3 effects=1
+  effect type=24 exit=0 dur=0ms shape=6146
+```
+
+克隆路径（`minimal.ppt` 三张全退出）读回来是 `slide 1/2/3 effects=1`，
+五张里第 1、3、5 张带效果时是 `1 / 0 / 1 / 0 / 1`，第 5 张报
+`exit=-1 shape=17411`（簇 17）。
+
+单测：`write::tests::effects_land_in_the_slide_timing_tree`（三种效果各写一遍，
+读回形状 id 落在正文那枚上）、`write::tests::a_slide_without_effects_has_no_timing_tree`、
+`write::tests::cloned_slides_each_get_their_own_cluster`。
+

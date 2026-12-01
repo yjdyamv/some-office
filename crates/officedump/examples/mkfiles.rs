@@ -110,6 +110,7 @@ fn main() {
 
     use office_ppt::write::{
         write_from_slide_template, write_presentation, Animation, AutoShape, AutoShapeSpec,
+        EffectKind,
         SlideSpec, Transition, TransitionKind,
     };
     let deck = vec![
@@ -1029,6 +1030,49 @@ fn main() {
         let bytes = write_from_slide_template(&template, &slides).unwrap();
         std::fs::write("samples/written-animations-template.ppt", &bytes).unwrap();
         println!("samples/written-animations-template.ppt ({} bytes)", bytes.len());
+    }
+
+    // The three effects that live in the slide's own timing tree (§9.30):
+    // emphasis, exit and a motion path, one per slide, written from scratch.
+    {
+        let slides = vec![
+            SlideSpec::new("Emphasis")
+                .with_body(&["This one grows."])
+                .with_body_effect(EffectKind::Emphasis),
+            SlideSpec::new("Exit")
+                .with_body(&["This one leaves."])
+                .with_body_effect(EffectKind::Exit),
+            SlideSpec::new("Motion path")
+                .with_body(&["This one moves."])
+                .with_body_effect(EffectKind::MotionPath),
+        ];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-effects.ppt", &bytes).unwrap();
+        println!("samples/written-effects.ppt ({} bytes)", bytes.len());
+    }
+
+    // The same effect through the clone path: every cloned slide needs a drawing
+    // cluster of its own, which is what `cloned_slides_each_get_their_own_cluster`
+    // guards.
+    {
+        let template = std::fs::read("samples/ms/minimal.ppt").unwrap();
+        let slides = vec![
+            SlideSpec::new("Exit one")
+                .with_body(&["First."])
+                .with_body_effect(EffectKind::Exit),
+            SlideSpec::new("Exit two")
+                .with_body(&["Second."])
+                .with_body_effect(EffectKind::Exit),
+            SlideSpec::new("Exit three")
+                .with_body(&["Third."])
+                .with_body_effect(EffectKind::Exit),
+        ];
+        let bytes = write_from_slide_template(&template, &slides).unwrap();
+        std::fs::write("samples/written-effects-template.ppt", &bytes).unwrap();
+        println!(
+            "samples/written-effects-template.ppt ({} bytes)",
+            bytes.len()
+        );
     }
 
     // A slide with two plain auto shapes: a filled rectangle and an ellipse.

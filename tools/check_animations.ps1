@@ -30,6 +30,16 @@ try {
                 $a.AfterEffect, $a.AdvanceTime, $dim)
         }
     }
+    # The effects that are not entry effects live in the slide's timing tree.
+    foreach ($slide in $pres.Slides) {
+        $seq = $slide.TimeLine.MainSequence
+        Write-Output ("slide {0} effects={1}" -f $slide.SlideIndex, $seq.Count)
+        foreach ($effect in $seq) {
+            $dur = [int]$effect.Timing.Duration
+            Write-Output ("  effect type={0} exit={1} dur={2}ms shape={3}" -f `
+                $effect.EffectType, $effect.Exit, $dur, $effect.Shape.Id)
+        }
+    }
     $pres.Close()
 }
 finally {

@@ -655,6 +655,65 @@ F011 ClientData { 0x1014 { 0x0FF1 }, 0x0BC3, 0x041F }
 PowerPoint 自己写的原子还有两个固定值可以直接照抄：`flags = 0x0400`
 （只有 `fSynchronous`），`slideCount = 1`。
 
+## 12.1 强调、退出、路径动画：一张按簇记账的图，不是一条原子
+
+`docs/ppt.md` §9.30 的结论是：「进场」以外的三种效果根本不在形状里，而在幻灯片
+记录自己的 `ProgTags`（0x1388）里那棵时间节点树上。四条实测线索，按价值排序：
+
+1. **`AnimationInfoAtom` 读不出退出。** 用 COM 给同一个形状加一条
+   `AddEffect($b, 10); $eff.Exit = -1`，PowerPoint 读回 `Exit=-1`，可那个形状的
+   `F011` 里根本没有 `0x1014`（`F011` 长度 28，只有 `0x0BC3` 与 `0x041F`）。同一次
+   会话里加一条动作路径（`AddEffect($b, 24)`），`F011` 里出现的原子与「进场」的
+   原子**逐字节相同**。所以差异不在形状里。
+2. **找差集，不要找特征。** 让 PowerPoint 分别写出「无动画」「只有退出」「进场+
+   强调」「进场+路径」四份一页投影片对照文件（`tools/tmp_diffanim.ps1`），
+   比较每张幻灯片的顶层记录：四份文件都是
+   `03EF / 040C / 07F0 / 1388 / 041D`，只有 `1388` 里的 `138B` 长度在变
+   （105 / 1160 / 1922 / 1937）。`138B` 就是答案。
+3. **规范能省掉一半的反编译。** [MS-PPT] 的 RecordType 表按编号直接给出
+   `0xF144 ExtTimeNodeContainer`、`0xF127 TimeNodeAtom`、`0xF12D
+   TimeEffectBehaviorContainer`、`0xF136 TimeEffectBehaviorAtom`、`0xF12A
+   TimeBehaviorContainer`、`0x2AFB VisualShapeAtom` 等名字，配合
+   `2.8.17 TimeNodeAtom` 的字段表就能把整棵树读出来 —— 这一节没有用到反编译。
+4. **两个「看不见」的校验**，都是 PowerPoint 拒收文件（「Office 检测到文件中的
+   问题」）的直接原因：
+   - `F144` 的 `recInstance` 必须是 **1**；用通用的容器写函数（`ppt(0xF, 0, …)`）
+     写 0，字节结构看着完全正常，PowerPoint 一律拒收。
+   - `ParaBuildAtom`（0x2B09）必须是 **`recVer` 1、`recInstance` 0**。写反成
+     `ver 0 / instance 1` 时，用 difflib 对比我们的记录树与 donor 只会看到一条
+     「`2b09 v1 i0` vs `v0 i1`」，而文件已经打不开了。
+
+### 12.1.1 克隆路径：幻灯片必须待在自己的绘图簇里
+
+同一套字节放进 `write_presentation` 打的文件里，PowerPoint 认得；放进
+`write_from_slide_template` 克隆出来的文件里，只有**第一张**幻灯片有效果 ——
+后面几张的 `1388` 字节明明在，`TimeLine.MainSequence` 却是空的。复制第一张的
+`1388` 过去、或者手工平移 spid 都不管用。
+
+做一份对照：让 PowerPoint 自己把模板填成四张（`tools/tmp_pw2.ps1`），再读文档级
+`PPDrawingGroup`（0x040B）：
+
+| | PowerPoint 的四张 | 我们克隆的四张 |
+|---|---|---|
+| 每张的 `F008` 簇号 | 14 / 15 / 16 / 17 | 13 / 13 / 13 / 13 |
+| `FDGG`（0xF006）的簇表 | 每簇一条 `(cid, cspid)` | 只有 13 号一条 |
+| `spidMax` | 逐簇增长 14339→17411 | 恒为 13315 |
+
+也就是说 **PowerPoint 为每张幻灯片分配一个独立的 id 簇**，文档级的 id 记账
+（`F006`）按簇结账；把多张幻灯片塞进同一个簇时，后面的幻灯片虽然字节完整，
+却因为簇里没有它们的 id 记录而被忽略。修复方法：第 2 张起的克隆整体平移
+`cluster << 10`（`F008` 的 `recInstance` 与末个 id、每个 `F00A` 的 spid），
+再往 `F006` 里补 `(cluster, cspid)`。
+
+最后一个坑在 `F006` 的头部四个 dword：`spidMax`、`cspidCur`、`ids issued`、
+`clusters`。补簇时把 `clusters` 加对了还不够 —— **`cspidCur` 不是 id 数，而是
+「簇数 + 1」**（`minimal.ppt` 13 个簇写的是 14）。漏改这一项，文件当场被拒收，
+症状与「`2B09` 的 ver/instance 写反」一模一样。
+
+最终验证（`tools/check_animations.ps1` 读 `TimeLine.MainSequence`）：三张都设退出的
+克隆文件是 `slide 1/2/3 effects=1`；五张里第 1、3、5 张有效果时是
+`1 / 0 / 1 / 0 / 1`，第 5 张报 `exit=-1 shape=17411`（簇 17）。
+
 ## 13. Ghidra：流名选择函数的反编译
 
 `wwlib.dll` 里那个「按编号返回流名」的辅助函数，反编译结果比反汇编更清楚：

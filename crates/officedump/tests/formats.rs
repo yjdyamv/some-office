@@ -1035,3 +1035,44 @@ fn written_workbook_formulas_survive_the_round_trip() {
         other => panic!("expected a formula, got {other:?}"),
     }
 }
+
+/// Emphasis, exit and motion-path effects come back from the committed sample,
+/// one per slide, on the body shape (docs/ppt.md §9.30).
+#[test]
+fn ppt_effects_come_from_the_slide_timing_tree() {
+    let bytes = std::fs::read(sample("written-effects.ppt")).unwrap();
+    let deck = office_ppt::parse(&bytes).unwrap();
+    assert_eq!(deck.slides.len(), 3);
+    let kinds: Vec<&str> = deck
+        .slides
+        .iter()
+        .map(|slide| slide.effects.first().map(|e| e.kind.name()).unwrap_or("none"))
+        .collect();
+    assert_eq!(kinds, vec!["emphasis", "exit", "motion-path"]);
+    for slide in &deck.slides {
+        assert_eq!(slide.effects.len(), 1);
+        // The body is the second shape of the cluster, so the id ends in 2.
+        assert_eq!(slide.effects[0].spid & 0x3FF, 2, "the effect names the body");
+    }
+}
+
+/// The clone path gives every slide its own drawing cluster, which is what makes
+/// PowerPoint show an effect on a slide other than the first (§9.30.3).
+#[test]
+fn ppt_cloned_slides_keep_their_own_clusters() {
+    let bytes = std::fs::read(sample("written-effects-template.ppt")).unwrap();
+    let deck = office_ppt::parse(&bytes).unwrap();
+    assert_eq!(deck.slides.len(), 3);
+    let mut clusters: Vec<u32> = deck
+        .slides
+        .iter()
+        .map(|slide| {
+            assert_eq!(slide.effects.len(), 1, "every cloned slide is animated");
+            assert_eq!(slide.effects[0].kind.name(), "exit");
+            slide.effects[0].spid >> 10
+        })
+        .collect();
+    clusters.sort_unstable();
+    clusters.dedup();
+    assert_eq!(clusters.len(), 3, "one cluster per slide, got {clusters:?}");
+}

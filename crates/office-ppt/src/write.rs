@@ -5,7 +5,7 @@
 //! page, then the `PersistDirectoryAtom` and `UserEditAtom` that say where each
 //! persist object lives. The `Current User` stream points at the last edit.
 
-pub use crate::{Animation, Transition, TransitionKind};
+pub use crate::{Animation, EffectKind, Transition, TransitionKind};
 
 /// One picture for a slide: the image bytes plus the size it is drawn at, in
 /// points (1/72 inch).
@@ -43,6 +43,29 @@ pub struct SlideSpec {
     pub title_animation: Option<Animation>,
     /// How the body text comes in when the slide is shown.
     pub body_animation: Option<Animation>,
+    /// Extra effects — emphasis, exit, motion path — played after the
+    /// entries (`docs/ppt.md` §9.30).
+    pub effects: Vec<SlideEffectSpec>,
+}
+
+/// An emphasis, exit or motion path on one of a slide's placeholders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlideEffectSpec {
+    pub target: EffectTarget,
+    pub kind: EffectKind,
+}
+
+impl SlideEffectSpec {
+    pub fn new(target: EffectTarget, kind: EffectKind) -> Self {
+        SlideEffectSpec { target, kind }
+    }
+}
+
+/// Which shape of a slide an effect applies to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectTarget {
+    Title,
+    Body,
 }
 
 impl SlideSpec {
@@ -57,6 +80,7 @@ impl SlideSpec {
             auto_shapes: Vec::new(),
             title_animation: None,
             body_animation: None,
+            effects: Vec::new(),
         }
     }
 
@@ -109,6 +133,19 @@ impl SlideSpec {
         self.auto_shapes.push(spec);
         self
     }
+
+    /// Add an emphasis, exit or motion-path effect to the title
+    /// (`docs/ppt.md` §9.30).
+    pub fn with_title_effect(mut self, kind: EffectKind) -> Self {
+        self.effects.push(SlideEffectSpec::new(EffectTarget::Title, kind));
+        self
+    }
+
+    /// Add an emphasis, exit or motion-path effect to the body placeholder.
+    pub fn with_body_effect(mut self, kind: EffectKind) -> Self {
+        self.effects.push(SlideEffectSpec::new(EffectTarget::Body, kind));
+        self
+    }
 }
 
 // PowerPoint record types (MS-PPT 2.13).
@@ -117,6 +154,8 @@ const RT_END_DOCUMENT: u16 = 0x03EA;
 const RT_SLIDE: u16 = 0x03EE;
 const RT_SLIDE_ATOM: u16 = 0x03EF;
 const RT_SLIDE_SHOW_SLIDE_INFO: u16 = 0x07F0;
+/// The four-byte slide-show flags record that closes every slide.
+const RT_SLIDE_FLAGS_RECORD: u16 = 0x041D;
 /// `SlideShowSlideInfoAtom`: the transition of one slide.
 const RT_SLIDE_SHOW_INFO_ATOM: u16 = 0x03F9;
 const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3;
@@ -134,6 +173,19 @@ const RT_CURRENT_USER: u16 = 0x0FF6;
 const RT_PERSIST_DIRECTORY_ATOM: u16 = 0x1772;
 const RT_NOTES: u16 = 0x03F0;
 const RT_NOTES_ATOM: u16 = 0x03F1;
+
+// Timing records (MS-PPT 2.8): the emphasis / exit / motion-path tree.
+const RT_PROG_TAGS: u16 = 0x1388;
+const RT_PROG_BINARY_TAG: u16 = 0x138A;
+const RT_BINARY_TAG_DATA: u16 = 0x138B;
+const RT_TIME_NODE_CONTAINER: u16 = 0xF144;
+const RT_SLIDE_TIME: u16 = 0x2EEB;
+const RT_HASH_CODE: u16 = 0x2B00;
+const RT_BUILD_LIST: u16 = 0x2B02;
+const RT_PARA_BUILD: u16 = 0x2B08;
+const RT_BUILD_ATOM: u16 = 0x2B03;
+const RT_PARA_BUILD_ATOM: u16 = 0x2B09;
+const RT_VISUAL_SHAPE_ATOM: u16 = 0x2AFB;
 
 // Escher record types.
 const ESCHER_SPGR: u16 = 0xF009;
@@ -398,13 +450,26 @@ pub fn write_presentation_with(
             next += 1;
         }
 
+        // The effects name their shapes by spid, which the loop above handed
+        // out in the same order as `shapes`.
+        let effect_list: Vec<(u32, EffectKind)> = spec
+            .effects
+            .iter()
+            .filter_map(|effect| {
+                let index = match effect.target {
+                    EffectTarget::Title => 0,
+                    EffectTarget::Body => usize::from(!spec.title.is_empty()),
+                };
+                shapes.get(index).and_then(|shape| spid_of(shape)).map(|spid| (spid, effect.kind))
+            })
+            .collect();
         let notes_id = FIRST_SLIDE_OBJECT + slides.len() as u32 + notes.len() as u32;
         let notes_ref = if spec.notes.is_empty() {
             0
         } else {
             0x100 + index as u32
         };
-        let slide = slide_record_full(
+        let slide = slide_record_effects(
             cluster,
             LAYOUT_SLIDE_ID,
             notes_ref,
@@ -412,6 +477,7 @@ pub fn write_presentation_with(
             &shapes,
             spec.transition,
             spec.hidden,
+            &effect_list,
         );
         // The cluster issued one id per shape, plus the group's own id.
         per_object.push(next - base);
@@ -625,6 +691,7 @@ fn build_from_stream(
             let Some(rec) = crate::read_record(stream, pos, shape_end) else { break };
             if rec.kind != RT_SLIDE_ATOM
                 && rec.kind != RT_PPDRAWING
+                && rec.kind != RT_PROG_TAGS
                 && !ROUND_TRIP_STORE.contains(&rec.kind)
             {
                 out.extend_from_slice(&stream[pos..pos + 8 + rec.len]);
@@ -648,6 +715,10 @@ fn build_from_stream(
     let mut refs: Vec<u32> = vec![1; blips.len()];
     let mut fresh: Vec<usize> = Vec::new();
     let mut shapes_added: u32 = 0;
+    // A cloned deck gives every slide its own drawing cluster (§9.30); the
+    // first clone keeps the template's, the rest get fresh ones.
+    let mut next_cluster = template_next_cluster(stream).unwrap_or(1);
+    let mut extra_clusters: Vec<(u32, u32, u32)> = Vec::new();
     let mut slide_seen = 0usize;
     for (i, &(id, start)) in objects.iter().enumerate() {
         let (_, end) = bounds(i);
@@ -660,13 +731,33 @@ fn build_from_stream(
                 continue;
             }
             let mut used = 0usize;
-            let mut drawing = clone_with_text(stream, drawing_range.0, drawing_range.1, &slides[slide_seen], &mut used, &mut spid);
+            let mut ids: Vec<u32> = Vec::new();
+            let mut drawing = clone_with_ids(
+                stream,
+                drawing_range.0,
+                drawing_range.1,
+                &slides[slide_seen],
+                &mut used,
+                &mut spid,
+                &mut ids,
+            );
             add_pictures(&mut drawing, &slides[slide_seen], &mut spid, &mut blips, &mut refs, &mut fresh, &mut shapes_added);
+            if slide_seen > 0 {
+                if let Some((from, used, last)) = renumber_cluster(&mut drawing, next_cluster) {
+                    shift_ids(&mut ids, next_cluster, from);
+                    spid = spid.wrapping_add(((next_cluster as u32) << 10).wrapping_sub((from as u32) << 10));
+                    extra_clusters.push((next_cluster as u32, used, last));
+                    next_cluster = next_cluster.saturating_add(1);
+                }
+            }
             // The declared length must cover the trailing records too, so the
             // payload is assembled by hand instead of via `container`.
             let mut body = slide_atom.clone();
             body.extend_from_slice(&drawing);
-            body.extend_from_slice(&trailing);
+            body.extend_from_slice(&trailing_with_tags(
+                &trailing,
+                &cloned_effects(&slides[slide_seen], &ids),
+            ));
             pieces.push((id, ppt(0xF, 0, RT_SLIDE, &body)));
             slide_seen += 1;
         } else {
@@ -676,11 +767,29 @@ fn build_from_stream(
     // More slides than the template has: append fresh objects.
     while slide_seen < slides.len() {
         let mut used = 0usize;
-        let mut drawing = clone_with_text(stream, drawing_range.0, drawing_range.1, &slides[slide_seen], &mut used, &mut spid);
+        let mut ids: Vec<u32> = Vec::new();
+        let mut drawing = clone_with_ids(
+            stream,
+            drawing_range.0,
+            drawing_range.1,
+            &slides[slide_seen],
+            &mut used,
+            &mut spid,
+            &mut ids,
+        );
         add_pictures(&mut drawing, &slides[slide_seen], &mut spid, &mut blips, &mut refs, &mut fresh, &mut shapes_added);
+        if let Some((from, used, last)) = renumber_cluster(&mut drawing, next_cluster) {
+            shift_ids(&mut ids, next_cluster, from);
+            spid = spid.wrapping_add(((next_cluster as u32) << 10).wrapping_sub((from as u32) << 10));
+            extra_clusters.push((next_cluster as u32, used, last));
+            next_cluster = next_cluster.saturating_add(1);
+        }
         let mut body = slide_atom.clone();
         body.extend_from_slice(&drawing);
-        body.extend_from_slice(&trailing);
+        body.extend_from_slice(&trailing_with_tags(
+            &trailing,
+            &cloned_effects(&slides[slide_seen], &ids),
+        ));
         pieces.push((next_id, ppt(0xF, 0, RT_SLIDE, &body)));
         next_id += 1;
         slide_seen += 1;
@@ -764,6 +873,11 @@ fn build_from_stream(
             }
         }
     }
+    for rec in boilerplate.iter_mut() {
+        if rec.len() >= 8 && u16::from_le_bytes([rec[2], rec[3]]) == 0x040B {
+            patch_clusters(rec, &extra_clusters);
+        }
+    }
     let mut out = container(RT_DOCUMENT, &boilerplate);
     let mut written: Vec<(u32, u32)> = vec![(doc_id, 0)];
     for (id, bytes) in &pieces {
@@ -826,6 +940,204 @@ const BLIP_UID: [u8; 16] = [
 /// `ClientAnchor`). Only the shape id and the `pib` are patched: PowerPoint
 /// validates the rest of the property set, and neither a guessed minimal set nor
 /// the WPS variant (which adds `0x8380`/`0x8381` string properties) survives it.
+/// The root's non-group children: its `TimeNodeAtom` and the property list
+/// that says "this is a slide's main sequence".
+const EFFECT_ROOT_HEAD: [u8; 61] = [
+    0x00, 0x00, 0x27, 0xF1, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x12, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x3D, 0xF1, 0x0D,
+    0x00, 0x00, 0x00, 0x40, 0x01, 0x42, 0xF1, 0x05, 0x00, 0x00, 0x00, 0x01, 0x09, 0x00, 0x00,
+    0x00,
+];
+
+/// The sequence node's children before the groups: its `TimeNodeAtom`, its
+/// property list, `TimeSequenceDataAtom`, and the two `TimeCondition`s that
+/// start the chain.
+const EFFECT_SEQUENCE_HEAD: [u8; 193] = [
+    0x00, 0x00, 0x27, 0xF1, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x18, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x3D, 0xF1, 0x0D,
+    0x00, 0x00, 0x00, 0x40, 0x01, 0x42, 0xF1, 0x05, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x41, 0xF1, 0x14, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x3F,
+    0x00, 0x25, 0xF1, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0xF1, 0x10, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x0F, 0x00, 0x3C, 0xF1, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x2B, 0x04, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4F, 0x00, 0x25, 0xF1, 0x2C, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x28, 0xF1, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x3C, 0xF1, 0x0C, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x2B, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+];
+
+/// A behaviour group's children before its behaviour records: the group's
+/// `TimeNodeAtom`, an empty property list and a start condition.
+const EFFECT_GROUP_HEAD: [u8; 80] = [
+    0x00, 0x00, 0x27, 0xF1, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x3D, 0xF1, 0x00,
+    0x00, 0x00, 0x00, 0x1F, 0x00, 0x25, 0xF1, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0xF1,
+    0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// The four behaviours, taken byte for byte from PowerPoint 2016's own files
+/// (docs/ppt.md §9.30.2). Every one starts with its group's innermost
+/// `TimeNodeContainer` and carries the shape id in two `VisualShapeAtom`s,
+/// which [`effect_group`] patches in.
+const EFFECT_EMPHASIS: &[u8] = include_bytes!("../templates/emphasis-set.bin");
+const EFFECT_EXIT: &[u8] = include_bytes!("../templates/exit.bin");
+const EFFECT_PATH: &[u8] = include_bytes!("../templates/path-move.bin");
+
+/// `SlideTime10Atom` payload: the slide's own timestamp. PowerPoint accepts
+/// any value here; the one below is from a real file.
+const EFFECT_SLIDE_TIME: [u8; 8] = [0xD1, 0x80, 0xDD, 0x01, 0xC0, 0x1E, 0x6E, 0x4F];
+
+/// A `TimeNodeContainer`. Every one PowerPoint writes has `recInstance` 1 —
+/// the zero a plain [`container`] would give makes PowerPoint refuse the file
+/// (`docs/ppt.md` §9.30.1).
+fn time_container(children: &[Vec<u8>]) -> Vec<u8> {
+    let payload: Vec<u8> = children.iter().flatten().copied().collect();
+    ppt(0xF, 1, RT_TIME_NODE_CONTAINER, &payload)
+}
+
+/// One behaviour group for an effect on `spid`.
+fn effect_group(kind: EffectKind, spid: u32) -> Vec<u8> {
+    let template = match kind {
+        // An emphasis is PowerPoint's "emphasis-set": the same fade-in an
+        // entry uses, with the visibility set instead of a transition.
+        EffectKind::Emphasis => EFFECT_EMPHASIS,
+        EffectKind::Exit => EFFECT_EXIT,
+        EffectKind::MotionPath => EFFECT_PATH,
+    };
+    let mut behaviour = template.to_vec();
+    // Both `VisualShapeAtom`s name the shape; the rest of the record is a
+    // constant property set.
+    // `VisualShapeAtom`s name the shape. They are walked as records, not
+    // searched for by byte pattern, because their payload's own third word is a
+    // `ff ff ff ff` that looks like the start of a record.
+    let mut at = 0usize;
+    while at + 28 <= behaviour.len() {
+        let kind = u16::from_le_bytes([behaviour[at + 2], behaviour[at + 3]]);
+        let len = u32::from_le_bytes([
+            behaviour[at + 4],
+            behaviour[at + 5],
+            behaviour[at + 6],
+            behaviour[at + 7],
+        ]);
+        if kind == RT_VISUAL_SHAPE_ATOM && len == 20 {
+            // Payload word 2 is the shape id; the two before it are constant.
+            behaviour[at + 16..at + 20].copy_from_slice(&spid.to_le_bytes());
+            at += 28;
+            continue;
+        }
+        at += 1;
+    }
+    let mut children = EFFECT_GROUP_HEAD.to_vec();
+    children.extend_from_slice(&behaviour);
+    time_container(&[children])
+}
+
+/// One `ParaBuildContainer`: the build list entry that tells PowerPoint which
+/// shapes get built (i.e. animated) and in what order.
+fn para_build(ordinal: u32, spid: u32) -> Vec<u8> {
+    let mut build = Vec::with_capacity(16);
+    build.extend_from_slice(&1u32.to_le_bytes());
+    build.extend_from_slice(&ordinal.to_le_bytes());
+    build.extend_from_slice(&spid.to_le_bytes());
+    build.extend_from_slice(&1u32.to_le_bytes());
+    let mut para = Vec::with_capacity(16);
+    para.extend_from_slice(&3u32.to_le_bytes());
+    para.extend_from_slice(&1u32.to_le_bytes());
+    para.extend_from_slice(&0u64.to_le_bytes());
+    container(
+        RT_PARA_BUILD,
+        &[ppt(0, 0, RT_BUILD_ATOM, &build), ppt(1, 0, RT_PARA_BUILD_ATOM, &para)],
+    )
+}
+
+/// The `ProgTags` record carrying a slide's timing tree, or `None` when the
+/// slide has no emphasis, exit or motion path.
+/// The `spid` of a shape container: its `OfficeArtFSP` child's first word.
+fn first_spid(data: &[u8], start: usize, end: usize) -> Option<u32> {
+    crate::records(data, start, end)
+        .into_iter()
+        .find(|rec| rec.kind == ESCHER_SP && rec.len >= 4)
+        .map(|rec| {
+            let at = rec.offset + 8;
+            u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+        })
+}
+
+/// The effects of a cloned slide, resolved against the shape ids the template
+/// handed out (`ids` is in text order: title first, then the body).
+fn cloned_effects(spec: &SlideSpec, ids: &[u32]) -> Vec<(u32, EffectKind)> {
+    spec.effects
+        .iter()
+        .filter_map(|effect| {
+            let index = match effect.target {
+                EffectTarget::Title => 0,
+                EffectTarget::Body => usize::from(!spec.title.is_empty()),
+            };
+            ids.get(index).map(|spid| (*spid, effect.kind))
+        })
+        .collect()
+}
+
+/// A cloned slide keeps the template's own trailing records (the show flags and
+/// the slide-show bitmap atom); the timing tree has to sit between them, right
+/// before the `0x041D` flags, exactly where PowerPoint puts it (§9.30).
+fn trailing_with_tags(trailing: &[u8], effects: &[(u32, EffectKind)]) -> Vec<u8> {
+    let Some(tags) = prog_tags(effects) else {
+        return trailing.to_vec();
+    };
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= trailing.len() {
+        let Some(rec) = crate::read_record(trailing, pos, trailing.len()) else { break };
+        if rec.kind == RT_SLIDE_FLAGS_RECORD {
+            out.extend_from_slice(&tags);
+        }
+        out.extend_from_slice(&trailing[pos..pos + 8 + rec.len]);
+        if rec.len == 0 {
+            break;
+        }
+        pos += 8 + rec.len;
+    }
+    out.extend_from_slice(&trailing[pos.min(trailing.len())..]);
+    out
+}
+
+fn prog_tags(effects: &[(u32, EffectKind)]) -> Option<Vec<u8>> {
+    if effects.is_empty() {
+        return None;
+    }
+    let mut sequence_payload = EFFECT_SEQUENCE_HEAD.to_vec();
+    for (spid, kind) in effects {
+        sequence_payload.extend_from_slice(&effect_group(*kind, *spid));
+    }
+    let sequence = time_container(&[sequence_payload]);
+    let root = time_container(&[EFFECT_ROOT_HEAD.to_vec(), sequence]);
+    let builds: Vec<Vec<u8>> = effects
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (spid, _))| para_build(ordinal as u32, *spid))
+        .collect();
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&ppt(0, 0, RT_SLIDE_TIME, &EFFECT_SLIDE_TIME));
+    blob.extend_from_slice(&ppt(0, 0, RT_HASH_CODE, &0u32.to_le_bytes()));
+    blob.extend_from_slice(&root);
+    blob.extend_from_slice(&container(RT_BUILD_LIST, &builds));
+    let name = ppt(0, 0, 0x0FBA, &[
+        0x5F, 0x00, 0x5F, 0x00, 0x5F, 0x00, 0x50, 0x00, 0x50, 0x00, 0x54, 0x00, 0x31, 0x00, 0x30,
+        0x00,
+    ]);
+    let tag = container(
+        RT_PROG_BINARY_TAG,
+        &[name, ppt(0, 0, RT_BINARY_TAG_DATA, &blob)],
+    );
+    Some(container(RT_PROG_TAGS, &[tag]))
+}
+
 /// The `spid` of an `SpContainer`, read from its `OfficeArtFSP` child.
 fn spid_of(shape: &[u8]) -> Option<u32> {
     let rec = crate::read_record(shape, 0, shape.len())?;
@@ -909,6 +1221,27 @@ pub fn slide_record_full(
     transition: Option<Transition>,
     hidden: bool,
 ) -> Vec<u8> {
+    slide_record_effects(cluster, master, notes, flags, shapes, transition, hidden, &[])
+}
+
+/// [`slide_record_full`] plus the timing tree: the emphasis, exit and
+/// motion-path effects that play on the slide (`docs/ppt.md` §9.30).
+///
+/// Entries are not in here — they live in each shape's
+/// [`AnimationInfoAtom`]. A slide only needs the tree when one of these three
+/// kinds is asked for, which is also the only case PowerPoint writes a
+/// `PP10SlideBinaryTagExtension` for.
+#[allow(clippy::too_many_arguments)]
+pub fn slide_record_effects(
+    cluster: u16,
+    master: u32,
+    notes: u32,
+    flags: u16,
+    shapes: &[Vec<u8>],
+    transition: Option<Transition>,
+    hidden: bool,
+    effects: &[(u32, EffectKind)],
+) -> Vec<u8> {
     let atom = slide_atom_full(0x10, [0; 8], master, notes, flags);
     let mut body = ppt(2, 0, RT_SLIDE_ATOM, &atom);
     // PowerPoint writes its slide-show atom right after the slide atom. A
@@ -925,6 +1258,11 @@ pub fn slide_record_full(
     body.extend_from_slice(&container(RT_PPDRAWING, &[dg_container(cluster, shapes)]));
     // Every real slide carries the slide-show flags after its drawing.
     body.extend_from_slice(&ppt(0, 1, RT_SLIDE_SHOW_SLIDE_INFO, &SLIDE_SHOW_INFO));
+    // The timing tree comes last, after the slide-show flags, and only the
+    // three effect kinds below need one.
+    if let Some(tags) = prog_tags(effects) {
+        body.extend_from_slice(&tags);
+    }
     ppt(0xF, 0, RT_SLIDE, &body)
 }
 
@@ -1257,6 +1595,164 @@ fn doc_fbse(image_len: u32, refs: u32) -> Vec<u8> {
     rec
 }
 
+/// Move a cloned drawing into `cluster`.
+///
+/// Every slide needs its own drawing cluster: PowerPoint keys the shape-id
+/// allocator (`OfficeArtFDGGBlock`) by cluster, so clones that keep the
+/// template's cluster all answer to the same entry and only the first slide's
+/// effects are believed (§9.30). The group shape and the shapes are renumbered
+/// with the same offset, which is what PowerPoint itself does when a slide is
+/// duplicated.
+fn renumber_cluster(drawing: &mut [u8], cluster: u16) -> Option<(u16, u32, u32)> {
+    let mut old = None;
+    let mut shapes = 0u32;
+    let mut last = 0u32;
+    renumber(drawing, 0, drawing.len(), cluster, &mut old, &mut shapes, &mut last)?;
+    let from = old?;
+    Some((from, shapes, last))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn renumber(
+    data: &mut [u8],
+    start: usize,
+    end: usize,
+    cluster: u16,
+    old: &mut Option<u16>,
+    shapes: &mut u32,
+    last: &mut u32,
+) -> Option<()> {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let ver_inst = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let kind = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        let len = u32::from_le_bytes([
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ]) as usize;
+        let stop = (pos + 8 + len).min(end);
+        let body = pos + 8;
+        if kind == 0xF008 && len >= 8 {
+            // `OfficeArtFDG`: `cspid` (how many ids this cluster issued) first,
+            // then the last id handed out. Only the last id moves with the
+            // cluster; the count stays.
+            let was = ver_inst >> 4;
+            *old = Some(was);
+            let base_new = (cluster as u32) << 10;
+            let base_old = (was as u32) << 10;
+            let last_id =
+                u32::from_le_bytes([data[body + 4], data[body + 5], data[body + 6], data[body + 7]]);
+            data[pos..pos + 2].copy_from_slice(&((cluster << 4) | (ver_inst & 0xF)).to_le_bytes());
+            if last_id >= base_old {
+                let moved = last_id - base_old + base_new;
+                data[body + 4..body + 8].copy_from_slice(&moved.to_le_bytes());
+                *last = moved;
+            }
+            *shapes = u32::from_le_bytes([data[body], data[body + 1], data[body + 2], data[body + 3]]);
+        } else if kind == 0xF00A && len >= 4 {
+            let was = u32::from_le_bytes([data[body], data[body + 1], data[body + 2], data[body + 3]]);
+            let base_old = (was >> 10) << 10;
+            data[body..body + 4].copy_from_slice(&(was - base_old + ((cluster as u32) << 10)).to_le_bytes());
+        }
+        if ver_inst & 0xF == 0xF {
+            renumber(data, body, stop, cluster, old, shapes, last)?;
+        }
+        pos = stop;
+        if len == 0 {
+            break;
+        }
+    }
+    Some(())
+}
+
+/// Shift every shape id from one cluster to another.
+fn shift_ids(ids: &mut [u32], to: u16, from: u16) {
+    let delta = ((to as u32) << 10).wrapping_sub((from as u32) << 10);
+    for id in ids.iter_mut() {
+        *id = id.wrapping_add(delta);
+    }
+}
+
+/// The template's highest drawing cluster plus one, so a cloned slide can be
+/// moved into a cluster of its own.
+fn template_next_cluster(stream: &[u8]) -> Option<u16> {
+    fn walk(data: &[u8], start: usize, end: usize) -> Option<u16> {
+        let mut best: Option<u16> = None;
+        let mut pos = start;
+        while pos + 8 <= end {
+            let ver_inst = u16::from_le_bytes([data[pos], data[pos + 1]]);
+            let kind = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+            let len = u32::from_le_bytes([
+                data[pos + 4],
+                data[pos + 5],
+                data[pos + 6],
+                data[pos + 7],
+            ]) as usize;
+            let stop = (pos + 8 + len).min(end);
+            if kind == 0xF008 {
+                let cluster = ver_inst >> 4;
+                best = Some(best.map_or(cluster, |b| b.max(cluster)));
+            }
+            if ver_inst & 0xF == 0xF {
+                if let Some(found) = walk(data, pos + 8, stop) {
+                    best = Some(best.map_or(found, |b| b.max(found)));
+                }
+            }
+            pos = stop;
+            if len == 0 {
+                break;
+            }
+        }
+        best
+    }
+    walk(stream, 0, stream.len()).map(|c| c.saturating_add(1))
+}
+
+/// Add the clusters the cloned slides moved into, so the drawing group's
+/// `OfficeArtFDGGBlock` lists them the way PowerPoint lists its own (§9.30).
+fn patch_clusters(rec: &mut Vec<u8>, clusters: &[(u32, u32, u32)]) {
+    if clusters.is_empty() {
+        return;
+    }
+    let Some(dgg_at) = find_record(rec, 8, 0xF000) else {
+        return;
+    };
+    let Some(at) = find_record(rec, dgg_at + 8, 0xF006) else {
+        return;
+    };
+    let pay = at + 8;
+    let len = u32::from_le_bytes(rec[at + 4..at + 8].try_into().unwrap()) as usize;
+    let spid_max = u32::from_le_bytes(rec[pay..pay + 4].try_into().unwrap());
+    let count = u32::from_le_bytes(rec[pay + 12..pay + 16].try_into().unwrap());
+    let mut payload = rec[pay..pay + len].to_vec();
+    let mut new_max = spid_max;
+    let mut added_ids = 0u32;
+    for (cluster, used, last) in clusters {
+        new_max = new_max.max(last.saturating_add(1));
+        added_ids += *used;
+        payload.extend_from_slice(&cluster.to_le_bytes());
+        payload.extend_from_slice(&used.to_le_bytes());
+    }
+    payload[0..4].copy_from_slice(&new_max.to_le_bytes());
+    let ids = u32::from_le_bytes(payload[8..12].try_into().unwrap()) + added_ids;
+    payload[8..12].copy_from_slice(&ids.to_le_bytes());
+    let clusters_now = count + clusters.len() as u32;
+    payload[12..16].copy_from_slice(&clusters_now.to_le_bytes());
+    // `cspidCur` is one past the cluster count, not the number of ids: a
+    // template with 13 clusters writes 14 (measured on `samples/ms/minimal.ppt`).
+    payload[4..8].copy_from_slice(&(clusters_now + 1).to_le_bytes());
+    let delta = payload.len() as i64 - len as i64;
+    let new_len = payload.len() as u32;
+    rec.splice(pay..pay + len, payload);
+    rec[at + 4..at + 8].copy_from_slice(&new_len.to_le_bytes());
+    for offset in [dgg_at, 0] {
+        let v = u32::from_le_bytes(rec[offset + 4..offset + 8].try_into().unwrap()) as i64;
+        rec[offset + 4..offset + 8].copy_from_slice(&((v + delta) as u32).to_le_bytes());
+    }
+}
+
 /// Register `added` new shapes in the document's drawing group.
 ///
 /// `PPDrawingGroup` → `DggContainer` holds three things PowerPoint checks when a
@@ -1530,13 +2026,16 @@ fn text_atom_body(text: String) -> String {
 }
 
 /// Copy a record range, replacing the text inside every `ClientTextbox`.
-fn clone_with_text(
+/// The shape ids the clone kept are pushed onto `ids`, in text order, so a
+/// cloned slide can name them in its timing tree (§9.30).
+fn clone_with_ids(
     data: &[u8],
     start: usize,
     end: usize,
     spec: &SlideSpec,
     used: &mut usize,
     spid: &mut u32,
+    ids: &mut Vec<u32>,
 ) -> Vec<u8> {
     if std::env::var("PPT_WRITE_PASSTHROUGH").is_ok() {
         return data[start..end].to_vec();
@@ -1558,8 +2057,8 @@ fn clone_with_text(
             // The client data comes before the text box that states the text,
             // so `used` still counts the shapes whose text we already replaced:
             // the first one is the title. The template's own children stay, the
-            // animation container simply goes first (§9.29).
-            let rebuilt = clone_with_text(data, body, stop, spec, used, spid);
+            // effects simply go first (§9.29, §9.30).
+            let rebuilt = clone_with_ids(data, body, stop, spec, used, spid, ids);
             let mut children = Vec::new();
             let animation = if *used == 0 { spec.title_animation } else { spec.body_animation };
             if let Some(animation) = animation {
@@ -1571,7 +2070,14 @@ fn clone_with_text(
             children.push(rebuilt);
             out.extend(ppt(rec.ver as u16, rec.instance, rec.kind, &children.concat()));
         } else if recurses {
-            let rebuilt = clone_with_text(data, body, stop, spec, used, spid);
+            // A shape states its id before its text, so `spid` is the one the
+            // text atoms below belong to.
+            if rec.kind == ESCHER_SP_CONTAINER {
+                if let Some(id) = first_spid(data, body, stop) {
+                    *spid = id;
+                }
+            }
+            let rebuilt = clone_with_ids(data, body, stop, spec, used, spid, ids);
             out.extend(ppt(rec.ver as u16, rec.instance, rec.kind, &rebuilt));
         } else if rec.kind == ESCHER_SP && rec.len >= 8 {
             // Keep the template's shape ids: PowerPoint allocates them in
@@ -1583,6 +2089,11 @@ fn clone_with_text(
             // PowerPoint writes ASCII-only text as a byte atom. Keep that type
             // when our text is ASCII, otherwise switch to the UTF-16 atom.
             let text = text_atom_body(pick_text(spec, *used));
+            // The effects are addressed by text order (title first), so the id
+            // of the shape whose text this is has to be recorded here, not when
+            // the shape itself is met: a template may carry shapes without text
+            // before the ones we fill in.
+            ids.push(*spid);
             *used += 1;
             counts = Some((stop - body, text.chars().count()));
             if text.is_ascii() {
@@ -1593,6 +2104,7 @@ fn clone_with_text(
             }
         } else if rec.kind == RT_TEXT_CHARS_ATOM {
             let text = text_atom_body(pick_text(spec, *used));
+            ids.push(*spid);
             *used += 1;
             counts = Some((rec.len / 2, text.chars().count()));
             let utf16: Vec<u8> = text.chars().flat_map(|c| (c as u16).to_le_bytes()).collect();
@@ -3187,6 +3699,71 @@ mod generated_tests {
             .find(|run| run.animation.is_some())
             .map(|run| run.animation.unwrap().text_level_effect());
         assert_eq!(level, Some(2));
+    }
+
+    /// Emphasis, exit and motion-path effects go into the slide's own timing
+    /// tree, and the reader finds them again on the right shape (§9.30).
+    #[test]
+    fn effects_land_in_the_slide_timing_tree() {
+        for kind in [EffectKind::Emphasis, EffectKind::Exit, EffectKind::MotionPath] {
+            let slides = [SlideSpec::new("effect")
+                .with_body(&["one", "two"])
+                .with_body_effect(kind)];
+            let bytes = write_presentation(&slides).unwrap();
+            let read = crate::parse(&bytes).unwrap();
+            let effects = &read.slides[0].effects;
+            assert_eq!(effects.len(), 1, "{:?} should be one effect", kind);
+            assert_eq!(effects[0].kind, kind);
+            // The body is the second shape of the cluster (the title is first
+            // even when it is empty), so its id is `cluster << 10 | 2`.
+            let cluster = effects[0].spid >> 10;
+            assert_eq!(effects[0].spid, (cluster << 10) | 2, "the effect names the body");
+        }
+    }
+
+    /// The cloned path animates any slide, not just the first: each clone in
+    /// the deck has to move into a drawing cluster of its own, because the
+    /// document's id allocator is keyed by cluster (§9.30).
+    #[test]
+    fn cloned_slides_each_get_their_own_cluster() {
+        let template =
+            std::fs::read("../../samples/ms/minimal.ppt").expect("template sample is committed");
+        let mut slides = Vec::new();
+        for i in 0..3usize {
+            slides.push(
+                SlideSpec::new(format!("S{}", i + 1))
+                    .with_body(&["one", "two"])
+                    .with_body_effect(EffectKind::Exit),
+            );
+        }
+        let bytes = write_from_slide_template(&template, &slides).unwrap();
+        let read = crate::parse(&bytes).unwrap();
+        let mut clusters = Vec::new();
+        for slide in &read.slides {
+            assert_eq!(slide.effects.len(), 1, "every slide is animated");
+            assert_eq!(slide.effects[0].kind, EffectKind::Exit);
+            clusters.push(slide.effects[0].spid >> 10);
+        }
+        clusters.sort_unstable();
+        clusters.dedup();
+        assert_eq!(clusters.len(), 3, "one cluster per slide, got {clusters:?}");
+    }
+
+    /// Without an effect the slide carries no timing tree at all, so a deck
+    /// that asks for nothing stays byte-identical to the plain one.
+    #[test]
+    fn a_slide_without_effects_has_no_timing_tree() {
+        let bytes = write_presentation(&[SlideSpec::new("plain").with_body(&["one"])]).unwrap();
+        let read = crate::parse(&bytes).unwrap();
+        assert!(read.slides[0].effects.is_empty());
+        // The deck's template carries `1388` records of its own, so the check
+        // has to look at the slide's own record.
+        let rec = crate::read_record(&bytes, read.slides[0].offset, bytes.len()).unwrap();
+        let kinds: Vec<u16> = crate::records(&bytes, rec.offset + 8, rec.offset + 8 + rec.len)
+            .into_iter()
+            .map(|child| child.kind)
+            .collect();
+        assert!(!kinds.contains(&RT_PROG_TAGS), "no timing tree");
     }
 
     /// A hidden slide still carries the show atom — that is where the flag
