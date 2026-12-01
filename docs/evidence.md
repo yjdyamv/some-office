@@ -545,6 +545,36 @@ WPS     0b 00 | 00 00 | 61 24 03 03 24 03 31 24 00 cbUPX 11, istd 0, 三个 sprm
   （Corner 2 / Top 4 / Right 6 / Left 8 / Bottom 0），但 `Bottom` 的 0 与无关
   记录撞车，且只改它 Excel 也不认 —— 只能当「没有图区框」时的兜底。
 
+### 10.4.1 再挖一层：写不出来的不是几何，是 globals
+
+上表那六张图所在的两个文件互相对挖，结论反过来了：**框是影子，`0x089D`
+才是开关，而 `0x089D` 只有和 Excel 的 globals 一起才被承认**。
+
+正向（Excel 自己的文件，改一个字节）：`tools/leg-2.xls` 里把 `0x089D` 的第
+16 字节 `ordinal` 从 2 改成 6 → `Legend.Position` 就地变 `-4152`（right）；
+改成 8 → `-4131`（left）。框一个字节没动。
+
+反向（Excel 自己的文件，删记录）：把 `0x0850`/`0x0852`/`0x0853`/`0x0856`/
+`0x089C`/`0x089D`/`0x089E`/`0x08A4`/`0x08A5`/`0x08A6`/`0x08A7` 这 11 种整族删掉，
+Excel 读它就是 `-4161` —— 和我们的输出一模一样。`crates/officedump/examples/
+mklegendtpl.rs` 的 `DROP` 表扔的正是这 11 种。
+
+整块换（最彻底的一次尝试）：用 `crates/officedump/examples/legtpl.rs` 照常写一个
+带图例的 xls，再把 Excel 那份 3046 字节、151 条记录的完整图表子流（`0x089D`
+在内，尾部 `0x023E/0x088B/0x001D/0x00EF/0x0867` 也在内）装成
+`chart-column-legend.bin`。写出来的子流和 donor 逐字节相同（只差 tab 名、标题
+文字和 `0x1003`/`0x1051` 里的行列格子），**Excel 还是报「Office 检测到文件中的
+问题」**。
+
+根子在 globals（`/c/tmp/hybrid.py` 按第一张工作表的 BOF 切开比对：我们 8340 字节
+126 条，Excel 13768 字节 261 条）：Excel 的 `0x089x` 记录里的字体/格式编号指向
+`0x0031 FONT`（26 条，我们 24）、`0x041E FORMAT`（12 条，我们没有）和
+`0x00E0 XF`（57 条，我们 16），编号对不上就整份文件判坏。这和坐标轴标题写不
+进去（§33.11 之前那节）是同一个病。
+
+四条路全部否掉：只改框 / 只改 `ordinal` / 只补一条 `0x089D`（Excel 直接拒开）/ 
+整块换子流。要做只能先把 globals 的 `FONT`/`FORMAT`/`XF` 照 Excel 重做。
+
 ## 10.5 `.doc` 域的类型码：手抄的表错了四个常用域
 
 `PlcffldMom` 里每个开始标记的高字节是 [MS-DOC] §2.9.90 `flt`。写入器原来

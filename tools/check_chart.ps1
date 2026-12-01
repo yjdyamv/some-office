@@ -52,6 +52,7 @@ try {
             if ($ch.Axes(2).HasTitle) { $axval = $ch.Axes(2).AxisTitle.Text }
         } catch { $axval = "<none>" }
         Write-Host ("  axes: cat=[" + $axcat + "] val=[" + $axval + "]")
+        try { Write-Host ("  plotarea inside=" + $ch.PlotArea.InsideWidth + "x" + $ch.PlotArea.InsideHeight + " left=" + $ch.PlotArea.Left + " top=" + $ch.PlotArea.Top) } catch { }
         $sc = $ch.SeriesCollection()
         Write-Host ("  series=" + $sc.Count)
         for ($j = 1; $j -le $sc.Count; $j++) {
