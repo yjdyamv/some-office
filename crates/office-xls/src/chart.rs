@@ -115,16 +115,26 @@ pub struct Chart {
     pub values: Option<CellRange>,
     /// The cells the category labels are read from (`0x1051` with id 2).
     pub categories: Option<CellRange>,
-    /// Literal numbers the series plots instead of a cell range.
+    /// Literal numbers the first series plots instead of a cell range.
     ///
     /// Excel writes these into a `DataFormat` (`0x0200`) group at the end of
     /// the substream, switched by `DataSourceType` (`0x1065`) and carried by
     /// `CachedValue` (`0x0203`) records. A chart with a cell link has neither,
     /// so this stays empty (see `docs/xls.md` §33.14).
+    ///
+    /// Only the first series; [`Chart::inline_series`] has them all.
     pub inline_values: Vec<f64>,
     /// Literal category labels; the `CachedLabel` (`0x0204`) twin of
     /// [`Chart::inline_values`].
     pub inline_categories: Vec<String>,
+    /// Every series' literal numbers, in series order.
+    ///
+    /// Each `CachedValue` carries the point's index *and* its series, which is
+    /// how Excel keeps several literal series apart in one group; the entries
+    /// are grouped here by that series word, and a series with no cached
+    /// numbers gets an empty entry so the index still matches
+    /// [`Chart::series`] (`docs/xls.md` §33.14).
+    pub inline_series: Vec<Vec<f64>>,
     /// Whether the chart draws a legend (a `Legend` record, `0x1015`).
     pub legend: bool,
     /// Where the legend sits; `None` when the chart has no legend.
@@ -393,8 +403,17 @@ fn cached_value(payload: &[u8]) -> Option<f64> {
     Some(f64::from_le_bytes(d.try_into().ok()?))
 }
 
-/// `CachedLabel` payload: `index u16`, four untouched bytes, `cch u16`,
-/// `grbit u8`, then the characters.
+/// Which series a cached entry belongs to: the second word of both
+/// `CachedValue` and `CachedLabel`. The first word is the point's index.
+///
+/// A single-series chart writes zero, so treating a missing word as series 0
+/// keeps the older one-series files readable.
+fn cached_series(payload: &[u8]) -> usize {
+    payload.get(2..4).map_or(0, |d| u16::from_le_bytes([d[0], d[1]]) as usize)
+}
+
+/// `CachedLabel` payload: `index u16`, `series u16`, two untouched bytes,
+/// `cch u16`, `grbit u8`, then the characters.
 fn cached_label(payload: &[u8]) -> Option<String> {
     if payload.len() < 9 {
         return None;
@@ -542,19 +561,34 @@ pub fn parse_with_formats(
                 match source {
                     1 => {
                         if let Some(v) = cached_value(rec.data) {
-                            chart.inline_values.push(v);
+                            let series = cached_series(rec.data);
+                            if series == 0 {
+                                chart.inline_values.push(v);
+                            }
+                            // Grow only: the cache is stored row by row, so a
+                            // later point of series 0 must not drop the columns
+                            // the first row already created.
+                            if chart.inline_series.len() <= series {
+                                chart.inline_series.resize(series + 1, Vec::new());
+                            }
+                            chart.inline_series[series].push(v);
                         }
                     }
-                    2 => match cached_label(rec.data) {
-                        Some(s) => chart.inline_categories.push(s),
-                        // A numeric category axis caches its labels as numbers.
-                        None => {
-                            if let Some(v) = cached_value(rec.data) {
-                                let s = crate::format_number(v);
-                                chart.inline_categories.push(s);
-                            }
+                    2 => {
+                        // Every series repeats the same labels, so only the first
+                        // series' copy becomes the category list.
+                        if cached_series(rec.data) != 0 {
+                            continue;
                         }
-                    },
+                        let label = match cached_label(rec.data) {
+                            Some(s) => Some(s),
+                            // A numeric category axis caches its labels as numbers.
+                            None => cached_value(rec.data).map(crate::format_number),
+                        };
+                        if let Some(s) = label {
+                            chart.inline_categories.push(s);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -786,10 +820,60 @@ mod tests {
         ];
         let chart = parse(&recs, 0);
         assert_eq!(chart.inline_values, [25.5]);
+        assert_eq!(chart.inline_series, [vec![25.5]]);
         assert_eq!(chart.inline_categories, ["alpha"]);
         assert!(chart.values.is_none(), "no cell range behind it");
         assert!(chart.summary().contains("values=[25.5]"));
-        assert!(chart.summary().contains("cats=[\"alpha\"]"));
+    }
+
+    #[test]
+    fn the_literal_data_group_keeps_the_series_apart() {
+        // Two series cached row by row: point 0 of series 0, point 0 of
+        // series 1, then point 1 of each. Both labels are cached once per
+        // series, and only series 0's copies are the category list.
+        let labels_source = 2u16.to_le_bytes();
+        let values_source = 1u16.to_le_bytes();
+        let mut recs = vec![
+            Record { offset: 0, kind: REC_DATA_FORMAT, data: &[0u8; 14] },
+            Record { offset: 0, kind: REC_DATA_SOURCE_TYPE, data: &labels_source },
+        ];
+        let mut labels: Vec<Vec<u8>> = Vec::new();
+        for point in 0..2u16 {
+            for series in 0..2u16 {
+                let text = if point == 0 { "alpha" } else { "beta" };
+                let mut body = vec![0u8; 6];
+                body[0..2].copy_from_slice(&point.to_le_bytes());
+                body[2..4].copy_from_slice(&series.to_le_bytes());
+                body.extend_from_slice(&((text.len() as u16).to_le_bytes()));
+                body.push(1);
+                for ch in text.encode_utf16() {
+                    body.extend_from_slice(&ch.to_le_bytes());
+                }
+                labels.push(body);
+            }
+        }
+        for body in &labels {
+            recs.push(Record { offset: 0, kind: REC_CACHED_LABEL, data: body });
+        }
+        recs.push(Record { offset: 0, kind: REC_DATA_SOURCE_TYPE, data: &values_source });
+        let mut values: Vec<Vec<u8>> = Vec::new();
+        for (point, series, value) in [(0u16, 0u16, 5.0f64), (0, 1, 10.0), (1, 0, 15.0), (1, 1, 20.0)] {
+            let mut body = vec![0u8; 6];
+            body[0..2].copy_from_slice(&point.to_le_bytes());
+            body[2..4].copy_from_slice(&series.to_le_bytes());
+            body.extend_from_slice(&value.to_le_bytes());
+            values.push(body);
+        }
+        for body in &values {
+            recs.push(Record { offset: 0, kind: REC_CACHED_VALUE, data: body });
+        }
+        recs.push(Record { offset: 0, kind: REC_EOF, data: &[] });
+
+        let chart = parse(&recs, 0);
+        assert_eq!(chart.inline_series, [vec![5.0, 15.0], vec![10.0, 20.0]]);
+        assert_eq!(chart.inline_values, [5.0, 15.0], "series 0 stays in the flat list");
+        assert_eq!(chart.inline_categories, ["alpha", "beta"], "one list, not one per series");
+        assert!(chart.summary().contains("cats=[\"alpha\", \"beta\"]"), "{}", chart.summary());
     }
 
     #[test]

@@ -615,6 +615,32 @@ fields=21 paragraphs=21
 * 类别即使一条都没有，`0x1065` 的「类别开始」标记也必须写；少了它 Excel 把类别
   槽当成「缓存了但为空」，饼图读出 `cats=[,,]` 而不是回退到 1、2、3。
 
+### 10.6.1 多条系列：缓存是表，系列记录要成组复制
+
+单系列的缓存组把每个点写成 `point u16 | 00 00`（第二个字是系列号，单系列恒 0）。
+让 Excel 写一份两条数组系列的 donor（`SeriesCollection.NewSeries()` 后再
+`$s2.Values = [object[]](10,20,30,40)`）就能看到多系列的真实形状：缓存组
+**按行铺开** —— 点 0 的系列 0、点 0 的系列 1、点 1 的系列 0……，每个系列的类别
+字符都重写一遍（内容相同，只有系列号不同）。`0x0200` 的 `colMac` 仍是 1，不是
+系列数。
+
+写侧的三个坑，都是「看起来对、Excel 却读错」：
+
+* 只改缓存组、不复制系列记录块：Excel 只画得出一条系列，另两条没有任何
+  `0x1003`／`0x1051`，等于不存在。系列块必须整组复制（`0x1003` →
+  `0x1033 Begin` → 四条 `0x1051` → `0x100D SeriesText` → `0x1006` → … →
+  `0x1045` → `0x1034 End`），并且 `0x1003` 首字节、`0x1051` 的「有缓存」标志、
+  `0x1004/0x1005` 的两条链接都要换成自带数那一版。
+* 复制时用了模板里**第二条** `SeriesText`（图例标题 `LEGEND-COLUMN`）当名字，
+  因为系列块里 `SeriesText` 出现两次（系列名在前、图例项在后）：克隆只能替换
+  第一处，否则系列名变成图例标题。
+* 读侧把每个 `CachedLabel` 都塞进 `inline_categories`：类别列表变成
+  `alpha, alpha, beta, beta…`，得按系列号过滤，只留系列 0 的那份。
+
+验证：真 Excel 2016 读 `samples/written-chart-series.xls` 的三条系列，
+`values` 分别是 `[5,15,25,35]`／`[10,20,30,40]`／`[7,17,27,37]`，`cats` 三条都是
+`alpha,beta,gamma,delta`；读侧 `Chart.inline_series` 三组也对得上。
+
 ## 11. PowerPoint 的隐含校验：`TextSpecialInfoAtom` 的字符数
 
 写入器生成的文件一度被 PowerPoint 一律判为「Office 检测到文件有问题」，而我们的读取器能完整读回、`Document`/`PersistDirectory`/`UserEditAtom` 与真文件逐字节一致。定位过程（`docs/ppt.md` §9.3）：用 COM 让 PowerPoint 写出**同样文字**的对照文件 `samples/ms/same.ppt`，再 diff 两者最后一个 `Slide` 的子树 —— 唯一差异是：

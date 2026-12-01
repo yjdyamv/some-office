@@ -2693,9 +2693,10 @@ chart 2: type=-4151 hastitle=True haslegend=True legendentries=1
 0x1065 SIIndex         2 B  0x0003  ← 结束标记
 ```
 
-两种值记录的体都是 `index u16 | 4 字节 0 | 8 字节`：数值是 `f64`，类别是
-`cch u16 + 标志字节 + 字符`，**字符恒为 UTF-16LE**（标志字节 `0x01`），ASCII
-也一样——写 CP1252 会让 Excel 读出乱码。
+两种值记录的体都是 `point u16 | series u16 | 2 字节 0 | …`：数值的尾巴是
+`f64`，类别的尾巴是 `cch u16 + 标志字节 + 字符`，**字符恒为 UTF-16LE**（标志
+字节 `0x01`），ASCII 也一样——写 CP1252 会让 Excel 读出乱码。第二个字是
+**系列序号**，单系列时是 0（老写法把这两个字节一起留在 0 里，正好等价）。
 
 #### 关键：系列记录的第一个字节得说「类别也缓存了」
 
@@ -2742,13 +2743,58 @@ chart 2: type=5  title=[WRITER-INLINE-PIE]
 和 `values`/`categories`（区域）互斥：认区域的文件这两处为空，自带的数则
 `values == None`。
 
+#### 多条系列：缓存是一张按行铺开的表，系列各有自己的 `0x1003`
+
+一条系列以上时，缓存组里**不再是一条记录一个点，而是一行一条系列**：
+
+```
+0x0200 DataFormat   rwMac = 点数, colMac = 1（不是系列数）
+0x1065(2)           类别；每行「点 0 系列 0、点 0 系列 1、点 1 系列 0…」
+0x1065(1)           数值，同样的行序
+0x1065(3)
+```
+
+每个系列都重写一遍自己的类别字符（内容相同，`series` 字不同），所以读侧只
+取 `series == 0` 的那份当类别列表，免得列表变成 `alpha,alpha,beta,beta…`。
+
+系列记录那块则是**一条系列一整组 `0x1003`**：`0x1003` + `0x1033 Begin` +
+四条 `0x1051` + `0x100D SeriesText`（系列名）+ `0x1006` + … + `0x1045` +
+`0x1034 End`。`0x1003` 的首字节、`0x1004/0x1005` 的「有缓存」标志、`0x1051`
+的槽位都要照抄第一组的做法，否则 Excel 又回到「把标签当 f64 读」。
+
+写侧：
+
+```rust
+ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
+    .inline(&[5.0, 15.0])                         // 第一条
+    .inline_categories(&["alpha", "beta"])        // 三条共用
+    .inline_series("Second", &[10.0, 20.0])       // 再加一条
+    .series("First")
+```
+
+真 Excel 2016 读回 `samples/written-chart-series.xls`（三条自带数的系列）：
+
+```
+chart 1: type=51 hastitle=True haslegend=True legendpos=-4161 axis=[0..45/5]
+  title=[WRITER-SERIES]  series=3
+  series 1: name=[First]  values=[5,15,25,35]  cats=[alpha,beta,gamma,delta]
+  series 2: name=[Second] values=[10,20,30,40] cats=[alpha,beta,gamma,delta]
+  series 3: name=[Third]  values=[7,17,27,37]  cats=[alpha,beta,gamma,delta]
+```
+
+读侧多一个 `Chart.inline_series: Vec<Vec<f64>>`（按系列分组；`inline_values`
+仍是第一条的扁平列表，保持老接口不变）。
+
 样本与单测：`samples/ms/chart-array.xls` 是 Excel 自己写自带数的 donor
 （`tools/array-chart.ps1` 生成，脚本里给单元格赋值必须
 `$ws.Cells.Item($r,$c).Value2 = [double]$v`，直接赋整数会抛
 `InvalidCastException`）；单测
 `chart::tests::the_literal_data_group_carries_the_numbers_themselves`、
+`chart::tests::the_literal_data_group_keeps_the_series_apart`、
 `write::style_tests::a_chart_can_carry_its_own_numbers`、
-`tests::microsoft_charts_can_cache_their_own_numbers`。
+`write::style_tests::a_chart_can_carry_several_literal_series`、
+`tests::microsoft_charts_can_cache_their_own_numbers`、
+`tests::charts_carry_several_literal_series`。
 
 ## 34. 图片：图在绘图组里，表上只有框
 

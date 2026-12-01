@@ -35,7 +35,9 @@ pub use crate::{
     RuleKind, VAlign,
 };
 pub use crate::chart::ChartKind;
-use crate::chart::{REC_CHART_LINK, REC_SERIES, REC_SERIES_TEXT, REC_VALUE_AXIS};
+use crate::chart::{
+    REC_BEGIN, REC_CHART_LINK, REC_END, REC_SERIES, REC_SERIES_TEXT, REC_VALUE_AXIS,
+};
 
 /// The corners of a range, in the order `ptgArea3d` stores them.
 trait Area {
@@ -2555,6 +2557,14 @@ pub struct ChartSpec<'a> {
     /// Literal category labels, used with [`ChartSpec::inline_values`]. An
     /// empty list numbers the points 1, 2, 3…
     pub inline_categories: Vec<String>,
+    /// More literal series: each entry's numbers are cached in the same
+    /// literal-data group as [`ChartSpec::inline_values`], one series per
+    /// entry (`docs/xls.md` §33.14). The names are the matching entries of
+    /// [`ChartSpec::series_names`].
+    pub inline_more: Vec<Vec<f64>>,
+    /// Names for the extra series, in order; a missing name leaves the series
+    /// called `Series2`, `Series3`… by Excel.
+    pub extra_series_names: Vec<String>,
     /// The value axis' minimum, maximum and major unit; `None` lets Excel
     /// pick the scale.
     pub axis: Option<(f64, f64, f64)>,
@@ -2583,6 +2593,8 @@ impl<'a> ChartSpec<'a> {
             categories: None,
             inline_values: Vec::new(),
             inline_categories: Vec::new(),
+            inline_more: Vec::new(),
+            extra_series_names: Vec::new(),
             axis: None,
             legend: false,
             labels: false,
@@ -2634,6 +2646,17 @@ impl<'a> ChartSpec<'a> {
     /// Label the inline values; ignored unless [`ChartSpec::inline`] is used.
     pub fn inline_categories<S: AsRef<str>>(mut self, labels: &[S]) -> Self {
         self.inline_categories = labels.iter().map(|l| l.as_ref().to_string()).collect();
+        self
+    }
+
+    /// Plot another series of literal numbers next to [`ChartSpec::inline`]'s.
+    ///
+    /// All the series share the category labels and are cached in the same
+    /// literal-data group, told apart by the series word each `CachedValue`
+    /// carries (`docs/xls.md` §33.14).
+    pub fn inline_series(mut self, name: &str, values: &[f64]) -> Self {
+        self.extra_series_names.push(name.to_string());
+        self.inline_more.push(values.to_vec());
         self
     }
 
@@ -2741,42 +2764,58 @@ fn chart_inline_link(id: u8, filled: bool) -> Vec<u8> {
 
 /// The header of a chart's literal-data group. It is a `Dimensions` record
 /// describing the cache as a table: one row per data point, one column per
-/// series, which is why only `rwMac` moves.
-fn chart_inline_header(points: usize) -> Vec<u8> {
+/// series.
+fn chart_inline_header_series(points: usize, series: usize) -> Vec<u8> {
     let mut header = vec![0u8; 14];
     header[4..8].copy_from_slice(&(points as u32).to_le_bytes());
     header[8..10].copy_from_slice(&0u16.to_le_bytes()); // colMic
-    header[10..12].copy_from_slice(&1u16.to_le_bytes()); // colMac: one series
+    header[10..12].copy_from_slice(&(series as u16).to_le_bytes()); // colMac
     header
 }
 
 /// The three blocks the `SIIndex` records switch between: labels (`2`), values
 /// (`1`), then the end marker (`3`). Excel writes the group at the end of the
 /// substream, after every other record of the chart.
-fn chart_inline_blocks(labels: &[String], values: &[f64]) -> Vec<u8> {
+/// The label and value records of a chart's literal-data group.
+///
+/// The cache is a table stored **one row at a time**: for every point, the
+/// label and then one value per series, each record naming its point in the
+/// first word and its series in the second (`docs/xls.md` §33.14). That is why
+/// the category marker is written even with no labels — Excel then knows the
+/// point count and falls back to 1, 2, 3.
+fn chart_inline_blocks_series(labels: &[String], series: &[&[f64]]) -> Vec<u8> {
     let mut out = Vec::new();
     // Both section markers are always present, even with no labels at all:
     // a group that opens straight with the values marker makes Excel read the
     // categories as cached-but-empty instead of falling back to 1, 2, 3.
     rec(&mut out, CHART_REC_DATA_SOURCE, &2u16.to_le_bytes());
-    for (i, label) in labels.iter().enumerate() {
-        let mut body = vec![0u8; 6];
-        body[0..2].copy_from_slice(&(i as u16).to_le_bytes());
-        // Excel always caches a label as 16-bit text here, even for
-        // pure ASCII: the flag byte is 1 and every character is two bytes.
-        body.extend_from_slice(&(label.chars().count() as u16).to_le_bytes());
-        body.push(1);
-        for unit in label.encode_utf16() {
-            body.extend_from_slice(&unit.to_le_bytes());
+    let points = series.iter().map(|s| s.len()).max().unwrap_or(0);
+    for i in 0..points {
+        let Some(label) = labels.get(i) else { break };
+        for (n, _) in series.iter().enumerate() {
+            let mut body = vec![0u8; 6];
+            body[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+            body[2..4].copy_from_slice(&(n as u16).to_le_bytes());
+            // Excel always caches a label as 16-bit text here, even for
+            // pure ASCII: the flag byte is 1 and every character is two bytes.
+            body.extend_from_slice(&(label.chars().count() as u16).to_le_bytes());
+            body.push(1);
+            for unit in label.encode_utf16() {
+                body.extend_from_slice(&unit.to_le_bytes());
+            }
+            rec(&mut out, CHART_REC_CACHED_LABEL, &body);
         }
-        rec(&mut out, CHART_REC_CACHED_LABEL, &body);
     }
     rec(&mut out, CHART_REC_DATA_SOURCE, &1u16.to_le_bytes());
-    for (i, value) in values.iter().enumerate() {
-        let mut body = vec![0u8; 6];
-        body[0..2].copy_from_slice(&(i as u16).to_le_bytes());
-        body.extend_from_slice(&value.to_le_bytes());
-        rec(&mut out, CHART_REC_CACHED_VALUE, &body);
+    for i in 0..points {
+        for (n, values) in series.iter().enumerate() {
+            let Some(value) = values.get(i) else { continue };
+            let mut body = vec![0u8; 6];
+            body[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+            body[2..4].copy_from_slice(&(n as u16).to_le_bytes());
+            body.extend_from_slice(&value.to_le_bytes());
+            rec(&mut out, CHART_REC_CACHED_VALUE, &body);
+        }
     }
     rec(&mut out, CHART_REC_DATA_SOURCE, &3u16.to_le_bytes());
     out
@@ -2789,8 +2828,16 @@ fn chart_inline_blocks(labels: &[String], values: &[f64]) -> Vec<u8> {
 fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Option<Vec<u8>>) {
     let template = chart_template(spec.kind, spec.legend, spec.labels);
     let inline = !spec.inline_values.is_empty();
+    // Every literal series of the chart: the first one comes from
+    // `inline_values`, the rest from `inline_more`.
+    let mut all: Vec<&[f64]> = Vec::new();
+    if inline {
+        all.push(&spec.inline_values);
+        all.extend(spec.inline_more.iter().map(|v| v.as_slice()));
+    }
+    let series_count = all.len().max(1);
     let count = if inline {
-        spec.inline_values.len() as u16
+        all.iter().map(|s| s.len()).max().unwrap_or(0) as u16
     } else {
         spec.values.1.saturating_sub(spec.values.0) + 1
     };
@@ -2805,14 +2852,36 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
     // The template ends with an empty literal-data group; when the chart plots
     // literal numbers this is where the real one goes, in place of its stubs.
     let mut skip_sources = false;
+    // The template holds one series block (`0x1003` … its closing `End`). Its
+    // bytes are remembered so a second literal series can be copied from it,
+    // and its nesting depth tells us where the block ends.
+    let mut series_block: Option<(usize, usize)> = None;
+    let mut series_at: Option<usize> = None;
+    let mut series_head: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut extra_emitted = false;
     while at + 4 <= template.len() && tail.is_none() {
         let kind = u16::from_le_bytes([template[at], template[at + 1]]);
         let len = u16::from_le_bytes([template[at + 2], template[at + 3]]) as usize;
         let end = (at + 4 + len).min(template.len());
         let mut body = template[at + 4..end].to_vec();
         let mut emit = true;
+        if series_at.is_some() && series_block.is_none() {
+            if kind == REC_BEGIN {
+                depth += 1;
+            } else if kind == REC_END {
+                // The template's own `Series` block is everything up to the
+                // `End` that closes its outermost `Begin`.
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    series_block = series_at.map(|start| (start, at + 4));
+                }
+            }
+        }
         match kind {
             REC_SERIES => {
+                series_at = Some(at);
+                series_head = Some(at);
                 // Byte 0 says what the series carries: `0x03` when the
                 // categories are cached in the literal-data group as well as
                 // the values, `0x01` when only the values are. Excel reads
@@ -2844,10 +2913,10 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
             },
             CHART_REC_DATA_FORMAT => {
                 if inline {
-                    rec(&mut out, kind, &chart_inline_header(count as usize));
-                    out.extend_from_slice(&chart_inline_blocks(
+                    rec(&mut out, kind, &chart_inline_header_series(count as usize, series_count));
+                    out.extend_from_slice(&chart_inline_blocks_series(
                         &spec.inline_categories,
-                        &spec.inline_values,
+                        &all,
                     ));
                     skip_sources = true;
                     emit = false;
@@ -2879,11 +2948,68 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
             rec(&mut out, kind, &body);
         }
         at += 4 + len;
+        // A literal chart caches every series in the same group, so each extra
+        // series needs its own block of records. Excel writes them back to
+        // back: clone the template's series block, retag its `SeriesText` with
+        // the next name.
+        if series_block.is_some() && !extra_emitted {
+            // The cloned blocks must carry the same literal-data claims as the
+            // first series, or Excel reads their labels as doubles.
+            let mut body0 = [0u8; 12];
+            if let Some(head) = series_head {
+                body0[..12].copy_from_slice(&template[head + 4..head + 16]);
+            }
+            if inline {
+                body0[0] = if cached_categories { 0x03 } else { 0x01 };
+            }
+            body0[4..6].copy_from_slice(&category_count.to_le_bytes());
+            body0[6..8].copy_from_slice(&count.to_le_bytes());
+            if let Some((start, stop)) = series_block.take() {
+                let block = &template[start..stop];
+                for n in 0..all.len().saturating_sub(1) {
+                    let name = spec.extra_series_names.get(n).map_or("", String::as_str);
+                    out.extend_from_slice(&clone_series_block(block, name, &body0, cached_categories));
+                }
+            }
+            extra_emitted = true;
+        }
         if kind == REC_EOF {
             tail = Some(template[at..].to_vec());
         }
     }
     (out, tail)
+}
+
+/// One series block, retagged for another literal series: the `Series` record
+/// gets the first series' body, the `SeriesText` gets `name`, and the two
+/// `0x1051` links become literal-data links.
+fn clone_series_block(block: &[u8], name: &str, head: &[u8; 12], cached_categories: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(block.len() + name.len() * 2);
+    let mut at = 0usize;
+    let mut named = false;
+    while at + 4 <= block.len() {
+        let kind = u16::from_le_bytes([block[at], block[at + 1]]);
+        let len = u16::from_le_bytes([block[at + 2], block[at + 3]]) as usize;
+        if at + 4 + len > block.len() {
+            break;
+        }
+        let body = &block[at + 4..at + 4 + len];
+        match kind {
+            REC_SERIES => rec(&mut out, kind, head),
+            REC_SERIES_TEXT if !named => {
+                named = true;
+                rec(&mut out, kind, &chart_text(name));
+            }
+            REC_CHART_LINK => match body.first().copied() {
+                Some(0x01) => rec(&mut out, kind, &chart_inline_link(0x01, true)),
+                Some(0x02) => rec(&mut out, kind, &chart_inline_link(0x02, cached_categories)),
+                _ => rec(&mut out, kind, body),
+            },
+            _ => rec(&mut out, kind, body),
+        }
+        at += 4 + len;
+    }
+    out
 }
 
 /// A record sequence's spans: `(kind, body start, body length)`.
@@ -3912,6 +4038,49 @@ here");
             .find(|r| r.kind == crate::chart::REC_SERIES)
             .expect("series record");
         assert_eq!(series.data[0], 0x03);
+    }
+
+    /// The string of a `SeriesText`-shaped record: 4 header bytes, then UTF-16.
+    fn first_text(rec: &crate::Record) -> String {
+        let units: Vec<u16> = rec.data[4..]
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn a_chart_can_carry_several_literal_series() {
+        // Each extra series needs its own block of `Series` records beside the
+        // first, and every cached point says which series it belongs to
+        // (docs/xls.md §33.14).
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("no cells".into()) }];
+        let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
+            .inline(&[5.0, 15.0])
+            .inline_categories(&["alpha", "beta"])
+            .inline_series("Second", &[10.0, 20.0])
+            .series("First")];
+        let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let chart = &wb.charts[0];
+        assert_eq!(chart.series, ["First", "Second"]);
+        assert_eq!(chart.inline_series, [vec![5.0, 15.0], vec![10.0, 20.0]]);
+        assert_eq!(chart.inline_categories, ["alpha", "beta"], "the labels are shared");
+
+        let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
+        let recs = crate::records(&stream);
+        let blocks: Vec<_> = recs.iter().filter(|r| r.kind == crate::chart::REC_SERIES).collect();
+        assert_eq!(blocks.len(), 2, "one `Series` block per series");
+        for block in blocks {
+            assert_eq!(block.data[0], 0x03, "each series admits to caching labels");
+        }
+        let names: Vec<String> = recs
+            .iter()
+            .filter(|r| r.kind == crate::chart::REC_SERIES_TEXT)
+            .map(first_text)
+            .collect();
+        assert_eq!(names[..2], ["First", "Second"], "each block is named by the caller");
     }
 
     #[test]

@@ -1327,6 +1327,30 @@ line two").author("amy"),
         println!("samples/written-chart-inline.xls ({} bytes)", xls.len());
     }
 
+    // Several literal series share one cache group, told apart by the series
+    // word every cached point carries (`docs/xls.md` §33.14).
+    {
+        use office_xls::write::{ChartKind, ChartSpec, SheetData};
+        let cells = vec![Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("three literal series".to_string()),
+        }];
+        let charts = [ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (2, 0))
+            .inline(&[5.0, 15.0, 25.0, 35.0])
+            .inline_categories(&["alpha", "beta", "gamma", "delta"])
+            .inline_series("Second", &[10.0, 20.0, 30.0, 40.0])
+            .inline_series("Third", &[7.0, 17.0, 27.0, 37.0])
+            .title("WRITER-SERIES")
+            .series("First")
+            .legend()];
+        let sheet = SheetData::new("Series", &cells).with_charts(&charts);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-chart-series.xls", &xls).unwrap();
+        println!("samples/written-chart-series.xls ({} bytes)", xls.len());
+    }
+
     // Data labels: the label block lives inside the series, so it comes from
     // the template like the legend does; a label's custom number format is a
     // workbook-level `FORMAT` record the chart points at (docs/xls.md §33.10).

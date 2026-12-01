@@ -821,6 +821,22 @@ fn microsoft_charts_can_cache_their_own_numbers() {
     assert!(chart.summary().contains("values=[5,15,25,35]"));
 }
 
+/// Several literal series share one cache group: the writer must give each its
+/// own `Series` block and the reader must keep their points apart.
+#[test]
+fn charts_carry_several_literal_series() {
+    let p = sample("written-chart-series.xls");
+    if !p.exists() {
+        return;
+    }
+    let wb = office_xls::parse(&std::fs::read(&p).unwrap()).unwrap();
+    let chart = wb.charts.first().expect("one chart");
+    assert!(chart.values.is_none(), "no cell range is named");
+    assert_eq!(chart.series, ["First", "Second", "Third"]);
+    assert_eq!(chart.inline_series, [vec![5.0, 15.0, 25.0, 35.0], vec![10.0, 20.0, 30.0, 40.0], vec![7.0, 17.0, 27.0, 37.0]]);
+    assert_eq!(chart.inline_categories, ["alpha", "beta", "gamma", "delta"], "one label list for all three");
+}
+
 /// The `flt` code beside each field comes from `PlcffldMom`, so the reader can
 /// name a field's kind without pattern-matching its instruction, and a file Word
 /// mis-typed shows up as a wrong code rather than as a bare instruction.
