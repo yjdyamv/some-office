@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 363 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 366 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
