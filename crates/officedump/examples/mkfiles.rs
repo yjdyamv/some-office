@@ -1351,6 +1351,44 @@ line two").author("amy"),
         println!("samples/written-chart-series.xls ({} bytes)", xls.len());
     }
 
+    // Defined names: Excel's name box, three kinds of payload in one record
+    // (a range, a constant and a formula that names another name).
+    {
+        use office_xls::write::{DefinedNameSpec, SheetData};
+        let data: Vec<Cell> = [(0u16, 0.0), (1, 1.0), (2, 2.0)]
+            .into_iter()
+            .map(|(row, value)| Cell {
+                row,
+                col: 0,
+                xf: 0,
+                value: CellValue::Number(value),
+            })
+            .collect();
+        let rates: Vec<Cell> = [(0u16, 10.0), (1, 20.0)]
+            .into_iter()
+            .map(|(row, value)| Cell {
+                row,
+                col: 0,
+                xf: 0,
+                value: CellValue::Number(value),
+            })
+            .collect();
+        let names = [
+            DefinedNameSpec::new("MyRange", "Data!$A$1:$B$3"),
+            DefinedNameSpec::new("Rate", "0.07"),
+            DefinedNameSpec::new("Other", "Rates!$A$1:$A$2"),
+            DefinedNameSpec::new("HiddenOne", "Data!$C$3").hidden(),
+            DefinedNameSpec::new("Dbl", "Rate*2"),
+        ];
+        let sheets = [
+            SheetData { defined_names: &names, ..SheetData::new("Data", &data) },
+            SheetData::new("Rates", &rates),
+        ];
+        let xls = office_xls::write::write_workbook(&sheets);
+        std::fs::write("samples/written-names.xls", &xls).unwrap();
+        println!("samples/written-names.xls ({} bytes)", xls.len());
+    }
+
     // Data labels: the label block lives inside the series, so it comes from
     // the template like the legend does; a label's custom number format is a
     // workbook-level `FORMAT` record the chart points at (docs/xls.md §33.10).

@@ -897,3 +897,41 @@ ours:  d6 08 | 00 02 00 00 | a0 05 | 40 0b | 00 06 | … ← 完整 70 字节
 复现：`cargo run -q --bin officedump -- tables samples/ms/table-nested.doc`；
 真 Word 核对用 `tools/check_nested.ps1 <相对路径>`（打印 `Tables.Count`、外层行列数、
 每个单元格的 `Tables.Count` 与内层行列数）。
+
+## 10.7 Excel：`NAME` 的名字是一个「标志字节 + 字符」，没有第二个长度
+
+定义名称的 `NAME`（`0x0018`）记录前 14 字节是定长的
+（`grbit/chKey/cch/cce/ixals/itab` + 四个描述串长度），从第 14 字节起是一个
+`ShortXLUnicodeString`——**第 14 字节是宽度标志，字符从第 15 字节开始**。
+
+我们原来的实现按「第 14 字节起算、靠字节形状猜宽窄」读，于是 Excel 自己写的名字
+全被啃掉第一个字符：
+
+```
+Excel 写的        我们读出来的
+MyRange      →    MyRang
+Rate         →    Rat
+BigCells     →    BigCell
+Print_Area   →                （samples/ms/print.xls）
+```
+
+内置名（`_xlnm.Print_Area` 等）的名字只有**一个**字符（`0x06`/`0x07`/`0x0D`），
+所以 `data[14]` 恰好是宽度标志、`data[15]` 才是字符——偏移错一位反而「碰巧」读对了。
+这就是为什么打印区域一直是对的、自定义名字一直是坏的，而且没人发现：坏的字段
+（`Workbook::names`）没有调用方。
+
+修的时候还发现 `parse_builtin_area` 用的是同一个「第 15 字节才是字符」的假设，
+它其实是**对的**，但依赖的是 `name_len == 2` 这个巧合；一并改成显式读
+`data[14] & 0x01` 判断宽窄。
+
+写侧的两个额外发现（都是被 Excel 读回来的结果逼出来的）：
+
+* `itab` 写工作表序号（1 起）时，Excel 的名字框显示 `Data!MyRange`；写 0 才是
+  工作簿级的 `MyRange`。规范只说 `itab` 是「名字所属的表」。
+* `EXTERNSHEET` 必须**一张表一项**，否则名字的 `ptgArea3d` 只能指第一张表；
+  一项是 `(iSupBook 0, itab, itab)`。之前为了让图表能工作只写了一项，名字跨表就
+  指错。
+
+复现：`cargo run -q --bin officedump -- names samples/written-names.xls`；
+真 Excel 核对用 `tools/check_names.ps1 samples/written-names.xls`
+（打印 `Names.Count` 与每个 `Name`/`RefersTo`/`Visible`）。

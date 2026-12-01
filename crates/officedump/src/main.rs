@@ -79,6 +79,7 @@ commands:
   styles   .doc: print the style sheet (istd -> style name)
   fields   .doc: every field (flt type code, instruction, cached result)
   tables   .doc: every table in the main story, cell by cell
+  names    .xls: every defined name, its formula and whether it is hidden
   raw    dump the record/byte layout header of the main stream
   anomalies  ppt: text boxes whose style/special-info counts disagree with their text
 
@@ -105,6 +106,7 @@ fn run(
         "styles" => styles(&cfb, &bytes, password),
         "fields" => fields(&cfb, &bytes, password),
         "tables" => tables(&cfb, &bytes, password),
+        "names" => names(&cfb, &bytes, password),
         "raw" => raw(&cfb),
         "anomalies" => anomalies(&cfb),
         other => Err(format!("unknown command {other:?}\n\n{USAGE}").into()),
@@ -775,6 +777,27 @@ fn fields(
     let doc = open_doc(bytes, password)?;
     for field in doc.fields() {
         println!("flt={:<3} {:<28} {:?}", field.kind, field.code, field.result);
+    }
+    Ok(())
+}
+
+/// Print every defined name: its formula, and whether Excel hides it.
+fn names(
+    cfb: &Cfb,
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if detect(cfb) != Format::Xls {
+        return Err("only .xls stores defined names in a NAME record".into());
+    }
+    let wb = open_xls(bytes, password)?;
+    for name in &wb.defined_names {
+        let builtin = match name.builtin {
+            Some(byte) => format!(" builtin={byte:#04x}"),
+            None => String::new(),
+        };
+        let hidden = if name.hidden { " hidden" } else { "" };
+        println!("{:<20} = {}{builtin}{hidden}", name.name, name.formula);
     }
     Ok(())
 }

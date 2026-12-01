@@ -1189,8 +1189,11 @@ pub struct Workbook {
     pub fonts: Vec<Font>,
     /// `PALETTE` overrides: colour index -> RGB.
     pub palette: HashMap<u16, (u8, u8, u8)>,
-    /// Defined names (`NAME` records), 1-based as `ptgName` indexes them.
+    /// Defined names (`NAME` records) as text, 1-based as `ptgName` indexes
+    /// them. `_xlnm.Print_Area` shows up as `Print_Area`.
     pub names: Vec<String>,
+    /// The same names with their formula and flags (`docs/xls.md` §35).
+    pub defined_names: Vec<DefinedName>,
     /// `EXTERNSHEET` entries resolved to text (`Sheet2`, `[Book]Sheet1`, …).
     pub extern_sheets: Vec<String>,
     pub sheets: Vec<Sheet>,
@@ -1537,7 +1540,9 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
     let mut xf_fills: Vec<(u8, u16)> = Vec::new();
     let mut fonts: Vec<Font> = Vec::new();
     let mut palette: HashMap<u16, (u8, u8, u8)> = HashMap::new();
-    let mut names: Vec<String> = Vec::new();
+    // `NAME` payloads, decoded into [`DefinedName`] once `EXTERNSHEET` is known
+    // (a name's formula may point through it).
+    let mut name_records: Vec<(u16, String, &[u8])> = Vec::new();
     // EXTERNSHEET entries as (iSupBook, itabFirst, itabLast), resolved below.
     let mut extern_raw: Vec<(u16, u16, u16)> = Vec::new();
     // SUPBOOK: Some(name) for an external workbook, None for the internal one.
@@ -1638,8 +1643,8 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                 }
             }
             REC_NAME => {
-                if let Some(name) = parse_name(r.data, biff8) {
-                    names.push(name);
+                if let Some(parsed) = parse_name_body(r.data, biff8) {
+                    name_records.push(parsed);
                 }
                 // Built-in names are the only place a sheet records its
                 // filter and its print area; the name itself is one byte.
@@ -1738,6 +1743,62 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
             format!("{book}{range}")
         })
         .collect();
+
+    // Now that `EXTERNSHEET` is resolved, a name's formula can be decompiled
+    // with the same context a cell uses.
+    // A built-in name's "text" is the single byte that indexes it, which is
+    // not a legal identifier; label it the way Excel's name box does.
+    let builtin_label = |byte: u8| -> &'static str {
+        match byte {
+            0x00 => "Consolidate_Area",
+            0x01 => "Auto_Open",
+            0x02 => "Auto_Close",
+            0x03 => "Extract",
+            0x04 => "Database",
+            0x05 => "Criteria",
+            0x06 => "Print_Area",
+            0x07 => "Print_Titles",
+            0x08 => "Recorder",
+            0x09 => "Data_Form",
+            0x0A => "Auto_Activate",
+            0x0B => "Auto_Deactivate",
+            0x0C => "Sheet_Title",
+            0x0D => "_FilterDatabase",
+            _ => "",
+        }
+    };
+    let mut texts: Vec<String> = Vec::with_capacity(name_records.len());
+    let mut builtin_bytes: Vec<Option<u8>> = Vec::with_capacity(name_records.len());
+    for (grbit, text, _) in &name_records {
+        let builtin = (grbit & 0x20 != 0).then(|| text.bytes().next().unwrap_or(0xFF));
+        texts.push(match builtin {
+            Some(byte) => builtin_label(byte).to_string(),
+            None => text.clone(),
+        });
+        builtin_bytes.push(builtin);
+    }
+    // Pass two: the token streams, now that the names table exists, because a
+    // name's formula may itself be a `ptgName` (`=Rate*2`).
+    let name_ctx = FormulaCtx {
+        row: 0,
+        col: 0,
+        sheet: sheet_names.first().map(String::as_str).unwrap_or(""),
+        names: &texts,
+        extern_sheets: &extern_sheets,
+        biff8,
+    };
+    let defined: Vec<DefinedName> = name_records
+        .iter()
+        .zip(texts.iter().zip(&builtin_bytes))
+        .map(|((grbit, _, rgce), (text, builtin))| DefinedName {
+            name: text.clone(),
+            builtin: *builtin,
+            hidden: grbit & 0x01 != 0,
+            formula: formula::decompile(rgce, &name_ctx),
+            rgce: rgce.to_vec(),
+        })
+        .collect();
+    let names: Vec<String> = texts;
 
     // offset -> record index, for BOUNDSHEET-directed parsing
     let index_of: HashMap<usize, usize> =
@@ -1885,6 +1946,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
         fonts,
         palette,
         names,
+        defined_names: defined,
         extern_sheets,
         sheets,
         charts,
@@ -2319,13 +2381,16 @@ fn parse_builtin_area(data: &[u8], builtin: u8) -> Option<(u16, Corners)> {
     let cch = data[3] as usize;
     let cce = u16::from_le_bytes([data[4], data[5]]) as usize;
     let itab = u16::from_le_bytes([data[8], data[9]]);
-    // The name string comes before the token stream: a flag byte, then the
-    // characters. `_FilterDatabase` is built-in, so it is the single byte 0x0D.
-    let name_at = 14;
-    if grbit & 0x20 == 0 || cch != 1 || data.get(name_at + 1).copied() != Some(builtin) {
+    // The name string comes before the token stream: a width flag byte, then
+    // the characters. `_FilterDatabase` is built-in, so the name is the single
+    // character 0x0D and the whole string is two bytes.
+    // Offset 14 is the width flag, the characters start at 15.
+    let name_at = 15;
+    let name_len = cch * if data.get(14).copied().unwrap_or(0) & 0x01 != 0 { 2 } else { 1 };
+    if grbit & 0x20 == 0 || cch != 1 || data.get(name_at).copied() != Some(builtin) {
         return None;
     }
-    let rgce = data.get(name_at + 2..name_at + 2 + cce)?;
+    let rgce = data.get(name_at + name_len..name_at + name_len + cce)?;
     // `ptgArea3d`: 0x3B, ixti, rwFirst, rwLast, colFirst, colLast.
     if rgce.first().copied() != Some(0x3B) || rgce.len() < 11 {
         return None;
@@ -3047,27 +3112,56 @@ fn parse_format(data: &[u8], biff8: bool) -> Option<(u16, String)> {
     Some((ifmt, code))
 }
 
-/// `NAME` record → the defined name text (the parsed formula is skipped).
-fn parse_name(data: &[u8], _biff8: bool) -> Option<String> {
-    // grbit u16, chKey u8, cch u8, cce u16, ixals u16, itab u16, then four
-    // u8 counts (custom menu / description / help topic / status text).
+/// One workbook-level defined name (`docs/xls.md` §35).
+///
+/// Excel keeps three very different things in the same `NAME` record: a range
+/// (`=Data!$A$1:$B$3`), a constant (`=0.07`) and a formula
+/// (`=COUNTA(Data!$A$1:$A$3)`). [`DefinedName::formula`] is the decompiled
+/// token stream, so which kind it is shows up in the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefinedName {
+    /// The name as Excel's name box shows it. Built-in names are spelled out
+    /// (`Print_Area`, `_FilterDatabase`).
+    pub name: String,
+    /// For a built-in name, the byte that indexes it (0x06 = `Print_Area`).
+    pub builtin: Option<u8>,
+    /// Hidden from the name box (`grbit` bit 0).
+    pub hidden: bool,
+    /// The decompiled token stream, without the leading `=`.
+    pub formula: String,
+    /// The raw token stream, for callers that want to re-emit it unchanged.
+    pub rgce: Vec<u8>,
+}
+
+/// A defined name's `NAME` record split into its fields (MS-XLS §2.4.150).
+///
+/// The layout is `grbit | chKey | cch | cce | ixals | itab | cchCustMenu |
+/// cchDescription | cchHelptopic | cchStatustext` (14 bytes), then the name as
+/// a `ShortXLUnicodeString` — and in BIFF8 that is a width **flag byte followed
+/// by** the characters, with no second count, so the characters start at 15
+/// (`docs/xls.md` §35).
+fn parse_name_body(data: &[u8], biff8: bool) -> Option<(u16, String, &[u8])> {
     if data.len() < 14 {
         return None;
     }
+    let grbit = u16::from_le_bytes([data[0], data[1]]);
     let cch = data[3] as usize;
-    let body = data.get(14..14 + cch)?;
-    if cch == 0 {
-        return None;
-    }
-    // BIFF8 stores the name as UTF-16 when the high-byte flag is set; the
-    // reliable signal is the byte pattern, since ASCII names encode as
-    // `P\0r\0i\0n\0t\0`.
-    let looks_wide = body.len() >= 2 && body.chunks(2).all(|c| c.len() < 2 || c[1] == 0);
-    Some(if looks_wide && cch > 1 {
-        office_enc::decode_utf16le(body)
+    let cce = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let (name_at, wide) = if biff8 {
+        (15, data.get(14).copied().unwrap_or(0) & 0x01 != 0)
     } else {
-        decode_cp1252(body)
-    })
+        (14, false)
+    };
+    let name_len = cch * if wide { 2 } else { 1 };
+    let name = data.get(name_at..name_at + name_len)?;
+    let formula_at = name_at + name_len;
+    let rgce = data.get(formula_at..formula_at + cce)?;
+    let text = if wide {
+        office_enc::decode_utf16le(name)
+    } else {
+        decode_cp1252(name)
+    };
+    Some((grbit, text, rgce))
 }
 
 /// BIFF8 `XLUnicodeString` (no CONTINUE): cch u16, flags u8, chars, runs, ext.

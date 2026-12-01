@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 370 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 372 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -185,6 +185,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点/雷达，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别；数据可以来自单元格区域，也可以直接给数值数组：`ChartSpec::inline` / `inline_categories`，工作表里不需要任何数据单元格，§33.14）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域或自带数组）。同一工作表可放多张（xls.md §33） |
 | .xls 图片 | ✅ 写：`SheetData::with_pictures(&[PictureSpec])`（图存进 `MSODRAWINGGROUP` 的 BLIP 仓库，工作表只放框，可与批注/图表混排，真 Excel 读回 `Shapes.Count`/位置）；读：`office_xls::picture::pictures`（PNG/JPEG/BMP 原样取出，含所在单元格与跨度），`officedump media` 导出（xls.md §34） |
 | .xls 条件格式 | ✅ 读：`Sheet::conditional`（`ConditionalRange` / `CF`+`DXFN` 的字体、填充、边框）；写：`SheetData::with_conditional`、`ConditionalSpec::{compare,between,formula}`、`Dxf`，真 Excel 读回规则并显示黄底加粗/红字/线框（xls.md §29） |
+| .xls 定义名称 | ✅ 读：`Workbook::defined_names`（`DefinedName { name, builtin, hidden, formula, rgce }`，区域/常量/公式三种都反编译成文本，内置名给出 `Print_Area` 这类可读名），`officedump names`；写：`SheetData::with_defined_names(&[DefinedNameSpec])`，`DefinedNameSpec::new(name, "Data!$A$1:$B$3")` / `.hidden()`，跨表引用与 `=Rate*2` 这种指向另一个名字的公式都支持，真 Excel 读回 `Names.Count`/`RefersTo`/`Visible`（xls.md §35） |
 | .xls 工作表保护 | ✅ 读：`Sheet::protected` / `password_hash`；写：`SheetData::with_protection`、`XfSpec::unlocked`，真 Excel 读回 `ProtectContents` 与锁定状态（xls.md §27） |
 | .xls 隐藏行列 | ✅ 读：`Furniture::hidden_columns` / `hidden_rows`；写：`Layout::hide_column` / `hide_row`，真 Excel 读回验证（xls.md §26） |
 | .xls 打印设置 | ✅ 读：`Sheet::print`（`SETUP` + 四个 `*MARGIN` + `HEADER`/`FOOTER`）；写：`SheetData::with_print(PrintSetup)` / `with_print_area` / `with_print_titles`，纸张/方向/边距/页眉页脚/打印区域/重复标题行，真 Excel 读回验证（xls.md §25） |

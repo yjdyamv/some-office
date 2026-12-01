@@ -7,9 +7,10 @@
 //! Supported: numbers, strings, booleans, cell references (`A1`, `$A$1`),
 //! ranges (`A1:B2`), unary `-`/`+`, `%`, `^`, `*`, `/`, `+`, `-`, `&`,
 //! comparisons (`=`, `<>`, `<`, `>`, `<=`, `>=`), parentheses and function
-//! calls. Three-dimensional references (`Sheet2!A1`) need a `SUPBOOK` +
-//! `EXTERNSHEET` pair, which the writer does not emit yet — they are rejected
-//! with a clear error instead of being written as something Excel would refuse.
+//! calls. Three-dimensional references (`Sheet2!A1`, `Data!$A$1:$B$3`) compile
+//! to `ptgRef3d`/`ptgArea3d`, whose `ixti` indexes the workbook's
+//! `EXTERNSHEET` table — [`compile_with`] takes the lookup, and plain
+//! [`compile`] rejects them because it has no table to consult.
 
 use std::fmt;
 
@@ -71,6 +72,11 @@ enum Tok {
     Num(f64),
     Str(String),
     Bool(bool),
+    /// A sheet name before a `!`, still to be resolved through `EXTERNSHEET`.
+    Sheet(String),
+    /// A bare word that is neither a reference nor `TRUE`/`FALSE` — a defined
+    /// name, resolved through the workbook's `NAME` table at parse time.
+    Name(String),
     /// `(row, col, flags)` — flags are the `fRwRel`/`fColRel` bits.
     Ref(u16, u16, u16),
     Area(u16, u16, u16, u16),
@@ -141,6 +147,33 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Error> {
             out.push(Tok::Num(n));
             continue;
         }
+        if c == '\'' {
+            // A quoted sheet name: `'My Sheet'!A1`, '' standing for one '.
+            i += 1;
+            let mut name = String::new();
+            loop {
+                let Some(&d) = chars.get(i) else {
+                    return Err(Error::Unclosed);
+                };
+                if d == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        name.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                name.push(d);
+                i += 1;
+            }
+            if chars.get(i) != Some(&'!') {
+                return Err(Error::BadRef(name));
+            }
+            i += 1;
+            out.push(Tok::Sheet(name));
+            continue;
+        }
         if c == '$' || c.is_ascii_alphabetic() {
             let start = i;
             while i < chars.len() && is_ref_char(chars[i]) {
@@ -153,7 +186,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Error> {
                 continue;
             }
             if i < chars.len() && chars[i] == '!' {
-                return Err(Error::ThreeDimensional);
+                // `Sheet!A1` — the sheet name is a bare word, so a reference or
+                // a range has to follow it.
+                i += 1;
+                out.push(Tok::Sheet(word));
+                continue;
             }
             match parse_ref(&word) {
                 Some((r1, c1, f1)) => {
@@ -177,7 +214,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Error> {
                     match upper.as_str() {
                         "TRUE" => out.push(Tok::Bool(true)),
                         "FALSE" => out.push(Tok::Bool(false)),
-                        _ => return Err(Error::BadRef(word)),
+                        _ => out.push(Tok::Name(word)),
                     }
                 }
             }
@@ -274,13 +311,23 @@ fn parse_ref(word: &str) -> Option<(u16, u16, u16)> {
     Some(((row - 1) as u16, col, flags))
 }
 
-struct Parser {
+/// Resolves a sheet name to its `EXTERNSHEET` index.
+type SheetLookup<'a> = &'a dyn Fn(&str) -> Option<u16>;
+/// Resolves a bare word to a defined name's 1-based index.
+type NameLookup<'a> = &'a dyn Fn(&str) -> Option<u32>;
+
+struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     out: Vec<u8>,
+    /// Resolves a sheet name to its `EXTERNSHEET` index; `None` rejects 3-D
+    /// references outright.
+    lookup: Option<SheetLookup<'a>>,
+    /// Resolves a bare word to a defined name's 1-based index (`ptgName`).
+    names: Option<NameLookup<'a>>,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -359,6 +406,33 @@ impl Parser {
                 self.out.extend_from_slice(&row.to_le_bytes());
                 self.out.extend_from_slice(&(col | flags).to_le_bytes());
             }
+            Tok::Name(name) => {
+                let index = self.names.and_then(|f| f(&name)).ok_or(Error::BadRef(name))?;
+                self.out.push(0x23); // ptgName
+                self.out.extend_from_slice(&index.to_le_bytes());
+            }
+            Tok::Sheet(name) => {
+                // `Sheet!A1` / `Sheet!A1:B2`: the sheet resolves to an
+                // `EXTERNSHEET` index, which the caller supplies.
+                let ixti = self.lookup.and_then(|f| f(&name)).ok_or(Error::ThreeDimensional)?;
+                match self.bump() {
+                    Some(Tok::Ref(row, col, flags)) => {
+                        self.out.push(0x3A); // ptgRef3d
+                        self.out.extend_from_slice(&ixti.to_le_bytes());
+                        self.out.extend_from_slice(&row.to_le_bytes());
+                        self.out.extend_from_slice(&(col | flags).to_le_bytes());
+                    }
+                    Some(Tok::Area(r1, r2, c1, c2)) => {
+                        self.out.push(0x3B); // ptgArea3d
+                        self.out.extend_from_slice(&ixti.to_le_bytes());
+                        self.out.extend_from_slice(&r1.to_le_bytes());
+                        self.out.extend_from_slice(&r2.to_le_bytes());
+                        self.out.extend_from_slice(&c1.to_le_bytes());
+                        self.out.extend_from_slice(&c2.to_le_bytes());
+                    }
+                    _ => return Err(Error::ThreeDimensional),
+                }
+            }
             Tok::Area(r1, r2, c1, c2) => {
                 self.out.push(0x25); // ptgArea
                 self.out.extend_from_slice(&r1.to_le_bytes());
@@ -418,14 +492,40 @@ fn precedence(ptg: u8) -> u8 {
     }
 }
 
+/// Compile `formula` with a way to resolve sheet names.
+///
+/// `lookup` turns `Data` into that sheet's `ixti` in the workbook's
+/// `EXTERNSHEET` table; returning `None` rejects the formula with
+/// [`Error::ThreeDimensional`], which is what plain [`compile`] does.
+pub fn compile_with(
+    formula: &str,
+    lookup: SheetLookup<'_>,
+    names: NameLookup<'_>,
+) -> Result<Vec<u8>, Error> {
+    let src = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
+    let toks = tokenize(src)?;
+    if toks.is_empty() {
+        return Err(Error::Unclosed);
+    }
+    let mut p = Parser { toks, pos: 0, out: Vec::new(), lookup: Some(lookup), names: Some(names) };
+    p.expr(0)?;
+    if p.pos != p.toks.len() {
+        return Err(Error::Trailing);
+    }
+    Ok(p.out)
+}
+
 /// Compile `formula` (without the leading `=`) into a BIFF8 token array.
+///
+/// Sheet-qualified references are rejected — use [`compile_with`] when the
+/// workbook has an `EXTERNSHEET` table to point at.
 pub fn compile(formula: &str) -> Result<Vec<u8>, Error> {
     let src = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     let toks = tokenize(src)?;
     if toks.is_empty() {
         return Err(Error::Unclosed);
     }
-    let mut p = Parser { toks, pos: 0, out: Vec::new() };
+    let mut p = Parser { toks, pos: 0, out: Vec::new(), lookup: None, names: None };
     p.expr(0)?;
     if p.pos != p.toks.len() {
         return Err(Error::Trailing);

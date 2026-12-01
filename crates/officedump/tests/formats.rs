@@ -851,6 +851,41 @@ fn microsoft_charts_can_cache_their_own_numbers() {
     assert!(chart.summary().contains("values=[5,15,25,35]"));
 }
 
+/// A defined name is a `NAME` record whose text is a `ShortXLUnicodeString`
+/// (a width flag and then the characters, no second count) — reading it one
+/// byte off lost the first character of every name.
+#[test]
+fn xls_defined_names_read_and_write() {
+    let bytes = std::fs::read(sample("written-names.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    let got: Vec<(&str, &str)> = wb
+        .defined_names
+        .iter()
+        .map(|n| (n.name.as_str(), n.formula.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("MyRange", "Data!$A$1:$B$3"),
+            ("Rate", "0.07"),
+            ("Other", "Rates!$A$1:$A$2"),
+            ("HiddenOne", "Data!$C$3"),
+            ("Dbl", "Rate*2"),
+        ]
+    );
+    assert!(wb.defined_names[3].hidden);
+    // The reader used to mangle Excel's own names the same way.
+    let bytes = std::fs::read(sample("ms/print.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    let print_area = wb
+        .defined_names
+        .iter()
+        .find(|n| n.builtin == Some(0x06))
+        .expect("Print_Area");
+    assert_eq!(print_area.name, "Print_Area");
+    assert_eq!(print_area.formula, "Sheet1!$A$1:$C$5");
+}
+
 /// Several literal series share one cache group: the writer must give each its
 /// own `Series` block and the reader must keep their points apart.
 #[test]

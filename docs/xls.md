@@ -2911,3 +2911,124 @@ shape 图片 2 type=13 tl=$B$3 br=$E$5
 `two_pictures_get_two_frames_and_two_objects`、
 `a_picture_and_a_chart_share_one_container`、
 `a_picture_next_to_a_comment_keeps_both`。
+
+## 35. 定义名称：一个 `NAME` 记录，三种完全不同的东西
+
+Excel 的「名称管理器」里一个名字可以是区域（`=Data!$A$1:$B$3`）、常量（`=0.07`）、
+也可以是公式（`=Rate*2`、`=COUNTA(Data!$A$1:$A$3)`）。三者在文件里长得一模一样，
+都是 `NAME`（`0x0018`）记录，区别只在最后的 token 流里。
+
+### 35.1 记录布局
+
+```
+grbit        u16   bit0 fHidden，bit1 fFunc，bit2 fOB，bit5 fBuiltin
+chKey        u8    键盘快捷键
+cch          u8    名字长度（字符数）
+cce          u16   token 流长度
+ixals        u16   保留
+itab         u16   0 = 工作簿级，1.. = 第几张表（Excel 显示成 `Sheet1!Name`）
+cchCustMenu  u8 ┐
+cchDescription u8 │ 四个「描述串」长度，我们一律 0
+cchHelptopic u8 │
+cchStatustext u8 ┘
+<名字>              `ShortXLUnicodeString`
+<rgce>              cce 字节的 token 流
+```
+
+**`ShortXLUnicodeString` 是这里唯一的坑：第 14 字节是宽度标志，字符从第 15 字节起，
+没有第二个长度字节。** 之前按「第 14 字节起算，靠字节形状猜宽窄」读，每个名字都少
+第一个字符：Excel 写的 `MyRange` 读成 `\0MyRang`，`samples/ms/print.xls` 的
+`Print_Area` 读成 `\0`。内置名（`cch == 1`）恰好因为 `0x06`/`0x07`/`0x0D` 只有一字节
+而「碰巧对」，所以打印区域一直是好的、自定义名字一直是坏的。
+
+同样偏移也害了 `parse_builtin_area`：它拿 `data[15]`（真正的标志字节）当字符比较。
+
+### 35.2 token 流就是普通公式
+
+| 名字内容 | rgce |
+| --- | --- |
+| `Data!$A$1:$B$3` | `3B 0000 0000 0200 0000 0100` — `ptgArea3d`：`ixti`、`rwFirst`、`rwLast`、`grbitFirst`、`grbitLast` |
+| `Data!$C$3` | `3A 0100 0200 0200` — `ptgRef3d`：`ixti`、`rw`、`grbit` |
+| `0.07` | `1F EC 51 B8 1E 85 EB B1 3F` — `ptgNum` |
+| `Rate*2` | `23 01000000 1E 0200 05` — `ptgName`（1 起的名字序号）+ `ptgInt 2` + `ptgMul` |
+| `COUNTA(Data!$A$1:$A$3)` | `ptgFuncVar` 包着 `ptgArea3d` |
+
+`ixti` 索引的是 `EXTERNSHEET`（`0x0017`）表，而 `EXTERNSHEET` 的一项就是
+`(iSupBook, itabFirst, itabLast)`。写名字之前必须先把它铺好：一张表一项，
+`iSupBook` 0（就是本工作簿）、`itabFirst == itabLast == 工作表序号`。
+
+**注意 `ptgArea3d` 的 id 是 `0x3B` 而不是 `0x9B`**：`0x9B` 是「加上了 class 位」的
+形式（`0x80 | (0x1B)`），文件里两种都可能出现，`formula.rs` 读的时候统一按
+`id = if b < 0x20 { b } else { 0x80 | (b & 0x1F) }` 归一。
+
+### 35.3 读：`Workbook::defined_names`
+
+```rust
+use office_xls::parse;
+let wb = parse(&std::fs::read("samples/written-names.xls")?)?;
+for n in &wb.defined_names {
+    println!("{} = {} (hidden: {})", n.name, n.formula, n.hidden);
+}
+// MyRange = Data!$A$1:$B$3 (hidden: false)
+// Rate = 0.07 (hidden: false)
+// Other = Rates!$A$1:$A$2 (hidden: false)
+// HiddenOne = Data!$C$3 (hidden: true)
+// Dbl = Rate*2 (hidden: false)
+```
+
+`DefinedName { name, builtin, hidden, formula, rgce }`：`builtin` 是内置名的序号
+（`0x06` = `Print_Area`，`0x07` = `Print_Titles`，`0x0D` = `_FilterDatabase`），
+`formula` 已经反编译成文本（`formula.rs` 用同一套 `EXTERNSHEET` 解析），
+`rgce` 是原始 token 流，供需要原样再写的调用方使用。
+
+`Workbook::names`（`Vec<String>`）保留，内容就是 `defined_names` 的名字，
+因为 `ptgName` 是按 1 起的序号索引它的。
+
+### 35.4 写：`SheetData::with_defined_names`
+
+```rust
+use office_xls::{write::{write_workbook, DefinedNameSpec, SheetData}, Cell, CellValue};
+
+let names = [
+    DefinedNameSpec::new("MyRange", "Data!$A$1:$B$3"),
+    DefinedNameSpec::new("Rate", "0.07"),
+    DefinedNameSpec::new("Other", "Rates!$A$1:$A$2"),
+    DefinedNameSpec::new("HiddenOne", "Data!$C$3").hidden(),
+    DefinedNameSpec::new("Dbl", "Rate*2"),
+];
+let sheets = [
+    SheetData { defined_names: &names, ..SheetData::new("Data", &data) },
+    SheetData::new("Rates", &rates),
+];
+let xls = write_workbook(&sheets);
+```
+
+写入时：
+
+- `EXTERNSHEET` 一项一张表（有图表或名字或打印区域时都写），这样 `ixti` 可以是任意一张表；
+- `itab` 一律写 0（工作簿级），写非 0 的话 Excel 的名字框会显示 `Data!MyRange`；
+- 名字先编号再编译，所以 `=Rate*2` 能解析成 `ptgName 1`；
+- 编译失败（比如函数表里没有的函数）时退化成 `ptgStr`——名字还在，Excel 里不会 `#NAME?`，
+  只是它成了字符串常量。
+
+### 35.5 真 Excel 读回
+
+`samples/written-names.xls`（`tools/check_names.ps1 samples/written-names.xls`）：
+
+```
+names=5 sheets=2
+  name=[Dbl] refers=[=Rate*2] visible=True
+  name=[HiddenOne] refers=[=Data!$C$3] visible=False
+  name=[MyRange] refers=[=Data!$A$1:$B$3] visible=True
+  name=[Other] refers=[=Rates!$A$1:$A$2] visible=True
+  name=[Rate] refers=[=0.07] visible=True
+sheet [Data] A1..A3=[0,1,2]
+sheet [Rates] A1..A3=[10,20,]
+```
+
+`Dbl` 里的 `Rate` 是指向另一个名字的引用，Excel 展开成 `=Rate*2` 说明 `ptgName`
+的序号是对的；`HiddenOne` 的 `visible=False` 说明 `fHidden` 位也对。
+
+单测：`write::style_tests::defined_names_land_in_the_name_table`、
+`tests::reads_the_autofilter_range_from_the_sample`（内置名偏移回归）、
+集成测 `crates/officedump/tests/formats.rs::xls_defined_names_read_and_write`。

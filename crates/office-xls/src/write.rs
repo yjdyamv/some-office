@@ -66,6 +66,59 @@ impl Area for AutoFilter {
     }
 }
 
+/// One workbook-level defined name (`docs/xls.md` §35).
+///
+/// Excel keeps three very different things in one `NAME` record: a range
+/// (`Data!$A$1:$B$3`), a constant (`0.07`) and a formula (`SUM(Data!A1:A3)`).
+/// [`formula`](Self::formula) is the text of any of them, written without the
+/// leading `=`, exactly as Excel's name box shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct DefinedNameSpec<'a> {
+    pub name: &'a str,
+    pub formula: &'a str,
+    pub hidden: bool,
+}
+
+impl<'a> DefinedNameSpec<'a> {
+    pub fn new(name: &'a str, formula: &'a str) -> Self {
+        DefinedNameSpec { name, formula, hidden: false }
+    }
+
+    /// Keep the name out of Excel's name box (`grbit.fHidden`).
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+}
+
+/// Write one `NAME` record: a plain name (`MyRange`), its token stream, and the
+/// sheet it belongs to.
+///
+/// The name is a `ShortXLUnicodeString` — a width flag byte and then the
+/// characters, with no second count — which is the trap that made the reader
+/// lose its first character (`docs/xls.md` §35).
+fn write_defined_name(out: &mut Vec<u8>, name: &str, rgce: &[u8], hidden: bool, itab: u16) {
+    let wide = !name.is_ascii();
+    let mut p = Vec::new();
+    p.extend_from_slice(&(if hidden { 0x0001u16 } else { 0x0000 }).to_le_bytes());
+    p.push(0); // chKey
+    p.push(name.chars().count().min(255) as u8); // cch
+    p.extend_from_slice(&(rgce.len().min(0xFFFF) as u16).to_le_bytes()); // cce
+    p.extend_from_slice(&0u16.to_le_bytes()); // ixals
+    p.extend_from_slice(&itab.to_le_bytes());
+    p.extend_from_slice(&[0, 0, 0, 0]); // cchCustMenu/Description/Helptopic/Statustext
+    p.push(u8::from(wide)); // the name's width flag
+    if wide {
+        for ch in name.chars() {
+            p.extend_from_slice(&(ch as u16).to_le_bytes());
+        }
+    } else {
+        p.extend_from_slice(name.as_bytes());
+    }
+    p.extend_from_slice(&rgce[..rgce.len().min(0xFFFF)]);
+    rec(out, REC_NAME, &p);
+}
+
 /// Write one built-in name record: a one-character name (the built-in id) and a
 /// single `ptgArea3d` naming the range.
 fn write_builtin_name(
@@ -88,7 +141,7 @@ fn write_builtin_name(
     p.push(0x00); // the name: not wide
     p.push(builtin); // 0x06 Print_Area, 0x0D _FilterDatabase
     p.push(0x3B); // ptgArea3d
-    p.extend_from_slice(&0u16.to_le_bytes()); // ixti: this workbook
+    p.extend_from_slice(&(sheet_index as u16).to_le_bytes()); // ixti: that sheet
     p.extend_from_slice(&row_first.to_le_bytes());
     p.extend_from_slice(&row_last.to_le_bytes());
     p.extend_from_slice(&col_first.to_le_bytes());
@@ -620,6 +673,7 @@ fn write_impl(sheet_name: &str, cells: &[Cell], formats: &[&str], layout: &Layou
         comments: &[],
         charts: &[],
         pictures: &[],
+        defined_names: &[],
         hidden: false,
     }])
 }
@@ -1034,6 +1088,10 @@ pub struct SheetData<'a> {
     pub charts: &'a [ChartSpec<'a>],
     /// Embedded pictures (`docs/xls.md` §34).
     pub pictures: &'a [PictureSpec<'a>],
+    /// Workbook-level defined names (`docs/xls.md` §35). Excel keeps them in
+    /// the globals substream, so they belong to the workbook; they live here
+    /// because a name has to be written next to the sheet it names.
+    pub defined_names: &'a [DefinedNameSpec<'a>],
     /// Keep the sheet's tab but hide it (`BOUNDSHEET.hsState = 1`).
     pub hidden: bool,
 }
@@ -1057,8 +1115,15 @@ impl<'a> SheetData<'a> {
             comments: &[],
             charts: &[],
             pictures: &[],
+            defined_names: &[],
             hidden: false,
         }
+    }
+
+    /// Workbook-level defined names (`docs/xls.md` §35).
+    pub fn with_defined_names(mut self, names: &'a [DefinedNameSpec<'a>]) -> Self {
+        self.defined_names = names;
+        self
     }
 
     /// Hide the sheet: Excel keeps the tab in the sheet list but does not show
@@ -1408,11 +1473,23 @@ pub fn write_workbook_with<'a>(
     // A chart's series point at cells through the same table, and without an
     // entry Excel resolves them to nothing: the chart opens with every value
     // zero (measured against a chart written by Excel itself).
-    if has_charts || sheets.iter().any(|s| s.print_area.is_some() || s.filter.is_some()) {
+    let has_names = sheets.iter().any(|s| !s.defined_names.is_empty());
+    if has_charts || has_names || sheets.iter().any(|s| s.print_area.is_some() || s.filter.is_some())
+    {
         // SupBook: one sheet, then 0x0401 = "this workbook".
         rec(&mut head, REC_SUPBOOK, &[0x01, 0x00, 0x01, 0x04]);
-        // ExternSheet: one XTI, iSupBook 0, sheets 0..0.
-        rec(&mut head, REC_EXTERNSHEET, &[0x01, 0x00, 0, 0, 0, 0, 0, 0]);
+        // ExternSheet: one XTI per sheet (`iSupBook 0, itabFirst, itabLast`), so
+        // a name's `ptgArea3d` can point at any sheet of this workbook. Charts
+        // only ever index 0, which the first entry still covers.
+        let mut xti = Vec::new();
+        xti.extend_from_slice(&(sheets.len().min(0xFFFF) as u16).to_le_bytes());
+        for i in 0..sheets.len().min(0xFFFF) {
+            let at = i as u16;
+            xti.extend_from_slice(&[0, 0]);
+            xti.extend_from_slice(&at.to_le_bytes());
+            xti.extend_from_slice(&at.to_le_bytes());
+        }
+        rec(&mut head, REC_EXTERNSHEET, &xti);
     }
     // The two built-in names a sheet can carry: `_FilterDatabase` (its filter
     // range) and `_xlnm.Print_Area`. Both are one-character built-in names
@@ -1426,6 +1503,57 @@ pub fn write_workbook_with<'a>(
         }
         if let Some(filter) = sheet.filter {
             write_builtin_name(&mut head, i, 0x0D, true, filter);
+        }
+    }
+    // User-defined names, one `NAME` per entry, pointing at the sheet the name
+    // was declared on (that is what `itab` records; Excel shows the name
+    // workbook-wide either way). The name table is built first because one
+    // name's formula may be another (`=Rate*2`), and `ptgName` is 1-based.
+    let declared: Vec<(usize, &DefinedNameSpec<'_>)> = sheets
+        .iter()
+        .enumerate()
+        .flat_map(|(i, s)| s.defined_names.iter().map(move |d| (i, d)))
+        .collect();
+    let name_index = |name: &str| -> Option<u32> {
+        declared
+            .iter()
+            .position(|(_, d)| d.name.eq_ignore_ascii_case(name))
+            .map(|n| n as u32 + 1)
+    };
+    let sheet_lookup = |sheet_name: &str| -> Option<u16> {
+        sheets
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(sheet_name))
+            .map(|n| n as u16)
+    };
+    for (_i, spec) in &declared {
+        // `itab` 0 = workbook-scoped, which is what Excel's own name box shows
+        // as a bare name; a non-zero value scopes the name to that sheet and
+        // Excel displays it as `Sheet1!Name`.
+        let itab = 0u16;
+        {
+            let rgce =
+                match crate::compile::compile_with(spec.formula, &sheet_lookup, &name_index) {
+                Ok(rgce) => rgce,
+                // A formula we cannot compile is written as its own text so the
+                // name still exists and Excel shows a `#NAME?`-free constant.
+                Err(_) => {
+                    let mut p = vec![0x17]; // ptgStr
+                    let text = spec.formula;
+                    let wide = !text.is_ascii();
+                    p.push(text.chars().count().min(255) as u8);
+                    p.push(u8::from(wide));
+                    if wide {
+                        for ch in text.chars() {
+                            p.extend_from_slice(&(ch as u16).to_le_bytes());
+                        }
+                    } else {
+                        p.extend_from_slice(text.as_bytes());
+                    }
+                    p
+                }
+            };
+            write_defined_name(&mut head, spec.name, &rgce, spec.hidden, itab);
         }
     }
     crate::globals::write_eof(&mut head);
@@ -3517,6 +3645,50 @@ mod sheets_tests {
 #[cfg(test)]
 mod style_tests {
     use super::*;
+
+    #[test]
+    fn defined_names_land_in_the_name_table() {
+        let cells = vec![
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0) },
+            Cell { row: 1, col: 0, xf: 0, value: CellValue::Number(2.0) },
+        ];
+        let names = [
+            DefinedNameSpec::new("MyRange", "Sheet1!$A$1:$A$2"),
+            DefinedNameSpec::new("Rate", "0.07"),
+            DefinedNameSpec::new("Hidden1", "Sheet1!$A$1").hidden(),
+        ];
+        let sheets = [SheetData {
+            defined_names: &names,
+            ..SheetData::new("Sheet1", &cells)
+        }];
+        let bytes = write_workbook(&sheets);
+        let wb = crate::parse(&bytes).unwrap();
+        let got: Vec<(&str, &str, bool)> = wb
+            .defined_names
+            .iter()
+            .map(|n| (n.name.as_str(), n.formula.as_str(), n.hidden))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("MyRange", "Sheet1!$A$1:$A$2", false),
+                ("Rate", "0.07", false),
+                ("Hidden1", "Sheet1!$A$1", true),
+            ]
+        );
+        // `ptgName` in another name's formula has to resolve, and a name is
+        // 1-based in that table.
+        let names2 = [
+            DefinedNameSpec::new("Rate", "0.07"),
+            DefinedNameSpec::new("Dbl", "Rate*2"),
+        ];
+        let sheets = [SheetData {
+            defined_names: &names2,
+            ..SheetData::new("Sheet1", &cells)
+        }];
+        let wb = crate::parse(&write_workbook(&sheets)).unwrap();
+        assert_eq!(wb.defined_names[1].formula, "Rate*2");
+    }
 
     #[test]
     fn a_solid_fill_round_trips() {
