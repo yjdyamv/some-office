@@ -2093,6 +2093,49 @@ let slide = SlideSpec::new("Turned")
 单测 `write::tests::a_shape_can_turn_and_mirror`（断言 `0x0004` 的高 16 位是 30、
 270 存成 -90、翻转位同时出现在属性表和 `FSP` 里，以及普通形状仍是 `0x0A00`）。
 
+### 9.28.5 阴影
+
+阴影不在 `FOPT` 的前半段（填充/线条那几个 pid 之后），而是 PowerPoint 追加的
+一组 `0x02xx` 属性，四个 pid 一起出现：
+
+| 概念 | pid | 值 |
+|---|---|---|
+| 阴影类型 | `0x0201` | `msoShadowType`（`6` 偏移阴影），0 = 默认 |
+| **有阴影** | `0x023f` | 第 1 位（`0x00000002`）；`0x00030002` = 有阴影，`0x00030000` = 没阴影 |
+| 虚化/羽化 | `0x0204` | 0x8000 表示"用默认值" |
+| 水平偏移 | `0x0205` | **有符号** EMU（右正左负） |
+| 垂直偏移 | `0x0206` | **有符号** EMU（下正上负） |
+| 阴影色/透明 | `0x0200`… | 见 `0x0201` 之后的 `0x020a`/`0x020c`/`0x0211` |
+
+**唯一容易漏的是 `0x023f` 的第 1 位**：只写 `0x0205`/`0x0206` 偏移量，PowerPoint
+读回 `Shadow.Visible = 0`（没有阴影）；把 `0x023f` 从 `0x00030000` 改成
+`0x00030002` 之后，即使偏移是负值也照样显示。模板里现在预置了这一组
+（`0x0201`/`0x0204`/`0x0205`/`0x0206` 都是 0.75 pt 的默认值，`0x023f` = 无阴影），
+所以 `shadow()` 只改 `0x0205`/`0x0206` 与 `0x023f` 的位。
+
+```rust
+let slide = SlideSpec::new("Shadows")
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(160, 120).shadow(3.0, 3.0))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(300, 120).shadow(10.0, 5.0))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(440, 120).shadow(-4.0, -4.0));
+```
+
+真 PowerPoint 2016 读回 `samples/written-shadows.ppt`：
+
+```text
+  [矩形 3] auto=1 shvis=0  shx=6   shy=6   shtype=6      ← 没调 shadow()
+  [矩形 3] auto=1 shvis=-1 shx=3   shy=3   shtype=-2
+  [椭圆 4] auto=9 shvis=-1 shx=10  shy=5   shtype=-2
+  [椭圆 4] auto=9 shvis=-1 shx=-4  shy=-4  shtype=-2
+```
+
+`shtype=-2` 是 `msoShadowMixed`：我们自己给的偏移量与任何命名预设都不完全一样，
+PowerPoint 就报"混合"。偏移被**原样**接受（`shx`/`shy` 就是写进去的磅值），
+负值也照放。
+
+单测 `write::tests::a_shape_can_drop_a_shadow`（断言两个偏移是 ±EMU 且 `0x023f`
+第 1 位被置上，没调 `shadow()` 时该位为 0）。
+
 ## 9.29 形状的出场动画（`AnimationInfoAtom`）
 
 PowerPoint 的「动画」不是一个幻灯片级字段，而是**每个形状自己的**一条

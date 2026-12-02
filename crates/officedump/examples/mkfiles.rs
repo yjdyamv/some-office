@@ -1207,6 +1207,26 @@ fn main() {
         println!("samples/written-rotated.ppt ({} bytes)", bytes.len());
     }
 
+    // Drop shadows: none, down-right, and one that falls up-left.
+    {
+        let slides = vec![SlideSpec::new("Shadows")
+            .with_auto_shape(AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(20, 120))
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 100, 50)
+                    .at(160, 120)
+                    .shadow(3.0, 3.0),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(300, 120).shadow(10.0, 5.0),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(440, 120).shadow(-4.0, -4.0),
+            )];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-shadows.ppt", &bytes).unwrap();
+        println!("samples/written-shadows.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![

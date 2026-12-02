@@ -48,7 +48,7 @@ try {
 
                 $line += " dash=" + $shape.Line.DashStyle + " visible=" + $shape.Line.Visible
 
-                $line += " fillvis=" + $shape.Fill.Visible + " rot=" + [math]::Round($shape.Rotation, 1) + " flipH=" + $shape.HorizontalFlip + " flipV=" + $shape.VerticalFlip
+                $line += " fillvis=" + $shape.Fill.Visible + " shvis=" + $shape.Shadow.Visible + " shx=" + [math]::Round($shape.Shadow.OffsetX, 2) + " shy=" + [math]::Round($shape.Shadow.OffsetY, 2) + " shtype=" + $shape.Shadow.Type + " rot=" + [math]::Round($shape.Rotation, 1) + " flipH=" + $shape.HorizontalFlip + " flipV=" + $shape.VerticalFlip
 
                 if ($shape.HasTextFrame -and $shape.TextFrame.HasText) {
 

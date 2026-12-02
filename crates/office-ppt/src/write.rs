@@ -1518,6 +1518,8 @@ pub struct AutoShapeSpec {
     pub rotation: Option<u16>,
     /// Mirror the shape: `0x40` flips it horizontally, `0x80` vertically.
     pub flip: Option<u8>,
+    /// Draw a drop shadow: `(offset_x, offset_y)` in points.
+    pub shadow: Option<(f32, f32)>,
 }
 
 impl AutoShapeSpec {
@@ -1537,6 +1539,7 @@ impl AutoShapeSpec {
             text_size: None,
             rotation: None,
             flip: None,
+            shadow: None,
         }
     }
 
@@ -1603,6 +1606,13 @@ impl AutoShapeSpec {
         self
     }
 
+    /// Drop a shadow `dx` points to the right and `dy` points down
+    /// (`docs/ppt.md` §9.28.5).
+    pub fn shadow(mut self, dx: f32, dy: f32) -> Self {
+        self.shadow = Some((dx, dy));
+        self
+    }
+
     /// Dash the outline, `msoLineDashStyle` numbering (`1` solid, `2` round
     /// dot, `3` square dot, `4` dash, `5` dash dot, `6` long dash,
     /// `7` long dash dot, `8` long dash dot dot, `9` system dash).
@@ -1656,12 +1666,18 @@ fn set_bit(bytes: &mut [u8], bit: u32, on: bool) {
     bytes.copy_from_slice(&value.to_le_bytes());
 }
 
+/// Points to EMU, keeping the sign (a shadow may fall up or left).
+fn signed_emr(points: f32) -> u32 {
+    ((points * 12700.0).round() as i32) as u32
+}
+
 pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
     let (kind, width, height) = (spec.kind, spec.width, spec.height);
     let (colour, spec_at) = (spec.colour, spec.at);
     let (filled, line_colour) = (spec.filled, spec.line_colour);
     let (line_width, line_drawn, line_dash) = (spec.line_width, spec.line_drawn, spec.line_dash);
     let (rotation, flip) = (spec.rotation, spec.flip);
+    let shadow = spec.shadow;
     let mut shape = kind.template().to_vec();
     let mut pos = 8;
     while pos + 8 <= shape.len() {
@@ -1780,6 +1796,35 @@ pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
                                 ]),
                             };
                             shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
+                        }
+                        0x023f => {
+                            // `0x023f` bit 1 is "this shape has a shadow";
+                            // without it PowerPoint reports Visible = 0 even
+                            // when the offsets are there (§9.28.5).
+                            if let Some(_) = shadow {
+                                let mut value = u32::from_le_bytes([
+                                    shape[at + 2],
+                                    shape[at + 3],
+                                    shape[at + 4],
+                                    shape[at + 5],
+                                ]);
+                                value |= 0x0000_0002;
+                                shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                        0x0205 => {
+                            // The shadow offset is signed EMU; 0,0 with the
+                            // two pids present means "no shadow" (§9.28.5).
+                            if let Some((dx, _)) = shadow {
+                                shape[at + 2..at + 6]
+                                    .copy_from_slice(&signed_emr(dx).to_le_bytes());
+                            }
+                        }
+                        0x0206 => {
+                            if let Some((_, dy)) = shadow {
+                                shape[at + 2..at + 6]
+                                    .copy_from_slice(&signed_emr(dy).to_le_bytes());
+                            }
                         }
                         0x0004 => {
                             // `rotation` is a `FixedPoint` (1/65536 of a degree),
@@ -3043,6 +3088,23 @@ mod tests {
         assert_eq!(bare[&0x01bf] & 0x10, 0, "and the fill bit is off");
         assert_eq!(bare[&0x01d6], 0, "the background-fill bit is off too");
         assert_eq!(bare[&0x01ff] & 0x08, 0, "the line bit is off");
+    }
+
+    /// A shadow is a flag bit in `0x023f` plus two signed offsets in
+    /// `0x0205`/`0x0206` (`docs/ppt.md` §9.28.5).
+    #[test]
+    fn a_shape_can_drop_a_shadow() {
+        let shape = auto_shape(
+            15,
+            &AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).shadow(3.0, -2.0),
+        );
+        let pids = fopt_of(&shape);
+        assert_eq!(pids[&0x0205], 3 * 12700, "3 pt right");
+        assert_eq!(pids[&0x0206], (-2i32 * 12700) as u32, "2 pt up");
+        assert_eq!(pids[&0x023f] & 0x02, 0x02, "bit 1 says there is a shadow");
+
+        let plain = auto_shape(16, &AutoShapeSpec::new(AutoShape::Rectangle, 100, 50));
+        assert_eq!(fopt_of(&plain)[&0x023f] & 0x02, 0, "no shadow bit");
     }
 
     /// A turn is a signed 16.16 fixed point in pid `0x0004`, and a mirror is a
