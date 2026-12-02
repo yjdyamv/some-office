@@ -3381,8 +3381,14 @@ const CHART_LABELS_FRAME: [u8; 32] = [
 /// block. The frame and the `0x089D` payload come with the rectangle, grouped
 /// per preset position: the ordinal in that payload is the one thing Excel
 /// keeps about the position that geometry cannot say (`docs/xls.md` §33.10).
-/// A `0x089D` payload: the record's own id, a layout id Excel rewrites as it
-/// likes, the position's ordinal, then padding.
+/// A `0x089D` payload: the record's own id, the checksum slot, the position's
+/// ordinal, then padding.
+///
+/// The checksum is left at a value Excel's own layout never produces, and that
+/// is the point: with it wrong Excel ignores the record and judges the position
+/// from the frame alone, which is what puts the top and bottom presets on the
+/// map. A correct checksum makes Excel compare the four pixel fractions that
+/// follow it, and those are its private layout (`docs/xls.md` §33.10).
 const fn chart_legend_position(layout: u32, ordinal: u32) -> [u8; 60] {
     let mut out = [0u8; 60];
     out[0] = 0x9D;
