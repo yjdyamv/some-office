@@ -36,17 +36,12 @@ impl InlinePicture {
     }
 }
 
-/// A `Data`-stream picture taken from a real Word file (one 16x16 PNG), used as
-/// the template for the `PICF`/`OfficeArt` wrapper: Word validates that wrapper
-/// far more strictly than it documents it, so the writer keeps its bytes and
-/// patches only the sizes and the image itself.
-const PICTURE_TEMPLATE: &[u8] = include_bytes!("../templates/picture-data.bin");
-
-/// End of the `PICF` + `OfficeArtSpContainer` prefix inside
-/// [`PICTURE_TEMPLATE`]; the `OfficeArtFBSE` record starts here.
-const TEMPLATE_FBSE: usize = 0xD6;
-/// Offset of the BLIP record inside [`PICTURE_TEMPLATE`].
-const TEMPLATE_BLIP: usize = 0x102;
+/// The `PICF` + `OfficeArt` wrapper is built from scratch: a 68-byte `PICF`
+/// header, an `OfficeArtSpContainer` whose `OfficeArtFOPT` table mirrors what
+/// Word writes for an inline picture, then the `OfficeArtFBSE` and the BLIP.
+/// Every byte is computed here — the wrapper carries no copied template
+/// (`docs/doc.md` §14.31).
+const PICTURE_NAME: &str = "picture";
 
 /// Byte offset where the text starts inside the `WordDocument` stream.
 const TEXT_AT: usize = 0x800;
@@ -2193,51 +2188,112 @@ impl Builder<'_> {
 }
 
 /// Append one picture to the `Data` stream: `PICF` + `OfficeArt` wrapper +
-/// `OfficeArtFBSE` + BLIP.
-///
-/// The wrapper bytes come from [`PICTURE_TEMPLATE`] because Word checks more
-/// than MS-DOC describes; only the sizes, the picture size in twips and the
-/// image bytes are ours.
+/// `OfficeArtFBSE` + BLIP, all computed here (`docs/doc.md` §14.31).
 fn append_picture(out: &mut Vec<u8>, picture: &InlinePicture) {
     let start = out.len();
     let blip_len = 17 + picture.data.len(); // uid + tag + image
     let fbse_len = 36 + 8 + blip_len; // header fields + the nested BLIP record
-    let total = TEMPLATE_FBSE + 8 + fbse_len;
+    // The wrapper: `PICF` (0x44) + `SpContainer` header (8) + `F00A` (16) +
+    // `F00B` (8 + 54 + 2*name + 10) + `F122` (14) + `F010` (12) + the `FBSE`
+    // record header (8).
+    let name: Vec<u8> = PICTURE_NAME
+        .encode_utf16()
+        .chain([0])
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    let prefix = 0x44 + 8 + 16 + 8 + 54 + name.len() * 2 + 10 + 14 + 12 + 8;
+    let total = prefix + fbse_len;
 
-    // `PICF` + `OfficeArt` wrapper, with the total length and the layout size
-    // patched (`dxaGoal`/`dyaGoal` at 0x1C/0x1E).
-    let mut picf = PICTURE_TEMPLATE[..TEMPLATE_FBSE].to_vec();
+    // The `PICF`: total length, the picture type, the layout size in twips
+    // (`dxaGoal`/`dyaGoal` at 0x1C/0x1E) and the scale (per mille, ≈100%) at
+    // 0x20/0x22.
+    let mut picf = vec![0u8; 0x44];
     picf[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+    picf[4..6].copy_from_slice(&0x44u16.to_le_bytes());
+    picf[6..8].copy_from_slice(&100u16.to_le_bytes());
     picf[0x1C..0x1E].copy_from_slice(&picture.width_twips.to_le_bytes());
     picf[0x1E..0x20].copy_from_slice(&picture.height_twips.to_le_bytes());
+    picf[0x20..0x22].copy_from_slice(&1004u16.to_le_bytes());
+    picf[0x22..0x24].copy_from_slice(&1004u16.to_le_bytes());
     out.extend_from_slice(&picf);
 
-    // `OfficeArtFBSE`: 36 bytes of fields, then the BLIP record nested inside
-    // (`len` covers both). The `uid` and the tag come from the template so the
-    // bytes look like the ones Word itself writes.
-    let fbse = TEMPLATE_FBSE;
-    out.extend_from_slice(&PICTURE_TEMPLATE[fbse..fbse + 2]); // ver_inst
-    out.extend_from_slice(&0xF007u16.to_le_bytes()); // kind
-    out.extend_from_slice(&(fbse_len as u32).to_le_bytes()); // len
-    out.extend_from_slice(&PICTURE_TEMPLATE[fbse + 8..fbse + 24]); // rgbUid
+    // The `SpContainer`: `F00A` (spid, `fHaveAnchor`|`fHaveSpt`), the `F00B`
+    // property table with the `pib` and the name, the tiny `F122` preset and
+    // the `F010` anchor at the origin.
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&[0xB2u8, 0x04, 0x0A, 0xF0]);
+    sp.extend_from_slice(&8u32.to_le_bytes());
+    sp.extend_from_slice(&0x401u32.to_le_bytes()); // spid
+    sp.extend_from_slice(&0x0A00u16.to_le_bytes()); // fHaveAnchor|fHaveSpt
+    sp.extend_from_slice(&0u16.to_le_bytes());
+    // The `SpContainer`: `F00A` (spid, `fHaveAnchor`|`fHaveSpt`), the `F00B`
+    // property table with the `pib` and the name, the tiny `F122` preset and
+    // the `F010` anchor at the origin. The `F00B`'s complex data holds the
+    // shape name twice with a fixed 10-byte blob between; the two complex
+    // entries point past the first name.
+    let name_len = name.len();
+    let f00b_len = 54 + name_len * 2 + 10;
+    let mut f00b: Vec<u8> = Vec::new();
+    f00b.extend_from_slice(&[0x93u8, 0x00, 0x0B, 0xF0]);
+    f00b.extend_from_slice(&(f00b_len as u32).to_le_bytes());
+    let mut prop = |f00b: &mut Vec<u8>, pid: u16, value: u32| {
+        f00b.extend_from_slice(&pid.to_le_bytes());
+        f00b.extend_from_slice(&value.to_le_bytes());
+    };
+    prop(&mut f00b, 0x007F, 0x0080_0000); // protection flags
+    prop(&mut f00b, 0x4104, 1); // pib: blip 1
+    prop(&mut f00b, 0x8105, 0x0C); // pibName, complex
+    prop(&mut f00b, 0x017F, 0x0038_0028);
+    prop(&mut f00b, 0x01BF, 0x0011_0001);
+    prop(&mut f00b, 0x01FF, 0x0008_0000);
+    prop(&mut f00b, 0x033F, 0x0010_0010);
+    prop(&mut f00b, 0x8380, 0x0A);
+    prop(&mut f00b, 0x8381, 0x0C); // the second name, complex
+    f00b.extend_from_slice(&name);
+    f00b.extend_from_slice(&[0xFEu8, 0x56, 0x47, 0x72, 0x20, 0x00, 0x31,
+        0x00, 0x00, 0x00]);
+    f00b.extend_from_slice(&name);
+    debug_assert_eq!(f00b.len(), 8 + f00b_len);
+    sp.extend_from_slice(&f00b);
+    sp.extend_from_slice(&[0x13u8, 0x00, 0x22, 0xF1]);
+    sp.extend_from_slice(&6u32.to_le_bytes());
+    sp.extend_from_slice(&[0xBF, 0x03, 0x00, 0x80, 0x00, 0x80]); // F122
+    sp.extend_from_slice(&[0x00u8, 0x00, 0x10, 0xF0]);
+    sp.extend_from_slice(&4u32.to_le_bytes());
+    sp.extend_from_slice(&0x8000_0000u32.to_le_bytes()); // anchor: origin, bit 31 set
+    out.extend_from_slice(&[0x0Fu8, 0x00, 0x04, 0xF0]);
+    out.extend_from_slice(&(sp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sp);
+
+    // `OfficeArtFBSE`: the header, then btWin32/btMacOS (6 = JPEG source per
+    // the template), our uid, the tag and the four size fields — 36 bytes of
+    // fields with the BLIP record nested inside (`len` covers both).
+    out.extend_from_slice(&[0x62u8, 0x00, 0x07, 0xF0]);
+    out.extend_from_slice(&(fbse_len as u32).to_le_bytes());
+    out.extend_from_slice(&[0x06, 0x06]); // btWin32, btMacOS
+    out.extend_from_slice(&[0x0Au8, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F, 0x60, 0x71,
+        0x82, 0x93, 0xA4, 0xB5, 0xC6, 0xD7, 0xE8, 0xF9]); // uid (ours)
     out.extend_from_slice(&[0xFF, 0x00]); // tag
     out.extend_from_slice(&((8 + blip_len) as u32).to_le_bytes()); // size
     out.extend_from_slice(&1u32.to_le_bytes()); // cRef
     out.extend_from_slice(&0u32.to_le_bytes()); // foDelay
-    out.extend_from_slice(&0u32.to_le_bytes()); // unused1
-    out.extend_from_slice(&[0x00, 0x00]); // cbName, unused2
+    out.extend_from_slice(&0u32.to_le_bytes()); // unused
 
-    // The BLIP: uid + tag byte + the image, typed by sniffing the magic bytes.
-    let kind = match office_blip::PictureKind::sniff(&picture.data) {
-        office_blip::PictureKind::Png => 0xF01Eu16,
-        office_blip::PictureKind::Jpeg => 0xF01Fu16,
-        office_blip::PictureKind::Bmp => 0xF02Au16,
-        _ => 0xF01Eu16,
+    // The BLIP: uid + tag byte + the image, typed by sniffing the magic
+    // bytes. The `ver_inst` carries the blip-type instance: 0x6E0 PNG,
+    // 0x46A JPEG, 0x216 DIB.
+    let (kind, inst) = match office_blip::PictureKind::sniff(&picture.data) {
+        office_blip::PictureKind::Png => (0xF01Eu16, 0x6E0u16),
+        office_blip::PictureKind::Jpeg => (0xF01Fu16, 0x46Au16),
+        office_blip::PictureKind::Bmp => (0xF02Au16, 0x216u16),
+        _ => (0xF01Eu16, 0x6E0u16),
     };
-    out.extend_from_slice(&PICTURE_TEMPLATE[TEMPLATE_BLIP..TEMPLATE_BLIP + 2]); // ver_inst
-    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&[(inst & 0xFF) as u8, (inst >> 8) as u8, kind as u8,
+        (kind >> 8) as u8]);
     out.extend_from_slice(&(blip_len as u32).to_le_bytes());
-    out.extend_from_slice(&PICTURE_TEMPLATE[TEMPLATE_BLIP + 8..TEMPLATE_BLIP + 25]); // uid + tag
+    out.extend_from_slice(&[0x0Au8, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F, 0x60, 0x71,
+        0x82, 0x93, 0xA4, 0xB5, 0xC6, 0xD7, 0xE8, 0xF9]); // uid (ours)
+    out.extend_from_slice(&[0xFF]); // tag
     out.extend_from_slice(&picture.data);
 
     debug_assert_eq!(out.len() - start, total);

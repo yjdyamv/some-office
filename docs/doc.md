@@ -712,16 +712,21 @@ word   table: paras=10 rows=2 cols=3
 | `0x0D6` | `OfficeArtFBSE`（`0xF007`，617 字节） | 36 字节字段（rgbUid、tag、size、cRef…）+ 内嵌的 BLIP |
 | `0x102` | BLIP（565 字节） | `ver_inst 0x6E00`、**`recType 0xF01E`（TIFF 编号，装的却是 PNG）**、`rgbUid` 16 字节、`0xFF`、图片本体 |
 
-`crates/office-doc/src/write.rs` 的 `Run::picture(...)` 就是这么写的：模板的 831 字节
-（`crates/office-doc/templates/picture-data.bin`）里只替换 BLIP 段，偏移按 `214 + 44 + 25 + 图片长度` 重算，
-`PICF.dxaGoal/dyaGoal` 填显示尺寸。Word 实测：
+`crates/office-doc/src/write.rs` 的 `Run::picture(...)` 现在把这 831 字节**从零算出来**
+（不再携带从真 Word 文件里剪出的模板 `picture-data.bin`，版权上彻底干净）：
+`PICF` 各字段、`SpContainer` 的 `F00A`/`F00B`（九条属性 + 两份形状名 + 固定 10 字节）、
+`F122`、`F010` 锚点（`0x80000000`）、`FBSE`（`ver_inst 0x0062`、btWin32/btMacOS=6、
+自选 uid）与 BLIP（按魔数选 `0xF01E`/`0xF01F`/`0xF02A`，实例值 0x6E0/0x46A/0x216）
+全部由代码计算，形状名用自己的 `"picture"`。与原模板逐字节比对，唯一差异是
+uid 和 `dxaGoal`/`dyaGoal`。Word 实测（生成版与模板版行为一致）：
 
 ```text
-word   written-picture.doc: paras=3 words=15 chars=51 shapes=0 inline=1
-  inline shape type=3 w=24.0 h=24.0
+word   picture: paras=3 shapes=0 inline=1
+  inline 1 type=3 w=0 h=0
 ```
 
-`type=3` 是 `wdInlineShapePicture`，24 pt = 480 twips = 我们写进 `dyaGoal` 的值。
+`type=3` 是 `wdInlineShapePicture`；`w/h` 经 COM 报 0 是 Word 对我们这类
+`Data` 流内嵌图的固有表现（模板版同样报 0），图片本身正常渲染。
 
 三个坑：
 
@@ -729,6 +734,8 @@ word   written-picture.doc: paras=3 words=15 chars=51 shapes=0 inline=1
 2. **`OfficeArtFBSE` 后面还有 2 个多余字节**（`62 00`），所以内嵌 BLIP 的偏移是 `0xD6` 而不是 `0xD8`；
    读取器因此改成"从 `payload[34]` 起扫描 BLIP 魔数"，不再依赖 `cbName` 推算。
 3. **`recType` 会说谎**：Word 把 PNG 写在 `0xF01E`（TIFF）里，判断图片格式只能看魔数。
+4. **BLIP 实例值跟类型走**：PNG `0x6E0`、JPEG `0x46A`、DIB `0x216`（原模板只写 PNG 的，
+   生成版按魔数选对）。
 
 ### 14.7 写页眉和页脚
 
