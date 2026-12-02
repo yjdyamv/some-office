@@ -1706,9 +1706,11 @@ PowerPoint 打开 `samples/ms/notes2.ppt` 的任何一页备注，`NotesPage.Sha
 
 我们原来 `notes_record` 只造一个 `inheriting_text_shape`（一个矩形文本框），
 PowerPoint 于是报告 `Rectangle 1, type=1`——文字在，但**缩略图和页码都没了**。
-现在把母版里的这三个 `SpContainer` 原样抄成模板
-（`templates/notes-image.bin` 178 B、`notes-text.bin` 314 B、`notes-number.bin` 253 B，
-都从 `samples/ms/notes2.ppt` 的备注页里取出，id 在 0x4000 段），写入时：
+现在这三个 `SpContainer` 由代码生成（版权清理后不再携带
+`notes-image.bin`/`notes-text.bin`/`notes-number.bin` 三个从
+`samples/ms/notes2.ppt` 取出的模板；占位符身份在 `F011` 的
+`PlaceholderAtom` 里：11 = 幻灯片图片、12 = 备注正文、页码形状 spt=202），
+写入时：
 
 * `renumber_shape` 把它们搬到本页的簇（和 `renumber` 同一套：`F008` 的实例 = 簇号、
   末尾 id 跟着平移，`F00A` 的 spid 也平移）；
@@ -1916,15 +1918,15 @@ F004 spid=0x3405 type=3 flags=0xa00  parts=F00A F00B F122 F010 F00D
 `F122` 头部 `ff 01 00 00 40 00 a9 c3 | size u32` 之后才是 `PK`。
 
 于是每种预设一份模板，各是一个完整 `F004` 记录，写法与 `picture-shape.bin`
-一致（§9.5）：
+一致（§9.5）。**这些模板现已全部由代码生成**（`shape_container()`，版权清理：
+不再携带从 `samples/ms/*.ppt` 剪出的二进制）：每个预设是
+`spt`（F00A 的 `ver_inst` 高位）+ 属性表（几何调整值 + 填充/线条 + 阴影 +
+`0xC380` 复杂条目，其值 = 后面形状名字节的长度）+ `F010` 锚点 + 空 `F00D`；
+填充色/线条色用我们自己的默认值，形状名统一为 `"shape"`（donor 里的
+`"矩形 3"`、`"rounded"` 等一并去掉）。PowerPoint 2016 实测：五个预设的
+`AutoShapeType`、锚点、填充与文本全部与模板版一致。
 
-```text
-crates/office-ppt/templates/rectangle-shape.bin          230 B   msoShapeRectangle
-crates/office-ppt/templates/oval-shape.bin               236 B   msoShapeOval
-crates/office-ppt/templates/rounded-rectangle-shape.bin  242 B   msoShapeRoundedRectangle
-crates/office-ppt/templates/triangle-shape.bin           238 B   msoShapeIsoscelesTriangle
-crates/office-ppt/templates/arrow-shape.bin              238 B   msoShapeRightArrow
-```
+（原 `templates/rectangle-shape.bin` 等 5 个 230-242 B 的模板文件已删除。）
 
 （`msoShape5pointStar` 也能画，但它**不能**省 `F122`：省掉之后 PowerPoint 读回
 `Type = 5`（freeform，几何全丢）。留着 `F122` 又没法改填充色——ZIP 里的

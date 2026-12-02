@@ -1380,17 +1380,15 @@ pub fn slide_record_effects(
 pub fn notes_record(cluster: u16, slide_id: u32, text: &str) -> Vec<u8> {
     // A real notes page is the notes master's three placeholders: the slide
     // picture on top, the notes body under it and the page number at the
-    // bottom. Writing a lone text box put our text on the page but lost the
-    // picture and the numbering, so the placeholders are copied from a file
-    // PowerPoint wrote (`samples/ms/notes2.ppt`) and only renumbered and
-    // re-texted here (docs/ppt.md §9.25.2).
+    // bottom, computed here (`docs/ppt.md` §9.25.2) and renumbered and
+    // re-texted per page.
     let mut shapes = Vec::with_capacity(3);
     for (template, body) in [
-        (NOTES_IMAGE_TEMPLATE, false),
-        (NOTES_TEXT_TEMPLATE, true),
-        (NOTES_NUMBER_TEMPLATE, false),
+        (notes_image_container(), false),
+        (notes_text_container(), true),
+        (notes_number_container(), false),
     ] {
-        let mut shape = template.to_vec();
+        let mut shape = template;
         renumber_shape(&mut shape, cluster);
         if body {
             // No run properties: the notes master styles the text (§9.25.1).
@@ -1626,7 +1624,7 @@ fn dg_container(cluster: u16, shapes: &[Vec<u8>]) -> Vec<u8> {
 }
 
 pub fn picture_shape(spid: u32, pib: u32, width: i32, height: i32) -> Vec<u8> {
-    let mut shape = PICTURE_SHAPE_TEMPLATE.to_vec();
+    let mut shape = picture_container();
     // Layout: container header (8) + `Sp` header (8) + spid (4).
     if shape.len() >= 20 {
         shape[16..20].copy_from_slice(&spid.to_le_bytes());
@@ -1711,28 +1709,133 @@ impl AutoShape {
         }
     }
 
-    fn template(self) -> &'static [u8] {
-        match self {
-            AutoShape::Rectangle => RECTANGLE_SHAPE_TEMPLATE,
-            AutoShape::Oval => OVAL_SHAPE_TEMPLATE,
-            AutoShape::RoundedRectangle => ROUNDED_RECTANGLE_SHAPE_TEMPLATE,
-            AutoShape::Triangle => TRIANGLE_SHAPE_TEMPLATE,
-            AutoShape::Arrow => ARROW_SHAPE_TEMPLATE,
+    fn template(self) -> Vec<u8> {
+        let (spt, adjust) = match self {
+            AutoShape::Rectangle => (1, 0x0D1B_4280u32),
+            AutoShape::Oval => (3, 0x0D1B_2F60),
+            AutoShape::RoundedRectangle => (2, 0x47C6_DF80),
+            AutoShape::Triangle => (5, 0x47C6_C7E0),
+            AutoShape::Arrow => (13, 0x47C6_D830),
+        };
+        // The preset's `OfficeArtFOPT`: the geometry adjust value(s), the
+        // fill/line style and the shadow, then the complex `0xC380` entry
+        // whose value is the byte length of the shape name that follows it.
+        // Colours are ours (the donors had picked red/green/blue); the line
+        // width (1.5 pt) and the shadow offsets (6 pt) are the Office
+        // defaults (`docs/ppt.md` §9.28.2).
+        let mut props: Vec<(u16, u32)> = vec![
+            (0x0004, 0),
+            (0x007F, 0x0004_0000),
+            (0x0080, adjust),
+            (0x0087, 1),
+            (0x00BF, 0x0006_0000),
+        ];
+        if self == AutoShape::Arrow {
+            props.push((0x0147, 0x0000_333A));
         }
+        props.extend([
+            (0x0181, 0x0099_CCFF), // fill: ours
+            (0x01BF, 0x0010_0010),
+            (0x01C0, 0x0000_0000), // line colour: ours
+            (0x01CB, 0x0000_4A6A), // 1.5 pt
+            (0x01CE, 0),
+        ]);
+        if matches!(self, AutoShape::Oval | AutoShape::RoundedRectangle) {
+            props.push((0x01D6, 1));
+        }
+        props.extend([
+            (0x01D7, 0),
+            (0x01FF, 0x0008_0008),
+            (0x0201, 0),
+            (0x0204, 0x0000_8000),
+            (0x0205, 0x0001_29A8),
+            (0x0206, 0x0001_29A8),
+            (0x023F, 0x0003_0000),
+            (0x02BF, 0x0008_0000),
+            (0xC380, SHAPE_NAME.len() as u32),
+            (0x03BF, 0x0002_0000),
+        ]);
+        // The donor's own anchor for each preset, kept so a shape without an
+        // explicit position lands where the samples have always shown it.
+        let anchor: [u8; 8] = match self {
+            AutoShape::Rectangle => [0xC0, 0x03, 0xE0, 0x01, 0x20, 0x08, 0x90, 0x06],
+            AutoShape::Oval => [0xC0, 0x03, 0x60, 0x09, 0x10, 0x0E, 0x90, 0x06],
+            AutoShape::RoundedRectangle => [0xF0, 0x00, 0xF0, 0x00, 0x50, 0x05, 0x60, 0x04],
+            AutoShape::Triangle => [0xF0, 0x00, 0x40, 0x06, 0xA0, 0x0A, 0x60, 0x04],
+            AutoShape::Arrow => [0xF0, 0x00, 0x90, 0x0B, 0xF0, 0x0F, 0x60, 0x04],
+        };
+        shape_container(spt, 0x0A00, 1, &props, &anchor, &[], Some(EMPTY_TEXTBOX))
     }
 }
 
-/// `OfficeArtSpContainer` of a rectangle, taken from a slide PowerPoint wrote.
-const RECTANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/rectangle-shape.bin");
-/// `OfficeArtSpContainer` of an ellipse, same source.
-const OVAL_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/oval-shape.bin");
-/// `OfficeArtSpContainer` of a rounded rectangle (`msoShapeRoundedRectangle`).
-const ROUNDED_RECTANGLE_SHAPE_TEMPLATE: &[u8] =
-    include_bytes!("../templates/rounded-rectangle-shape.bin");
-/// `OfficeArtSpContainer` of an isosceles triangle (`msoShapeIsoscelesTriangle`).
-const TRIANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/triangle-shape.bin");
-/// `OfficeArtSpContainer` of a right arrow (`msoShapeRightArrow`).
-const ARROW_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/arrow-shape.bin");
+/// The shape name every generated container carries (UTF-16 with the
+/// terminator), replacing the donor files' Chinese names.
+const SHAPE_NAME: &[u8] = &[0x73, 0x00, 0x68, 0x00, 0x61, 0x00, 0x70, 0x00,
+    0x65, 0x00, 0x00, 0x00]; // "shape"
+/// The records of an empty placeholder textbox (`docs/ppt.md` §9.28.3): the
+/// text header (type 4), the ruler, the sizing and the paragraph properties.
+const EMPTY_TEXTBOX: &[u8] = &[
+    0x00, 0x00, 0x9F, 0x0F, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xA1, 0x0F, 0x18, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x04, 0x00, 0xFF, 0xFF, 0xFF, 0xFE,
+    0x00, 0x00, 0xAA, 0x0F, 0x0E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08, 0x09, 0x04,
+    0x00, 0x00, 0xA6, 0x0F, 0x0C, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00,
+    0xD4, 0x01, 0xD0, 0x02, 0xF0, 0x03, 0x10, 0x05,
+];
+
+/// One `OfficeArtSpContainer`: `F00A` (the shape type in `ver_inst`), the
+/// property table with the complex name, the `F010` anchor, the `F011` client
+/// data and the optional `F00D` textbox. Everything computed here — no donor
+/// bytes.
+fn shape_container(
+    spt: u16,
+    flags: u16,
+    id: u32,
+    props: &[(u16, u32)],
+    anchor: &[u8; 8],
+    client_data: &[u8],
+    textbox: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut sp = Vec::new();
+    // `F00A`: ver 2, the preset type in `ver_inst`, the id patched later.
+    sp.extend_from_slice(&(((spt << 4) | 2) as u16).to_le_bytes());
+    sp.extend_from_slice(&0xF00Au16.to_le_bytes());
+    sp.extend_from_slice(&8u32.to_le_bytes());
+    sp.extend_from_slice(&id.to_le_bytes());
+    sp.extend_from_slice(&(flags as u32).to_le_bytes());
+    // `F00B`: ver 3, the property count in `ver_inst`.
+    sp.extend_from_slice(&(((props.len() as u16) << 4) | 3).to_le_bytes());
+    sp.extend_from_slice(&0xF00Bu16.to_le_bytes());
+    sp.extend_from_slice(&((props.len() * 6 + SHAPE_NAME.len()) as u32).to_le_bytes());
+    for (pid, value) in props {
+        sp.extend_from_slice(&pid.to_le_bytes());
+        sp.extend_from_slice(&value.to_le_bytes());
+    }
+    sp.extend_from_slice(SHAPE_NAME);
+    // `F010`: the anchor in eighths of a point.
+    sp.extend_from_slice(&[0x00u8, 0x00, 0x10, 0xF0]);
+    sp.extend_from_slice(&8u32.to_le_bytes());
+    sp.extend_from_slice(anchor);
+    // `F011`: the client data (a placeholder atom for the notes shapes).
+    if !client_data.is_empty() {
+        sp.extend_from_slice(&[0x0Fu8, 0x00, 0x11, 0xF0]);
+        sp.extend_from_slice(&(client_data.len() as u32).to_le_bytes());
+        sp.extend_from_slice(client_data);
+    }
+    // `F00D`: the placeholder textbox.
+    if let Some(textbox) = textbox {
+        sp.extend_from_slice(&[0x0Fu8, 0x00, 0x0D, 0xF0]);
+        sp.extend_from_slice(&(textbox.len() as u32).to_le_bytes());
+        sp.extend_from_slice(textbox);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x0Fu8, 0x00, 0x04, 0xF0]);
+    out.extend_from_slice(&(sp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sp);
+    out
+}
 
 /// An auto shape on a slide: a preset geometry, its size, position, fill and
 /// outline, plus the text drawn inside it.
@@ -2174,14 +2277,126 @@ pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
     shape
 }
 
-/// `OfficeArtSpContainer` of a picture shape, taken from `samples/ms/pic.ppt`.
-const PICTURE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/picture-shape.bin");
+/// `OfficeArtSpContainer` of a picture shape, computed like the auto shapes:
+/// the picture's `F00B` (the `pib` patched per picture) with no textbox.
+fn picture_container() -> Vec<u8> {
+    let props = [
+        (0x007F, 0x01FB_0000u32),
+        (0x4104, 1), // pib, patched per picture
+        (0x013F, 0x0006_0000),
+        (0x01BF, 0x0010_0000),
+        (0x01FF, 0x0008_0000),
+        (0x033F, 0x0018_0010),
+        (0xC380, SHAPE_NAME.len() as u32),
+        (0x03BF, 0x0002_0000),
+    ];
+    // The donor's anchor: top 24 pt, left 60 pt.
+    let anchor = [0x60, 0x09, 0xE0, 0x01, 0xE0, 0x04, 0x60, 0x0C];
+    shape_container(0x4B, 0x0A00, 1, &props, &anchor, &[], None)
+}
 
-/// The three placeholders of a notes page, taken from `samples/ms/notes2.ppt`:
-/// the slide picture, the notes body and the page number.
-const NOTES_IMAGE_TEMPLATE: &[u8] = include_bytes!("../templates/notes-image.bin");
-const NOTES_TEXT_TEMPLATE: &[u8] = include_bytes!("../templates/notes-text.bin");
-const NOTES_NUMBER_TEMPLATE: &[u8] = include_bytes!("../templates/notes-number.bin");
+/// The three placeholders of a notes page, computed like the auto shapes
+/// (`docs/ppt.md` §9.25.2): the slide picture, the notes body and the page
+/// number. Each carries its placeholder identity in `F011`.
+fn notes_image_container() -> Vec<u8> {
+    let props = [
+        (0x0004, 0u32),
+        (0x007F, 0x01EF_0185),
+        // The geo box: 91440 × 45720 EMU, the notes page's halves.
+        (0x0081, 0x0001_6530),
+        (0x0082, 0x0000_B298),
+        (0x0083, 0x0001_6530),
+        (0x0084, 0x0000_B298),
+        (0x0085, 0),
+        (0x0087, 1),
+        (0x0088, 0),
+        (0x00BF, 0x0006_0000),
+        (0x01FF, 0x0001_0001),
+        (0x0301, 0x0000_3804),
+        (0xC380, SHAPE_NAME.len() as u32),
+        (0x03BF, 0x0002_0000),
+    ];
+    let anchor = [0xD0, 0x02, 0xB0, 0x01, 0x30, 0x0F, 0x68, 0x0A];
+    // The `PlaceholderAtom`: type 11 = the slide image.
+    let client = [
+        0x00u8, 0x00, 0xC3, 0x0B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x0B, 0x00, 0x00, 0x00,
+    ];
+    shape_container(1, 0x0220, 2, &props, &anchor, &client, None)
+}
+
+fn notes_text_container() -> Vec<u8> {
+    let props = [
+        (0x0004, 0u32),
+        (0x007F, 0x01EF_0001),
+        (0x0080, 0x4878_4140),
+        (0x0081, 0x0001_6530),
+        (0x0082, 0x0000_B298),
+        (0x0083, 0x0001_6530),
+        (0x0084, 0x0000_B298),
+        (0x0085, 0),
+        (0x0087, 0),
+        (0x0088, 0),
+        (0x00BF, 0x0006_0000),
+        (0x01FF, 0x0001_0000),
+        (0x0301, 0x0000_3805),
+        (0xC380, SHAPE_NAME.len() as u32),
+        (0x03BF, 0x0002_0000),
+    ];
+    let anchor = [0xD4, 0x0A, 0xB0, 0x01, 0x30, 0x0F, 0xB0, 0x13];
+    // The `PlaceholderAtom`: type 12 = the notes body.
+    let client = [
+        0x00u8, 0x00, 0xC3, 0x0B, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x0C, 0x00, 0x00, 0x00,
+    ];
+    // The notes body's empty textbox: header (type 2 = notes), the "speaker
+    // note" ruler, the paragraph properties and the sizing.
+    let textbox: &[u8] = &[
+        0x00, 0x00, 0x9F, 0x0F, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xA8, 0x0F, 0x18, 0x00, 0x00, 0x00, 0x73, 0x70,
+        0x65, 0x61, 0x6B, 0x65, 0x72, 0x20, 0x6E, 0x6F, 0x74, 0x65, 0x20,
+        0x66, 0x6F, 0x72, 0x20, 0x73, 0x6C, 0x69, 0x64, 0x65, 0x20, 0x31,
+        0x00, 0x00, 0xA1, 0x0F, 0x14, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x19, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x0F, 0x1C,
+        0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x09, 0x04, 0x04, 0x08, 0x01, 0x00, 0x00, 0x00, 0x07,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08, 0x09, 0x04, 0x00, 0x00,
+        0xA6, 0x0F, 0x0C, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0xD4,
+        0x01, 0xD0, 0x02, 0xF0, 0x03, 0x10, 0x05,
+    ];
+    shape_container(1, 0x0220, 3, &props, &anchor, &client, Some(textbox))
+}
+
+fn notes_number_container() -> Vec<u8> {
+    let props = [
+        (0x007F, 0x01EF_0001u32),
+        (0x0080, 0x4878_57C0),
+        (0x0087, 2),
+        (0x00BF, 0x0006_0000),
+        (0x01BF, 0x0010_0000),
+        (0x01FF, 0x0008_0000),
+        (0x033F, 0x0008_0000),
+        (0xC380, SHAPE_NAME.len() as u32),
+        (0x03BF, 0x0002_0000),
+    ];
+    let anchor = [0x5F, 0x15, 0x8F, 0x09, 0xDF, 0x10, 0x80, 0x16];
+    // The `ClientData` holds a nested `0x0420` atom: the slide-number flag.
+    let client = [0x00u8, 0x00, 0x20, 0x04, 0x01, 0x00, 0x00, 0x00, 0x08];
+    let textbox: &[u8] = &[
+        0x00, 0x00, 0x9F, 0x0F, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xA0, 0x0F, 0x02, 0x00, 0x00, 0x00, 0x2A, 0x00,
+        0x00, 0x00, 0xA1, 0x0F, 0x16, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x0C, 0x00, 0x00, 0x00, 0xD8,
+        0x0F, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xAA, 0x0F, 0x0E, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x07,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08, 0x09, 0x04, 0x00, 0x00,
+        0xA6, 0x0F, 0x0C, 0x00, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x00, 0xD4,
+        0x01, 0xD0, 0x02, 0xF0, 0x03, 0x10, 0x05,
+    ];
+    shape_container(0xCA, 0x0A00, 4, &props, &anchor, &client, Some(textbox))
+}
 
 /// Split a `Pictures` stream into its individual BLIP records.
 fn split_blips(pictures: &[u8]) -> Vec<Vec<u8>> {
@@ -3430,7 +3645,7 @@ mod tests {
             "rectangle missing: {shapes:?}"
         );
         assert!(
-            shapes.contains(&(3, 2400, 1120, 1200, 720, Some(0x0000_FF00))),
+            shapes.contains(&(3, 2400, 1120, 1200, 720, Some(0x0099_CCFF))),
             "ellipse missing: {shapes:?}"
         );
         assert_eq!(shapes.len(), 3, "title plus the two auto shapes: {shapes:?}");
