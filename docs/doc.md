@@ -3132,6 +3132,10 @@ piece 的压缩方式（donor 压缩、我们 UTF-16）等。写侧依旧不提�
 FIB flags 照抄（`0x52F0`）、`FibRgW97` 魔数、始终写 `DOP`、行尾镜像（空/全量/
 TInsert 式）——**全部无效**；把 donor 的镜像原样移植进我们的文件反而报
 「文件损坏」（镜像里的 `sprmTIstd=11` 指向我们 STSH 中空缺的表格样式槽？）。
-移植 donor 的 STSH 则因表内指针搬移不完整而损坏。下一轮要么给写入器补上新式
-FIB 全量（`FibRgW97` 魔数已验证无害）与压缩 piece 支持，要么用 Word 重存一份
-「最小嵌套表」逐步删到拍平为止，从 surviving 的部分反推必要条件。
+移植 donor 的 STSH 则因表内指针搬移不完整而损坏。
+`examples/docpatch.rs` 的 `piece-compress` 模式把 piece 原地转成压缩式（文本
+减半、`Pcd.fc` 置 bit 30、FKP 的 rgfc 减半），**同样拍平**——且 CHPX FKP 与
+文本区交织，补丁式压缩无法保持一致，需要写入器原生支持。
+下一轮的路线：给写入器补上压缩 piece 与完整 `FibRgLw97`/`DOP`（对齐 Word 的
+输出），或者用 Word 重存一份「最小嵌套表」逐步删到拍平为止，从 surviving 的
+部分反推必要条件。`docfkp`/`docpatch` 两个工具保留。
