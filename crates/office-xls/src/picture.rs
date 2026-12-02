@@ -260,6 +260,49 @@ pub fn pictures(stream: &[u8]) -> Vec<Picture> {
     out
 }
 
+/// `msoComment`, the `OfficeArtSp` type of a comment box.
+const MSO_COMMENT: u16 = 0x0CA;
+
+/// The comment box one `MSODRAWING` chunk carries, as `(top-left, bottom-right)`
+/// cells.
+///
+/// A comment's drawing chunk holds one `SpContainer` whose `F00A` is typed
+/// `msoComment` and whose `F010` anchors it; chunks that only close a box (the
+/// `F00D` tail Excel writes after the `OBJ`) carry no anchor and read as
+/// `None`. The anchor's sub-cell offsets are dropped — the corners are
+/// reported as the cells they sit in, the same convention the picture frames
+/// use.
+pub fn comment_anchor(buf: &[u8]) -> Option<((u16, u16), (u16, u16))> {
+    let mut found = None;
+    walk(buf, 0, &mut |kind, _instance, body| {
+        if kind != RT_SP_CONTAINER || found.is_some() {
+            return;
+        }
+        let mut comment = false;
+        let mut anchor = None;
+        let mut at = 0usize;
+        while let Some((child, instance, start, len)) = header(body, at) {
+            match child {
+                RT_SP => comment = instance == MSO_COMMENT,
+                // flags, then `(column, offset-x) (row, offset-y)` per corner:
+                // left, top, right, bottom.
+                RT_CLIENT_ANCHOR if len >= 18 => {
+                    let a = &body[start..start + len];
+                    let (col_l, row_t) = (u16_at(a, 2), u16_at(a, 6));
+                    let (col_r, row_b) = (u16_at(a, 10), u16_at(a, 14));
+                    anchor = Some(((row_t, col_l), (row_b, col_r)));
+                }
+                _ => {}
+            }
+            at = start + len;
+        }
+        if comment {
+            found = anchor;
+        }
+    });
+    found
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// The 16x16 PNG the samples carry, for tests that need real image bytes.

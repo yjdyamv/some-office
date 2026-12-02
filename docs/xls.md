@@ -2277,15 +2277,23 @@ F000
 文字用单字节还是 UTF-16 由 `CONTINUE` 的首字节决定（`0x00` / `0x01`），
 非 ASCII 文本自动转成 UTF-16。
 
-字体 run 每条 8 字节：`ich (2) | ifnt (2) | 2 字节未初始化`。
-一条没有样式的批注 Excel 写两条 run：`(0, 0x7FFD)` 与 `(cch, 0x7FFD)`；
-`0x7FFD` 是「用批注框自己的字体」，两条 run 里那个「未初始化」字段
-读侧必须忽略，写侧写 0 即可。
+字体 run 每条 8 字节：`ich (2) | ifnt (2) | 4 字节未初始化`。
+**`ifnt` 写的是真实 `FONT` 记录号**：`samples/ms/comment-boxes.xls`（Excel 自己
+写的四条无样式批注）的 run 表是 `(0, 22) (cch, 23)`——第 22/23 条 `FONT` 正是
+批注框自带的那两个面子（宋体 9 磅、等线 9 磅），真正的垃圾在后面那 4 个未初始
+化字节里（`0x7FFD`、`0x40`……逐形状不同）。Excel 会在 `cch` 处补一条「回到原
+面孔」的收尾 run，它不覆盖任何字符。
+
+> **踩过的坑**：早先把未初始化字段当成了 `ifnt`，以为无样式批注写的是
+> `(0, 0x7FFD)`（「用框自己的字体」），写入器照抄——**Excel 直接判整份文件
+> 损坏**，而 `samples/written-notes.xls` 的 churn 被「提交前 checkout 掉」的
+> 规矩挡在了门外，§32.4 的验证又跑的是旧样本，回归一直没人发现。
+> 教训：`0x7FFD` 只能出现在未初始化字节里；`ifnt` 一律写真实记录号，读侧则把
+> `ich >= cch` 的收尾 run 跳过。
 
 `ifnt` 从 **1** 开始数 `FONT` 记录（和单元格的 `ifnt` 从 0 开始不同），
-这一点用 Excel 自己写的文件对过：`tools/plainnote.xls` 里 `FONT` 共 23 条，
-run 指向 `0x7FFD`；`tools/boldnote.xls`（`Characters(1,5).Font.Size = 14`、
-`Characters(7,4).Font.Bold = $true`）的 run 表是
+这一点用 Excel 自己写的文件对过：`tools/boldnote.xls`
+（`Characters(1,5).Font.Size = 14`、`Characters(7,4).Font.Bold = $true`）的 run 表是
 `(0, 0x17) (5, 0x16) (6, 0x18) (10, 0x16) (15, 0x17)`，第 22 条 `FONT` 正好是
 `h=180 opts=0001 icv=81 [宋体]`——即 `ifnt = 记录序号`。
 
@@ -2351,6 +2359,51 @@ comment @ A1 author=[bob] len=19
 单测：`write::a_note_keeps_the_font_of_each_run`、
 集成 `crates/officedump/tests/formats.rs::xls_comment_styles_read_and_write`
 （读 `samples/written-note-style.xls`）。
+
+### 32.6 批注框的位置与大小
+
+批注框的几何全在它 `SpContainer` 的 `F010` 锚点里（18 字节，九个 `u16`）：
+`flags=3 | colL dxL | rowT dyT | colR dxR | rowB dyB`。四个角各是
+「哪一列/行 + 格内偏移」，实测（`tools/tmp_cmt.ps1` 造默认/移动/缩放/both 四份、
+`tools/tmp_cmt2.ps1` 把 B 列加宽到 150 磅再对拍）：
+
+* **横向偏移的单位是列宽的 1/1024**。默认框 `dxL=120`：COM 读回 `Left = 1×54.86 +
+  120/1024×54.86 = 61.29` 磅，与 `Shape.Left` 分毫不差；把 B 列加宽后偏移跟着新列宽
+  走，绝对单位（twips、1/256 列）的假设全部对不上。
+* **纵向偏移的单位是行高的 1/256**。`dyT=16` → `Top = 16/256×行高`，四份样本同解。
+* 新鲜批注的默认框 Excel 写的是 `colL=col+1, dxL=120, rowT=row, dyT=16,
+  colR=col+2, dxR=952, rowB=row+4, dyB=101`——约 1.8 列宽、4.4 行高。
+
+写侧 `CommentSpec::anchored(from, to)` 收两个 `(行, 列)` 角，角落**正好落在单元格
+边上**（偏移写 0）；不给就是上面那个 Excel 默认框，字节不变：
+
+```rust
+let notes = [
+    CommentSpec::new(1, 1, "default box").author("me"),
+    CommentSpec::new(1, 1, "wide box elsewhere").anchored((0, 3), (6, 8)),
+    CommentSpec::new(1, 1, "tall box").anchored((9, 0), (14, 2)),
+];
+```
+
+读侧 `Comment::at` / `Comment::to` 给出框的两个角所在的 `(行, 列)`（格内偏移舍去，
+与图片框 `Picture::at/to` 同一口径）。配对靠顺序：每条批注的 `MSODRAWING` 块（含
+`F00A` instance `0x0CA` 的框）紧跟它的 `OBJ`，`OBJ` 的 `ot=0x19` + id 就是 `NOTE`
+用的那个 id——锚点先挂起，见到 `OBJ` 再认领。
+
+真 Excel 2016 读回 `samples/written-note-box.xls`（`tools/check_note_box.ps1`；
+`col=51.43` 磅、`row=12.43` 磅）：
+
+```text
+B2: left=108.86 top=13.29 w=93.43  h=53.57  text=[default box]
+D1: left=154.29 top=0     w=257.14 h=74.57  text=[wide box elsewhere]
+A10: left=0     top=111.86 w=102.86 h=62.14  text=[tall box]
+```
+
+`D1` 的 `left=154.29 = 3×51.43`、`w=257.14 = 5×51.43`——角落精确落在格线上。
+
+单测：`write::a_comment_box_can_be_anchored`（两种锚定 + 默认框往返）、
+`lib::tests::reads_the_comment_boxes_excel_anchored`（读
+`samples/ms/comment-boxes.xls`，四个框的角逐一核对）。
 
 ## 33. 图表：模板 + 打补丁
 

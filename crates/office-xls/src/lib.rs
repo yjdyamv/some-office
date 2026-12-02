@@ -973,6 +973,12 @@ pub struct Comment {
     /// note styles part of itself (`docs/xls.md` §32.5). Empty when the whole
     /// note uses the box's default face.
     pub runs: Vec<(u16, Font)>,
+    /// The box's top-left corner, as the `(row, column)` it sits in
+    /// (`docs/xls.md` §32.6); `None` when the sheet carries no drawing for
+    /// this note.
+    pub at: Option<(u16, u16)>,
+    /// The box's bottom-right corner, the cell that corner sits in.
+    pub to: Option<(u16, u16)>,
 }
 
 /// One hyperlink (`HLINK`, MS-XLS §2.1.7.2).
@@ -2283,6 +2289,11 @@ fn parse_sheet_extras(
     let mut notes: Vec<(u16, u16, u16, String)> = Vec::new();
     let mut texts: Vec<(u16, String, Vec<(u16, Font)>)> = Vec::new();
     let mut last_obj: Option<u16> = None;
+    // A comment's drawing chunk comes right before its `OBJ`, so the anchor it
+    // carries is held back until that `OBJ` names the object it belongs to
+    // (`docs/xls.md` §32.6).
+    let mut pending_box: Option<((u16, u16), (u16, u16))> = None;
+    let mut boxes: HashMap<u16, ((u16, u16), (u16, u16))> = HashMap::new();
     let mut links = Vec::new();
     let mut tips: Vec<((u16, u16), String)> = Vec::new();
     let mut validations = Vec::new();
@@ -2316,12 +2327,27 @@ fn parse_sheet_extras(
                 }
             }
             REC_OBJ => {
-                // ftCmo: ft (2), cb (2), ot (2), id (2).
+                // ftCmo: ft (2), cb (2), ot (2), id (2). The drawing chunk in
+                // front of it anchored a shape; a comment's `OBJ` claims that
+                // anchor, any other kind of object releases it unused.
+                if let Some(cells) = pending_box.take() {
+                    if r.data.len() >= 8 {
+                        let ot = u16::from_le_bytes([r.data[4], r.data[5]]);
+                        if ot == 0x19 {
+                            boxes.insert(u16::from_le_bytes([r.data[6], r.data[7]]), cells);
+                        }
+                    }
+                }
                 if r.data.len() >= 8 {
                     let ot = u16::from_le_bytes([r.data[4], r.data[5]]);
                     if ot == 0x19 {
                         last_obj = Some(u16::from_le_bytes([r.data[6], r.data[7]]));
                     }
+                }
+            }
+            crate::picture::REC_MSODRAWING => {
+                if let Some(cells) = crate::picture::comment_anchor(r.data) {
+                    pending_box = Some(cells);
                 }
             }
             REC_TXO => {
@@ -2439,12 +2465,15 @@ fn parse_sheet_extras(
         .into_iter()
         .map(|(row, col, id, author)| {
             let found = texts.iter().find(|(object, _, _)| *object == id);
+            let box_at = boxes.get(&id);
             Comment {
                 row,
                 col,
                 author,
                 text: found.map(|(_, text, _)| text.clone()).unwrap_or_default(),
                 runs: found.map(|(_, _, runs)| runs.clone()).unwrap_or_default(),
+                at: box_at.map(|(at, _)| *at),
+                to: box_at.map(|(_, to)| *to),
             }
         })
         .collect();
@@ -2812,9 +2841,10 @@ fn decode_txo_text(body: &[u8], cch: usize, biff8: bool) -> Option<String> {
 ///
 /// The text block and the run block share the `CONTINUE`s of one `TXO`: the
 /// text takes `1 + cch` (or `1 + 2 cch`) bytes, and the run table starts right
-/// after it (`docs/xls.md` §32.5). Each run is `ich (2) | ifnt (2) | 2 junk`;
-/// `ifnt` counts `FONT` records from 1, unlike a cell's `ifnt` (`0x7FFD` means
-/// "the box's own face", which is what Excel writes for an unstyled note).
+/// after it (`docs/xls.md` §32.5). Each run is `ich (2) | ifnt (2) | 4 junk`;
+/// `ifnt` counts `FONT` records from 1, unlike a cell's `ifnt`. Excel appends
+/// one closing run at `cch` that names the face the box returns to — it covers
+/// no characters, so it is not reported as a stretch of text.
 fn decode_txo_runs(
     body: &[u8],
     cch: usize,
@@ -2831,6 +2861,9 @@ fn decode_txo_runs(
     let mut runs = Vec::new();
     for run in table.chunks_exact(8) {
         let ich = u16::from_le_bytes([run[0], run[1]]);
+        if ich as usize >= cch {
+            continue;
+        }
         let ifnt = u16::from_le_bytes([run[2], run[3]]);
         let Some(font) = ifnt.checked_sub(1).and_then(|n| fonts.get(n as usize)).cloned() else {
             continue;
@@ -3799,6 +3832,31 @@ mod tests {
         assert!(f.headings);
         assert!(f.outline_symbols);
         assert_eq!(f.zoom, 100);
+    }
+
+    /// A workbook Excel wrote with four differently placed comment boxes
+    /// (`tools/tmp_cmt.ps1`): the reader reports the cells each box spans
+    /// (`docs/xls.md` §32.6).
+    #[test]
+    fn reads_the_comment_boxes_excel_anchored() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/comment-boxes.xls");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).unwrap();
+        let wb = parse(&bytes).expect("parse");
+        let got = &wb.sheets[0].comments;
+        assert_eq!(got.len(), 4, "{got:?}");
+        let cells: Vec<_> = got.iter().map(|c| (c.at, c.to)).collect();
+        assert_eq!(
+            cells,
+            vec![
+                (Some((0, 1)), Some((4, 2))),   // a fresh note's default box
+                (Some((7, 3)), Some((11, 5))),  // moved to (200, 100) points
+                (Some((3, 1)), Some((9, 4))),   // resized to 160 x 80 points
+                (Some((10, 5)), Some((19, 9))), // moved and resized
+            ]
+        );
     }
 
     #[test]

@@ -1431,6 +1431,27 @@ line two").author("amy"),
         println!("samples/written-note-style.xls ({} bytes)", xls.len());
     }
 
+    // Comment boxes with explicit anchors: Excel's default hangs one column
+    // right and four rows down; these two sit elsewhere and read back with
+    // their corners (docs/xls.md §32.6).
+    {
+        use office_xls::write::{CommentSpec, SheetData};
+        let cells = [Cell {
+            row: 1,
+            col: 1,
+            xf: 0,
+            value: CellValue::Text("boxes below".into()), runs: None }];
+        let notes = [
+            CommentSpec::new(1, 1, "default box").author("me"),
+            CommentSpec::new(1, 1, "wide box elsewhere").anchored((0, 3), (6, 8)),
+            CommentSpec::new(1, 1, "tall box").anchored((9, 0), (14, 2)),
+        ];
+        let sheet = SheetData::new("Boxes", &cells).with_comments(&notes);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-note-box.xls", &xls).unwrap();
+        println!("samples/written-note-box.xls ({} bytes)", xls.len());
+    }
+
     // A charted sheet: the chart is a substream of its own, and what the sheet
     // holds is the frame plus the `Obj` that names it (docs/xls.md §33).
     {

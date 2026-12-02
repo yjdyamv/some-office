@@ -2409,6 +2409,11 @@ pub struct CommentSpec<'a> {
     /// given (`docs/xls.md` §32.5). Empty means the whole note uses the box's
     /// own default face. Characters before the first run keep that default.
     pub runs: &'a [(u16, Font)],
+    /// The box's corners as `(row, column)`: the top-left corner in `from`,
+    /// the bottom-right one in `to`, both landing exactly on cell edges
+    /// (`docs/xls.md` §32.6). `None` keeps Excel's fresh-note box, which hangs
+    /// one column to the right and four rows down.
+    pub anchored: Option<((u16, u16), (u16, u16))>,
 }
 
 impl<'a> CommentSpec<'a> {
@@ -2420,6 +2425,7 @@ impl<'a> CommentSpec<'a> {
             author: "",
             text,
             runs: &[],
+            anchored: None,
         }
     }
 
@@ -2433,6 +2439,13 @@ impl<'a> CommentSpec<'a> {
     /// characters of `text`, `\n` included) and lasting until the next run.
     pub fn styled(mut self, runs: &'a [(u16, Font)]) -> Self {
         self.runs = runs;
+        self
+    }
+
+    /// Place the box with its top-left corner in `from` and its bottom-right
+    /// corner in `to`, both `(row, column)` (`docs/xls.md` §32.6).
+    pub fn anchored(mut self, from: (u16, u16), to: (u16, u16)) -> Self {
+        self.anchored = Some((from, to));
         self
     }
 }
@@ -2527,11 +2540,13 @@ fn comment_text(
         first.extend_from_slice(text.as_bytes());
     }
     // Excel always writes the pair "a run at 0, then a run at the end of the
-    // text that goes back to the box's own face" (`0x17` / `0x7FFD` are the
-    // values it uses for those two). Our own runs go in between, and each is
-    // followed by that closing run when it is the last one.
+    // text that goes back to the face the note ends in". Every `ifnt` names a
+    // real `FONT` record — Excel's own unstyled notes point at the two faces
+    // the box carries (`samples/ms/comment-boxes.xls`: runs `(0, 22)` and
+    // `(cch, 23)`); a `0x7FFD` in a leading run makes Excel reject the whole
+    // file. Our own runs go in between.
     let mut table = Vec::new();
-    // One run is `ich | ifnt | 2 uninitialised bytes` — the `ifnt` field comes
+    // One run is `ich | ifnt | 4 uninitialised bytes` — the `ifnt` field comes
     // straight after the character index, which is the part Excel reads.
     let push = |ich: u16, ifnt: u16, extra: u16, table: &mut Vec<u8>| {
         table.extend_from_slice(&ich.to_le_bytes());
@@ -2544,18 +2559,21 @@ fn comment_text(
         .map(|(ich, font)| ((*ich).min(chars as u16), font.clone()))
         .collect();
     sorted.sort_by_key(|(ich, _)| *ich);
+    let plain = comment_font(fonts, &Font::default_face());
     if sorted.is_empty() {
-        // The plain note Excel writes for an unstyled comment: a run at 0
-        // naming no face (`0x7FFD`, the garbage Excel puts in the field when
-        // the box's own face applies) and one at the end going back to it.
-        push(0, 0x7FFD, 0, &mut table);
+        push(0, plain, 0, &mut table);
     } else {
         for (ich, font) in &sorted {
-            let ifnt = comment_font(fonts, font);
-            push(*ich, ifnt, 0, &mut table);
+            push(*ich, comment_font(fonts, font), 0, &mut table);
         }
     }
-    push(chars as u16, 0x7FFD, 0, &mut table);
+    // The closing run returns to the face the note ended in — Excel's own
+    // closing runs carry a real index too.
+    let closing = match sorted.last() {
+        Some((_, font)) => comment_font(fonts, font),
+        None => plain,
+    };
+    push(chars as u16, closing, 0, &mut table);
     let mut txo = Vec::new();
     txo.extend_from_slice(&0x0212u16.to_le_bytes()); // grbit
     txo.extend_from_slice(&0u16.to_le_bytes()); // rot
@@ -2615,19 +2633,36 @@ fn escher_head(out: &mut Vec<u8>, kind: u16, ver: u8, inst: u16, len: usize) {
     out.extend_from_slice(&(len as u32).to_le_bytes());
 }
 
-fn comment_box(spid: u32, row: u16, col: u16) -> Vec<u8> {
+fn comment_box(spid: u32, spec: &CommentSpec<'_>) -> Vec<u8> {
+    let (row, col) = (spec.row, spec.col);
+    // The anchor is nine `u16`s: flags, then per corner the `(column, offset-x)`
+    // and `(row, offset-y)` it sits at. Excel measures the horizontal offsets
+    // in 1/1024 of the column's width and the vertical ones in 1/256 of the
+    // row's height (`docs/xls.md` §32.6); a box anchored to cell edges simply
+    // writes zero offsets, and the fresh-note default is the byte pattern
+    // Excel itself writes.
+    let (anchor, offsets) = match spec.anchored {
+        Some(((row_t, col_l), (row_b, col_r))) => {
+            ([col_l, row_t, col_r, row_b], [0u16, 0, 0, 0])
+        }
+        None => (
+            [col + 1, row, col + 2, row + 4],
+            [120, 16, 952, 101],
+        ),
+    };
     let mut body = Vec::new();
     let mut sp = Vec::new();
     sp.extend_from_slice(&spid.to_le_bytes());
     sp.extend_from_slice(&0x0A00u32.to_le_bytes()); // fHaveAnchor | fHaveSpt
     escher(&mut body, 0xF00A, 2, 0x0CA, &sp); // instance 0x0CA = msoComment
     escher(&mut body, 0xF00B, 3, 0x0E, &COMMENT_FOPT);
-    let mut anchor = Vec::new();
-    anchor.extend_from_slice(&3u16.to_le_bytes()); // move and size with cells
-    for v in [col + 1, 120, row, 16, col + 2, 952, row + 4, 101] {
-        anchor.extend_from_slice(&v.to_le_bytes());
+    let mut anchor_rec = Vec::new();
+    anchor_rec.extend_from_slice(&3u16.to_le_bytes()); // move and size with cells
+    for (cell, offset) in anchor.into_iter().zip(offsets) {
+        anchor_rec.extend_from_slice(&cell.to_le_bytes());
+        anchor_rec.extend_from_slice(&offset.to_le_bytes());
     }
-    escher(&mut body, 0xF010, 0, 0, &anchor);
+    escher(&mut body, 0xF010, 0, 0, &anchor_rec);
     escher(&mut body, 0xF011, 0, 0, &[]);
     // The box's `F00D` travels in its own record, but every container above it
     // counts the box as if the `F00D` were still here.
@@ -2841,7 +2876,7 @@ fn write_sheet_shapes(
     // frame keeps everything it declares.
     let mut frames: Vec<(Vec<u8>, usize)> = Vec::new();
     for (i, spec) in comments.iter().enumerate() {
-        frames.push((comment_box(0x401 + i as u32, spec.row, spec.col), 8));
+        frames.push((comment_box(0x401 + i as u32, spec), 8));
     }
     let mut spid = 0x401 + comments.len() as u32;
     for (n, spec) in pictures.iter().enumerate() {
@@ -4376,6 +4411,29 @@ here").author("amy"),
         assert_eq!(got[1].author, "amy");
         assert_eq!(got[1].text, "two lines
 here");
+        // The default box hangs one column to the right and four rows down,
+        // the way Excel anchors a fresh note.
+        assert_eq!(got[0].at, Some((0, 1)));
+        assert_eq!(got[0].to, Some((4, 2)));
+    }
+
+    #[test]
+    fn a_comment_box_can_be_anchored() {
+        let cells = [Cell { row: 2, col: 1, xf: 0, value: CellValue::Text("x".into()), runs: None }];
+        let notes = [
+            CommentSpec::new(2, 1, "wide box").anchored((0, 3), (6, 8)),
+            CommentSpec::new(2, 1, "elsewhere").anchored((10, 0), (11, 1)),
+        ];
+        let sheet = SheetData::new("Boxes", &cells).with_comments(&notes);
+        let bytes = write_workbook(&[sheet]);
+        let wb = crate::parse(&bytes).unwrap();
+        let got = &wb.sheets[0].comments;
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].text, "wide box");
+        assert_eq!(got[0].at, Some((0, 3)));
+        assert_eq!(got[0].to, Some((6, 8)));
+        assert_eq!(got[1].at, Some((10, 0)));
+        assert_eq!(got[1].to, Some((11, 1)));
     }
 
     #[test]
@@ -4931,8 +4989,14 @@ here");
     fn a_picture_next_to_a_comment_keeps_both() {
         let image = crate::picture::tests::pixel_png();
         let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
-        let comments =
-            [CommentSpec { row: 0, col: 2, author: "me", text: "note", runs: &[] }];
+        let comments = [CommentSpec {
+            row: 0,
+            col: 2,
+            author: "me",
+            text: "note",
+            runs: &[],
+            anchored: None,
+        }];
         let pictures = [PictureSpec::new(&image, (5, 1), (2, 2))];
         let bytes = write_workbook(&[SheetData::new("M", &cells)
             .with_comments(&comments)
