@@ -1514,6 +1514,10 @@ pub struct AutoShapeSpec {
     pub text: String,
     /// Size of that text in points; `None` inherits from the master.
     pub text_size: Option<u16>,
+    /// Quarter turns clockwise, `0..360` (`Rotation = 30` is 120).
+    pub rotation: Option<u16>,
+    /// Mirror the shape: `0x40` flips it horizontally, `0x80` vertically.
+    pub flip: Option<u8>,
 }
 
 impl AutoShapeSpec {
@@ -1531,6 +1535,8 @@ impl AutoShapeSpec {
             line_dash: None,
             text: String::new(),
             text_size: None,
+            rotation: None,
+            flip: None,
         }
     }
 
@@ -1574,6 +1580,26 @@ impl AutoShapeSpec {
     pub fn text(mut self, text: impl Into<String>, size: u16) -> Self {
         self.text = text.into();
         self.text_size = Some(size);
+        self
+    }
+
+    /// Turn the shape clockwise by `degrees` (`Rotation`); the file stores a
+    /// signed 16.16 fixed point, so 270 is written as -90 (`docs/ppt.md`
+    /// §9.28.4).
+    pub fn rotated(mut self, degrees: u16) -> Self {
+        self.rotation = Some(degrees % 360);
+        self
+    }
+
+    /// Mirror the shape horizontally (`Flip(msoFlipHorizontal)`).
+    pub fn flipped(mut self) -> Self {
+        self.flip = Some(0x40);
+        self
+    }
+
+    /// Mirror the shape vertically (`Flip(msoFlipVertical)`).
+    pub fn flipped_vertical(mut self) -> Self {
+        self.flip = Some(0x80);
         self
     }
 
@@ -1635,6 +1661,7 @@ pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
     let (colour, spec_at) = (spec.colour, spec.at);
     let (filled, line_colour) = (spec.filled, spec.line_colour);
     let (line_width, line_drawn, line_dash) = (spec.line_width, spec.line_drawn, spec.line_dash);
+    let (rotation, flip) = (spec.rotation, spec.flip);
     let mut shape = kind.template().to_vec();
     let mut pos = 8;
     while pos + 8 <= shape.len() {
@@ -1648,7 +1675,21 @@ pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
         ]) as usize;
         match record {
             // The `Sp` record: the shape id, then 4 bytes of flags.
-            0xF00A => shape[pos + 8..pos + 12].copy_from_slice(&spid.to_le_bytes()),
+            0xF00A => {
+                shape[pos + 8..pos + 12].copy_from_slice(&spid.to_le_bytes());
+                // `FSP` flags: bit 9 means "this shape has an anchor", bit 11 a
+                // `spt`; a flip sets 0x40 / 0x80 next to them (`docs/ppt.md`
+                // §9.28.4).
+                if let Some(bits) = flip {
+                    let flags = u32::from_le_bytes([
+                        shape[pos + 12],
+                        shape[pos + 13],
+                        shape[pos + 14],
+                        shape[pos + 15],
+                    ]) | u32::from(bits);
+                    shape[pos + 12..pos + 16].copy_from_slice(&flags.to_le_bytes());
+                }
+            }
             // The property table is a run of `(pid, value)` pairs of 6 bytes,
             // then a complex-value payload. The five templates all carry the
             // same line/fill pids (`0x0181` fill colour, `0x01bf` fill bit,
@@ -1738,6 +1779,27 @@ pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
                                     shape[at + 5],
                                 ]),
                             };
+                            shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
+                        }
+                        0x0004 => {
+                            // `rotation` is a `FixedPoint` (1/65536 of a degree),
+                            // the flip flags sit in the next word (§9.28.4).
+                            let mut value = u32::from_le_bytes([
+                                shape[at + 2],
+                                shape[at + 3],
+                                shape[at + 4],
+                                shape[at + 5],
+                            ]);
+                            if let Some(degrees) = rotation {
+                                // A signed 16.16 angle: 300 degrees is written
+                                // as -60, exactly as PowerPoint does it.
+                                let degrees = i32::from(degrees);
+                                let signed = if degrees > 180 { degrees - 360 } else { degrees };
+                                value = (value & 0x0000_FFFF) | ((signed as u32) << 16);
+                            }
+                            if let Some(bits) = flip {
+                                value = (value & 0xFFFF_0000) | u32::from(bits);
+                            }
                             shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
                         }
                         _ => {}
@@ -2981,6 +3043,53 @@ mod tests {
         assert_eq!(bare[&0x01bf] & 0x10, 0, "and the fill bit is off");
         assert_eq!(bare[&0x01d6], 0, "the background-fill bit is off too");
         assert_eq!(bare[&0x01ff] & 0x08, 0, "the line bit is off");
+    }
+
+    /// A turn is a signed 16.16 fixed point in pid `0x0004`, and a mirror is a
+    /// bit in the `FSP` flags (`docs/ppt.md` §9.28.4).
+    #[test]
+    fn a_shape_can_turn_and_mirror() {
+        let shape = auto_shape(
+            11,
+            &AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).rotated(30),
+        );
+        let angle = fopt_of(&shape)[&0x0004];
+        assert_eq!(angle >> 16, 30, "30 degrees, whole part");
+        assert_eq!(angle & 0xFFFF, 0, "and no fraction");
+
+        // 270 degrees is stored as -90, the way PowerPoint writes it.
+        let back = auto_shape(
+            12,
+            &AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).rotated(270),
+        );
+        assert_eq!(fopt_of(&back)[&0x0004], (-90i32 as u32) << 16);
+
+        let flipped = auto_shape(
+            13,
+            &AutoShapeSpec::new(AutoShape::Oval, 100, 50).flipped(),
+        );
+        assert_eq!(fopt_of(&flipped)[&0x0004] & 0xFF, 0x40, "flipH");
+        assert_eq!(fsp_flags(&flipped) & 0x40, 0x40, "and the FSP flag");
+        assert_eq!(fopt_of(&flipped)[&0x01bf], 0x0010_0010, "still filled");
+
+        let plain = auto_shape(14, &AutoShapeSpec::new(AutoShape::Oval, 100, 50));
+        assert_eq!(fsp_flags(&plain), 0x0A00, "a plain shape has no flip bits");
+    }
+
+    /// The `FSP` flags of a shape: the second word of its `F00A` record.
+    fn fsp_flags(shape: &[u8]) -> u32 {
+        for rec in crate::records(shape, 8, shape.len()) {
+            if rec.kind == ESCHER_SP {
+                let at = rec.offset + 12;
+                return u32::from_le_bytes([
+                    shape[at],
+                    shape[at + 1],
+                    shape[at + 2],
+                    shape[at + 3],
+                ]);
+            }
+        }
+        panic!("no FSP in the shape");
     }
 
     /// Text inside a shape is a `ClientTextbox` with text type 4, the count of

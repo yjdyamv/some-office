@@ -1175,6 +1175,38 @@ fn main() {
         println!("samples/written-shape-text.ppt ({} bytes)", bytes.len());
     }
 
+    // Rotation and mirroring, one case per shape.
+    {
+        let slides = vec![SlideSpec::new("Turned")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(20, 120).rotated(30),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(140, 120).rotated(90),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(260, 120).rotated(180),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(380, 120).rotated(270),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(20, 240).flipped(),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(140, 240).flipped_vertical(),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Triangle, 100, 50)
+                    .at(260, 240)
+                    .rotated(45)
+                    .flipped(),
+            )];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-rotated.ppt", &bytes).unwrap();
+        println!("samples/written-rotated.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![

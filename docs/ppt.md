@@ -2050,6 +2050,49 @@ let slide = SlideSpec::new("Shapes with text")
 单测 `write::tests::a_shape_can_carry_text`（断言 `0F9F` 是 4、字节串是
 `hello`、run 里的字号是 20，以及没有文字时模板的文本框原样保留）。
 
+### 9.28.4 旋转与翻转
+
+旋转不在属性表的值里随便找个 pid，而是 `FOPT` **第一个**简单属性 `0x0004`：
+一个**有符号 16.16 定点角度**（高位是整数度，低位是 1/65536 度），顺时针为正。
+逆时针的 270° 存成 -90°（`0xffa60000`）。翻转则是 `FSP`（`F00A`）标志字的位：
+
+| 概念 | 位置 | 值 |
+|---|---|---|
+| 旋转角度 | `FOPT` pid `0x0004` | `度 << 16`，负角度表示逆时针 |
+| 水平翻转 | `F00A` 第二个 `u32` | 第 6 位（`0x00000040`） |
+| 垂直翻转 | 同上 | 第 7 位（`0x00000080`） |
+
+`FSP` 标志位原本是 `0x00000A00`（bit 9 = 有锚点，bit 11 = 有 `spt`），翻转就是
+或上 `0x40` / `0x80`。**模板里必须有 `0x0004` 这个 pid**：属性表是固定 6 字节
+一项的顺序表，插一项要同时改 `FOPT` 的 `recInstance`（`cprops`）和 `F004`
+头部的长度——五个模板都补上了（各 +6 字节）。
+
+```rust
+let slide = SlideSpec::new("Turned")
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(20, 120).rotated(30))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Rectangle, 100, 50).at(380, 120).rotated(270))
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(20, 240).flipped())
+    .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 100, 50).at(140, 240).flipped_vertical());
+```
+
+真 PowerPoint 2016 读回 `samples/written-rotated.ppt`
+（`tools/check_shapes.ps1`，末尾新增 `rot=` / `flipH=` / `flipV=`）：
+
+```text
+  [矩形]    auto=1 rot=30  flipH=0  flipV=0
+  [矩形]    auto=1 rot=90  flipH=0  flipV=0
+  [矩形]    auto=1 rot=180 flipH=0  flipV=0
+  [矩形]    auto=1 rot=270 flipH=0  flipV=0
+  [椭圆]    auto=9 rot=360 flipH=-1 flipV=0     ← COM 把「没转」报成 360
+  [椭圆]    auto=9 rot=360 flipH=0  flipV=-1
+  [三角形]  auto=7 rot=315 flipH=-1 flipV=0     ← rotated(45) + flipped()
+```
+
+（`l=` 会随旋转变化，PowerPoint 把旋转后的包围盒左上角报回来。）
+
+单测 `write::tests::a_shape_can_turn_and_mirror`（断言 `0x0004` 的高 16 位是 30、
+270 存成 -90、翻转位同时出现在属性表和 `FSP` 里，以及普通形状仍是 `0x0A00`）。
+
 ## 9.29 形状的出场动画（`AnimationInfoAtom`）
 
 PowerPoint 的「动画」不是一个幻灯片级字段，而是**每个形状自己的**一条
