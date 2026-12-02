@@ -227,22 +227,22 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 | office-xls | `picture-frame.bin`、`picture-obj.bin`、`chart-obj.bin`（ftCmo/属性表自算；孤儿中文名丢弃）、`picture-bstore.bin`、`chart-group.bin`（本就无引用） | Excel 锚点/图表照常 |
 | office-xls | `chart-frame.bin`（F00A msoChart + 6 属性 + 自名 complex 尾） | Excel 两图照常 |
 | office-ppt | 五个自动形状 + `picture-shape.bin` + 三个备注占位符（`shape_container()`：spt/属性表/锚点/F011/F00D 全计算，donor 中文名 → `"shape"`） | PowerPoint：AutoShapeType/锚点/文本/备注页全部一致 |
+| office-ppt | `emphasis-set.bin`/`exit.bin`/`path-move.bin`（0x1388 时间树的行为层，逐记录拼装） | 与 donor 逐字节比对，仅 spid 补丁位不同；产出文件与模板版完全一致（ppt.md §9.30） |
+| office-xls | `globals.bin`（测试专用字节比对基准）移到 `samples/ms/globals-donor.bin`，测试运行时读取 | 测试照常通过 |
 
 还在内嵌、需要下一轮处理的（按工作量排序）：
 
-1. **`.xls` 图表子流**（48 份 `chart-*.bin`，每份上百条 BIFF 记录，24 种记录签名）。
+1. **`.xls` 图表子流**（48 份 `chart-*.bin`，每份约 110 条 BIFF 记录，24 种记录签名）。
    写侧是「模板 + 打补丁」，要干净就得从零生成子流：BOF(0x20)、绘图、
    每系列的类型记录 + 链接 + 缓存、轴组、图例与字体表 —— 读取器
    （`chart.rs`）已经能解析全部语义，照着它反写是可行的，但 24 种变体都要
    真 Excel 逐个验收，是一整轮的活。xls.md §33 记录了模板的全部结构与坑。
 2. **`.ppt` `minimal.bin`**（55 KB，Document 骨架：Environment、主母版、版式、
-   备注母版）。ppt.md §9.4–§9.13 记录过「从零拼 Document」被 PowerPoint 拒收的
-   五层失败与最后打通的那条路（§9.13 scratch3），可以沿着它重做。
-3. **`.ppt` 动效模板**（`emphasis-set.bin`/`exit.bin`/`path-move.bin`，
-   0x1388 时间节点树，§9.30）——结构与文档都在，属于中等。
-4. **`.xls` `globals.bin`**（14.7 KB）只被 `globals.rs` 的字节比对测试引用，
-   不再进写入器；要么把测试改为对拍 `samples/ms/` 下的真 Excel 文件，要么从
-   打包里排除（`Cargo.toml` 的 `package.exclude`）。
+   备注母版）。这是最难的一块：ppt.md §9.4.1 记录过五层从零实验全被 PowerPoint
+   拒收，§9.4.2/§9.13 破解了 FDGG 簇分配后「Document + 携带的 master/layout」
+   通过了，但**从零生成 master/layout 的形状树**仍是未解项（§9.15–9.21 找齐了
+   text_shape 的 FOPT 填充等线索）。需要专门一轮做 master/layout 的从零生成
+   并在真 PowerPoint 里逐级验收。
 
 ### 其他限制
 
