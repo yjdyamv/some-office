@@ -3127,3 +3127,11 @@ Word 2016 打开仍然只有一张表——重存验证显示内层段落的 `sp
 piece 的压缩方式（donor 压缩、我们 UTF-16）等。写侧依旧不提供 `Table::with_nested`。
 单测：`lib::tests::reads_a_nested_table_from_the_sample`、
 `crates/officedump/tests/formats.rs::doc_nested_tables_are_paragraphs_one_depth_deeper`。
+
+后续实验记录（`examples/docpatch.rs`，逐项用真 Word 验证）：`fComplex` 清零、
+FIB flags 照抄（`0x52F0`）、`FibRgW97` 魔数、始终写 `DOP`、行尾镜像（空/全量/
+TInsert 式）——**全部无效**；把 donor 的镜像原样移植进我们的文件反而报
+「文件损坏」（镜像里的 `sprmTIstd=11` 指向我们 STSH 中空缺的表格样式槽？）。
+移植 donor 的 STSH 则因表内指针搬移不完整而损坏。下一轮要么给写入器补上新式
+FIB 全量（`FibRgW97` 魔数已验证无害）与压缩 piece 支持，要么用 Word 重存一份
+「最小嵌套表」逐步删到拍平为止，从 surviving 的部分反推必要条件。

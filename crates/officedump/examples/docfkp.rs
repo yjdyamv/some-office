@@ -61,6 +61,65 @@ fn main() {
     }
     let data = &data;
 
+    // The STSH: FIB pairs 2/3 (fcStshfOrig, unused) and 3/3... pair 2 is
+    // fcStshf/lcbStshf in the modern numbering (`0x9A + 2*8` is pair 2 =
+    // fcStshfOrig; Word writes the real STSH at pair 3's fc). Dump the first
+    // one the file points at with a nonzero length, then decode the slot
+    // table: cstd slots, each `cbStd` bytes, and print every NONEMPTY one.
+    for pair in 0..2 {
+        let o = 0x9A + pair * 8;
+        let (fc, lcb) = (
+            u32::from_le_bytes(word[o..o + 4].try_into().unwrap()),
+            u32::from_le_bytes(word[o + 4..o + 8].try_into().unwrap()),
+        );
+        if lcb == 0 {
+            continue;
+        }
+        println!("STSH pair {pair} fc={fc} lcb={lcb}");
+        let stsh = &table[fc as usize..(fc + lcb) as usize];
+        let cb_stshi = u16::from_le_bytes(stsh[0..2].try_into().unwrap()) as usize;
+        let cstd = u16::from_le_bytes(stsh[2..4].try_into().unwrap()) as usize;
+        let cb_base = u16::from_le_bytes(stsh[4..6].try_into().unwrap()) as usize;
+        println!("  cbStshi={cb_stshi} cstd={cstd} cbSTDBaseInFile={cb_base}");
+        let mut pos = 2 + cb_stshi;
+        for istd in 0..cstd {
+            let Some(cb_std) = stsh.get(pos..pos + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap())) else { break };
+            if cb_std as usize > 2 && istd >= 10 {
+                let def = &stsh[pos + 2..(pos + 2 + cb_std as usize).min(stsh.len())];
+                // The name lives after the STDBase: cch (2 bytes, UTF-16).
+                let name_at = 2 + cb_base;
+                let name = if let Some(cch) = def.get(name_at..name_at + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap())) {
+                    let chars: Vec<char> = def[name_at + 2..]
+                        .chunks_exact(2)
+                        .take(cch as usize)
+                        .map(|c| char::from_u32(u16::from_le_bytes(c.try_into().unwrap()) as u32).unwrap_or('?'))
+                        .collect();
+                    chars.into_iter().collect::<String>()
+                } else {
+                    String::new()
+                };
+                println!("  istd={istd} cbStd={cb_std} name=[{name}] head={}",
+                    def.iter().take(12).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+            }
+            pos += 2 + cb_std as usize;
+        }
+        break;
+    }
+
+    // The DOP: FIB pair 31.
+    let dop_pair = 0x9A + 31 * 8;
+    let (dfc, dlcb) = (
+        u32::from_le_bytes(word[dop_pair..dop_pair + 4].try_into().unwrap()),
+        u32::from_le_bytes(word[dop_pair + 4..dop_pair + 8].try_into().unwrap()),
+    );
+    println!("DOP fc={dfc} lcb={dlcb}");
+    if let Some(dop) = table.get(dfc as usize..(dfc + dlcb) as usize) {
+        for (i, chunk) in dop.chunks(16).take(8).enumerate() {
+            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            println!("  {:04x}  {}", i * 16, hex.join(" "));
+        }
+    }
+
     // FIB head: nFib, flags, the story lengths and the piece-table pointer.
     println!("FIB nFib={:#06x} flags={:#010x}", {
         let n = u16::from_le_bytes(word[2..4].try_into().unwrap());
