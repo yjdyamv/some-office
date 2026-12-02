@@ -901,6 +901,46 @@ fn join_groups(runs: &[TextRun]) -> Vec<String> {
     out
 }
 
+/// The size of a slide, in master units (576 per inch, `docs/ppt.md` §9.6.6).
+///
+/// PowerPoint's own presets are 4:3 (`10 × 7.5 in`) and, since 2013, 16:9
+/// (`10 × 5.625 in`). A size that is neither is written with the `custom`
+/// `slideSizeType`, which is also what PowerPoint itself writes for 16:9 —
+/// the format's `SlideSizeEnum` predates that preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlideSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SlideSize {
+    pub fn new(width: u32, height: u32) -> Self {
+        SlideSize { width, height }
+    }
+
+    /// The classic on-screen size: 10 × 7.5 in.
+    pub fn four_by_three() -> Self {
+        SlideSize::new(5760, 4320)
+    }
+
+    /// The modern on-screen size: 10 × 5.625 in, what PowerPoint 2016 writes
+    /// for its 16:9 preset (`PageSetup.SlideSize = 15`).
+    pub fn sixteen_by_nine() -> Self {
+        SlideSize::new(5760, 3240)
+    }
+
+    /// The `DocumentAtom.slideSizeType` to write (`PpSlideSizeType - 1`):
+    /// on-screen for the classic size, custom for everything else — including
+    /// 16:9, whose enum value the binary format never grew.
+    pub fn size_type(self) -> u16 {
+        if self == Self::four_by_three() {
+            crate::write::SLIDE_SIZE_ON_SCREEN
+        } else {
+            crate::write::SLIDE_SIZE_CUSTOM
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Presentation {
     pub slides: Vec<Slide>,
@@ -919,6 +959,9 @@ pub struct Presentation {
     /// The `DocumentSummaryInformation` property set, which also carries the
     /// slide and note counts PowerPoint maintains.
     pub doc_summary: Option<office_oleps::DocSummary>,
+    /// The slide size the `DocumentAtom` states, in master units; `None` when
+    /// the document carries no atom (docs/ppt.md §9.6.6).
+    pub slide_size: Option<SlideSize>,
 }
 
 impl Presentation {
@@ -994,6 +1037,19 @@ pub fn parse_stream(data: &[u8], current_user: Option<&[u8]>) -> Result<Presenta
         }
     }
 
+    // The `DocumentAtom` states the slide size (docs/ppt.md §9.6.6).
+    let slide_size = records(data, doc.offset + 8, doc.offset + 8 + doc.len)
+        .iter()
+        .find(|r| r.kind == RT_DOCUMENT_ATOM)
+        .filter(|r| r.len >= 8)
+        .map(|r| {
+            let p = r.payload(data);
+            SlideSize::new(
+                u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+                u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+            )
+        });
+
     // 3. Fallback: every Slide record in stream order.
     if slides.is_empty() {
         for rec in top.iter().filter(|r| r.kind == RT_SLIDE) {
@@ -1022,6 +1078,7 @@ pub fn parse_stream(data: &[u8], current_user: Option<&[u8]>) -> Result<Presenta
         slides,
         master_styles,
         ordered_by_persist_directory: ordered,
+        slide_size,
     })
 }
 
@@ -2378,6 +2435,31 @@ mod tests {
         // placeholder was handed to slide 1.
         let pres = crate::open("../../samples/written-transitions.ppt").expect("open");
         assert!(pres.slides.iter().all(|s| s.notes.is_empty()));
+    }
+
+    /// The slide size a PowerPoint-written deck states in its `DocumentAtom`
+    /// (`docs/ppt.md` §9.6.6): each donor was saved with a different
+    /// `PageSetup.SlideSize`, and none of them is 16:9 by enum — the format's
+    /// `SlideSizeEnum` predates that preset, so it is written as custom.
+    #[test]
+    fn reads_the_slide_size_powerpoint_states() {
+        let donors: &[(&str, SlideSize)] = &[
+            ("../../samples/ms/fsn.ppt", SlideSize::four_by_three()),
+            ("../../samples/ms/fsn2.ppt", SlideSize::four_by_three()),
+            ("../../samples/ms/size1.ppt", SlideSize::four_by_three()),
+            ("../../samples/ms/size3.ppt", SlideSize::new(6240, 4320)),
+            ("../../samples/ms/size4.ppt", SlideSize::new(6480, 4320)),
+            ("../../samples/ms/size6.ppt", SlideSize::new(4608, 576)),
+            ("../../samples/ms/size15.ppt", SlideSize::sixteen_by_nine()),
+            ("../../samples/void-ms.ppt", SlideSize::new(7680, 4320)),
+        ];
+        for (path, want) in donors {
+            if !std::path::Path::new(path).exists() {
+                continue;
+            }
+            let deck = crate::open(path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+            assert_eq!(deck.slide_size, Some(*want), "{path}");
+        }
     }
 
     /// The animation atom round-trips through the COM numbering PowerPoint

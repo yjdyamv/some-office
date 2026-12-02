@@ -4,7 +4,7 @@
 用**零依赖 Rust** 实现读取器，并留下「结构文档 + 证据 + 可运行示例」。
 
 ```console
-$ cargo test                     # 385 个测试（单元 + 真实文件集成）
+$ cargo test                     # 388 个测试（单元 + 真实文件集成）
 $ cargo run -p officedump -- text samples/hello.doc
 $ cargo run -p officedump -- html samples/formatted.doc
 $ cargo run -p officedump -- text samples/ms/locked.doc --password secret123

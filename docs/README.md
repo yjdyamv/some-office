@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 385 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 388 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -193,7 +193,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 标签颜色 | ✅ 读：`Sheet::tab_colour`（`SHEETLAYOUT` 里的 16 字节 `Color`）；写：`SheetData::with_tab_colour`，任意 RGB 都行（颜色不经调色板），真 Excel 读回验证（xls.md §37） |
 | HTML 输出 | ✅ 三种格式都带样式（doc 富文本、xls 表格、ppt 分页） |
 | 页序 / 工作表序 | ✅ .ppt 走 persist 目录，.xls 走 BOUNDSHEET |
-| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注（含逐字符字体）、图片、图表、打印设置、标签颜色、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换、隐藏幻灯片、自动形状、形状出场动画（含强调/退出/动作路径）与文档属性，PowerPoint 已验证） |
+| 写文件 | ✅ `office_cfb::write`（容器，目录树按规范排序）、`office_doc::write_document` / `write_document_with` / `write_document_with_footnotes`（.doc：粗/斜/下划线/字号/颜色/对齐/缩进 + 格式页 + 多页 + 表格/图片/页眉页脚（含首页与偶数页）/脚注（含自定义标记）/尾注/页面设置（含分栏、不等宽分栏、分节符类型、页边框）/多节/超链接/列表/批注/书签/样式/行距/字符间距/制表位/底纹/边框/表格边框与单元格底纹/纵向合并/横向合并/行高/文档属性，Word 已验证）、`office_xls::write_minimal` / `write_with_layout` / `write_workbook`（.xls：单元格、数字格式、公式、合并单元格、列宽行高、冻结窗格、隐藏行列、工作表保护、多工作表、字体/边框/填充/对齐、超链接、数据验证、条件格式、分组、工作表视图、批注（含逐字符字体）、图片、图表、打印设置、标签颜色、文档属性，Excel 已验证）、`office_ppt::write_presentation`（.ppt：**自包含**，模板编译进 crate，支持文字、图片、演讲者备注、幻灯片切换、隐藏幻灯片、自动形状、形状出场动画（含强调/退出/动作路径）、幻灯片尺寸（`write_presentation_sized`，4:3 / 16:9，ppt.md §9.6.6）与文档属性，PowerPoint 已验证） |
 | 加密 | ✅ 旧式 RC4 v1.1 / RC4 CryptoAPI 128 位（三种格式）、XOR 混淆（.xls 逐记录解密；.doc 的 `fObfuscated` 走 `lKey` 校验 + 整体去混淆） |
 
 ## 测试策略

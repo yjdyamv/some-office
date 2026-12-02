@@ -5,7 +5,7 @@
 //! page, then the `PersistDirectoryAtom` and `UserEditAtom` that say where each
 //! persist object lives. The `Current User` stream points at the last edit.
 
-pub use crate::{Animation, EffectKind, Transition, TransitionKind};
+pub use crate::{Animation, EffectKind, SlideSize, Transition, TransitionKind};
 
 /// One picture for a slide: the image bytes plus the size it is drawn at, in
 /// points (1/72 inch).
@@ -329,6 +329,34 @@ pub fn write_presentation_with(
     summary: Option<&office_oleps::Summary>,
     doc_summary: Option<&office_oleps::DocSummary>,
 ) -> Result<Vec<u8>, crate::Error> {
+    build_presentation(slides, summary, doc_summary, None)
+}
+
+/// [`write_presentation`] with a slide size other than the template's
+/// (`docs/ppt.md` §9.6.6). Only the `DocumentAtom` changes: the slide
+/// dimensions, and the `slideSizeType` the size implies.
+///
+/// ```
+/// # use office_ppt::write::{write_presentation_sized, SlideSpec, SlideSize};
+/// let wide = write_presentation_sized(
+///     &[SlideSpec::new("Wide")],
+///     SlideSize::sixteen_by_nine(),
+/// )?;
+/// # Ok::<(), office_ppt::Error>(())
+/// ```
+pub fn write_presentation_sized(
+    slides: &[SlideSpec],
+    size: crate::SlideSize,
+) -> Result<Vec<u8>, crate::Error> {
+    build_presentation(slides, None, None, Some(size))
+}
+
+fn build_presentation(
+    slides: &[SlideSpec],
+    summary: Option<&office_oleps::Summary>,
+    doc_summary: Option<&office_oleps::DocSummary>,
+    size: Option<crate::SlideSize>,
+) -> Result<Vec<u8>, crate::Error> {
     if slides.is_empty() {
         return Err(crate::Error::NoDocument);
     }
@@ -378,6 +406,16 @@ pub fn write_presentation_with(
     // `DocumentAtom.notesMasterPersistIdRef` has to name the notes master.
     if document_atom.len() >= 28 {
         document_atom[24..28].copy_from_slice(&u32b(NOTES_MASTER_OBJECT));
+    }
+
+    // The slide size lives in the same atom: the dimensions and the
+    // `slideSizeType` they imply (docs/ppt.md §9.6.6).
+    if let Some(size) = size {
+        if document_atom.len() >= 36 {
+            document_atom[0..4].copy_from_slice(&u32b(size.width));
+            document_atom[4..8].copy_from_slice(&u32b(size.height));
+            document_atom[34..36].copy_from_slice(&size.size_type().to_le_bytes());
+        }
     }
 
     let mut per_object = vec![0u32, 7, 7, 8];
@@ -2774,6 +2812,49 @@ mod tests {
         assert_eq!(pres.slides[0].texts[1].text.trim_end(), "first body line\rsecond line");
         assert_eq!(pres.slides[1].texts[0].text.trim_end(), "Second slide");
         assert!(pres.ordered_by_persist_directory);
+    }
+
+    /// The slide size lands in the `DocumentAtom`: the dimensions and the
+    /// `slideSizeType` they imply — on-screen for 4:3, custom for 16:9, which
+    /// is what PowerPoint itself writes for its newer preset (§9.6.6).
+    #[test]
+    fn a_deck_can_state_its_slide_size() {
+        let atom_of = |bytes: &[u8]| -> Vec<u8> {
+            let cfb = office_cfb::Cfb::parse(bytes.to_vec()).unwrap();
+            let doc = cfb.stream("PowerPoint Document").unwrap();
+            let top = crate::records(&doc, 0, doc.len());
+            let document = top.iter().find(|r| r.kind == crate::RT_DOCUMENT).unwrap();
+            crate::records(&doc, document.offset + 8, document.offset + 8 + document.len)
+                .into_iter()
+                .find(|r| r.kind == crate::RT_DOCUMENT_ATOM)
+                .unwrap()
+                .payload(&doc)
+                .to_vec()
+        };
+
+        let wide = write_presentation_sized(
+            &[SlideSpec::new("Wide").with_body(&["a widescreen slide"])],
+            SlideSize::sixteen_by_nine(),
+        )
+        .unwrap();
+        let deck = crate::parse(&wide).unwrap();
+        assert_eq!(deck.slide_size, Some(SlideSize::sixteen_by_nine()));
+        let atom = atom_of(&wide);
+        assert_eq!(&atom[0..4], &5760u32.to_le_bytes());
+        assert_eq!(&atom[4..8], &3240u32.to_le_bytes());
+        assert_eq!(&atom[34..36], &SLIDE_SIZE_CUSTOM.to_le_bytes());
+
+        let classic = write_presentation_sized(
+            &[SlideSpec::new("Classic")],
+            SlideSize::four_by_three(),
+        )
+        .unwrap();
+        assert_eq!(crate::parse(&classic).unwrap().slide_size, Some(SlideSize::four_by_three()));
+        assert_eq!(&atom_of(&classic)[34..36], &SLIDE_SIZE_ON_SCREEN.to_le_bytes());
+
+        // The default path keeps the template's own atom untouched.
+        let plain = write_presentation(&[SlideSpec::new("Plain")]).unwrap();
+        assert_eq!(crate::parse(&plain).unwrap().slide_size, Some(SlideSize::new(7680, 4320)));
     }
 
     #[test]

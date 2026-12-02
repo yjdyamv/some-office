@@ -1227,6 +1227,19 @@ fn main() {
         println!("samples/written-shadows.ppt ({} bytes)", bytes.len());
     }
 
+    // A 16:9 deck: the size lives in the `DocumentAtom` (docs/ppt.md §9.6.6),
+    // dimensions plus the slide-size type they imply.
+    {
+        use office_ppt::write::{write_presentation_sized, SlideSize};
+        let slides = vec![
+            SlideSpec::new("WRITER-PPT-WIDE").with_body(&["a widescreen slide"]),
+            SlideSpec::new("WRITER-PPT-WIDE-2").with_body(&["still sixteen by nine"]),
+        ];
+        let bytes = write_presentation_sized(&slides, SlideSize::sixteen_by_nine()).unwrap();
+        std::fs::write("samples/written-wide.ppt", &bytes).unwrap();
+        println!("samples/written-wide.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![

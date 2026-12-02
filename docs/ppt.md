@@ -1195,6 +1195,61 @@ document_atom(
 * `notes_master_reference_is_a_persist_id` —— `atom-notes.ppt` 的偏移 24 == 2，且该持久对象
   的 kind 是 `0x03F0`（`NotesContainer`）。
 
+#### 9.6.6 幻灯片尺寸：写入器可以选（`SlideSize`）
+
+`DocumentAtom` 的前 8 字节是幻灯片尺寸（母版单位，576/英寸），偏移 34 是 `slideSizeType`。
+写入器原来只能沿用内嵌模板的 7680×4320（type 6），现在：
+
+```rust
+use office_ppt::write::{write_presentation_sized, SlideSize};
+
+let wide = write_presentation_sized(&slides, SlideSize::sixteen_by_nine())?;
+```
+
+实测（`tools/tmp_sizes.ps1` 把 `PageSetup.SlideSize` 依次设成 1/2/3/5/6/7/15 另存为
+`tools/sz*.ppt`；dump 脚本读 `PowerPoint Document` 偏移 16 处的 40 字节）：
+
+| COM `SlideSize` | PowerPoint 报告 | `DocumentAtom` 尺寸 | `slideSizeType` |
+|---|---|---|---|
+| 1（4:3） | 720×540 | 5760×4320 | 0 |
+| 2 | 720×540 | 5760×4320 | 1 |
+| 3 | 780×540 | 6240×4320 | 2 |
+| 5 | 720×540 | 5760×4320 | 4 |
+| 6（banner） | 576×72 | 4608×576 | 5 |
+| 7（custom） | 960×540 | 7680×4320 | 6 |
+| 15（16:9） | 720×405 | **5760×3240** | **6** |
+
+两个要点：
+
+1. **枚举只是标签，尺寸才是事实**：`slideSizeType = PpSlideSizeType - 1`（§9.6.3），而
+   2013 年才有的 16:9（COM 15）在格式里**没有自己的枚举值**——PowerPoint 自己写的是
+   type 6（custom）加 5760×3240。COM 读回来的 `SlideSize` 是按尺寸反推的（720×405 → 15、
+   960×540 → 7），所以「type 对不上枚举」不影响打开。
+2. **只改 `DocumentAtom` 就够**：把 `samples/written-outlines.ppt` 的 `[0..8]` 补成
+   5760×3240、再用 `examples/packppt.rs` 重打包 CFB（对照 `packxls` 的那只小工具），
+   PowerPoint 打开即报 720×405 —— 流里没有第二处提到页面尺寸。
+
+所以写入器的改动就是两处字节：`[0..8]` 尺寸、`[34..36]` 类型。`SlideSize::size_type()`
+给 4:3 写 on-screen（`0`），其余一律 custom（`6`）——包括 16:9，与 PowerPoint 自己的
+字节一致；备注页尺寸保持 4320×5760 不动。
+
+读侧 `Presentation::slide_size`（`Option`，没有 `DocumentAtom` 时是 `None`），
+`officedump info` 多打一行：
+
+```text
+slide size  720x405 pt (5760x3240)
+```
+
+真 PowerPoint 2016 读回 `samples/written-wide.ppt`（`tools/check_size.ps1`）：
+
+```text
+samples/written-wide.ppt: slides=2 width=720 height=405 size=15
+```
+
+单测 `write::tests::a_deck_can_state_its_slide_size`（两种预设的尺寸与类型字节；不传
+尺寸时模板的 atom 原样保留）与 `tests::reads_the_slide_size_powerpoint_states`（8 份
+微软写出的 donor，`samples/ms/size15.ppt` 就是上表 COM 15 的那份）。
+
 ### 9.13 从零组装整份 `.ppt`：**PowerPoint 接受了**
 
 `crates/officedump/examples/scratch3.rs` 用 `write::document()` + 生成的 `PersistDirectoryAtom`

@@ -247,6 +247,16 @@ fn info(
             let pics = cfb.stream("Pictures").map(|p| office_ppt::pictures(&p).len()).unwrap_or(0);
             println!("slides      {}", deck.slides.len());
             println!("pictures    {pics}");
+            if let Some(size) = deck.slide_size {
+                // Master units run 576 to the inch, so 8 to the point.
+                println!(
+                    "slide size  {}x{} pt ({}x{})",
+                    size.width / 8,
+                    size.height / 8,
+                    size.width,
+                    size.height
+                );
+            }
             let noted = deck.slides.iter().filter(|s| !s.notes.is_empty()).count();
             println!("notes       {noted} of {} slides", deck.slides.len());
             if !deck.master_styles.is_empty() {
