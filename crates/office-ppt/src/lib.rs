@@ -2695,6 +2695,7 @@ pub fn open_with_password<P: AsRef<std::path::Path>>(
 // --- pictures -------------------------------------------------------------
 
 /// Image formats that can appear inside a BLIP record.
+pub mod plain;
 pub mod write;
 
 pub use office_blip::PictureKind;

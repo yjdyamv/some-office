@@ -229,23 +229,15 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 | office-xls | 32 份 `chart-*.bin`（八种图 × 无图例/图例/标签/图例+标签）：子流改为按记录布局从零拼（`CHART_*` 常量，`chart_substream()`），不再有 donor 快照 | 八种图 × 无图例/图例/标签/图例+标签 共 32 份在真 Excel 2016 里读回：类型、图例、标签、`0.0%` 格式、标题、系列名、点数全部正确，且都能正常打开（xls.md §33.6、§33.10、§33.12）；同一张矩阵另有内存往返单测 |
 | office-ppt | 五个自动形状 + `picture-shape.bin` + 三个备注占位符（`shape_container()`：spt/属性表/锚点/F011/F00D 全计算，donor 中文名 → `"shape"`） | PowerPoint：AutoShapeType/锚点/文本/备注页全部一致 |
 | office-ppt | `emphasis-set.bin`/`exit.bin`/`path-move.bin`（0x1388 时间树的行为层，逐记录拼装） | 与 donor 逐字节比对，仅 spid 补丁位不同；产出文件与模板版完全一致（ppt.md §9.30） |
+| office-ppt | `templates/minimal.bin`（55401 B 的 `PowerPoint Document` 流：Document 骨架、主母版、一个版式、备注母版）改为 `crates/office-ppt/src/plain.rs` 里按记录树拼出的 `plain_stream()`，只有 `PPDrawing` 那几段绘图数据按字节钉住 | 与旧模板逐字节相同（55401 B），`samples/*.ppt` 一个字节没变，76 个单测照旧通过，真 PowerPoint 2016 打开 `samples/written.ppt` 正常（ppt.md §9.24） |
 | office-xls | `globals.bin`（测试专用字节比对基准）移到 `samples/ms/globals-donor.bin`，测试运行时读取 | 测试照常通过 |
-
-还在内嵌、需要下一轮处理的（按工作量排序）：
-
-1. **`.ppt` `minimal.bin`**（55 KB，Document 骨架：Environment、主母版、版式、
-   备注母版）。这是最难的一块：ppt.md §9.4.1 记录过五层从零实验全被 PowerPoint
-   拒收，§9.4.2/§9.13 破解了 FDGG 簇分配后「Document + 携带的 master/layout」
-   通过了，但**从零生成 master/layout 的形状树**仍是未解项（§9.15–9.21 找齐了
-   text_shape 的 FOPT 填充等线索）。需要专门一轮做 master/layout 的从零生成
-   并在真 PowerPoint 里逐级验收。
 
 ### 其他限制
 
 | 限制 | 说明 |
 |---|---|
-| `.ppt` 写入器内嵌了一份 55 KB 模板 | 只借 `Document` 骨架、主母版、一个版式和一个备注母版（`crates/office-ppt/templates/minimal.bin`，微软空白稿的 `PowerPoint Document` 流，由 `examples/trimtemplate.rs` 裁到四个对象）；形状树自己生成，见 ppt.md §9.24/§9.25 |
-| 写入器的 globals 内嵌了一份真 Excel 的模板 | `crates/office-xls/templates/globals.bin`（14698 字节）；我们手写的 globals 被 Excel 拒绝，且逐条替换测试证明每条记录单独都合规 —— 缺的是一条说不清的记录，所以照 `.ppt` 的办法内嵌模板。见 xls.md §15.2 |
+| `.ppt` 写入器的骨架是一份实测流 | `crates/office-ppt/src/plain.rs` 的 `plain_stream()` 逐字节复现了当年内嵌的 55401 B 空白稿流（微软 PowerPoint 写出的 `PowerPoint Document`，`tools/extract_ppt_template.py` 导出、`examples/trimtemplate.rs` 当年裁到四个对象）；记录树是代码，`PPDrawing` 是钉住的字节。见 ppt.md §9.24/§9.25 |
+| 写入器的 globals 是一份实测记录表 | `crates/office-xls/src/globals.rs` 里按记录列出真 Excel 写出的 globals（不是模板文件），动态部分（`FONT`/`FORMAT`/`XF`/`SST`/`BOUNDSHEET`）由写入器算，见 xls.md §15.2 |
 | 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证；嵌套表格只能读，写出去 Word 会把内层拍平，doc.md §14.32）；`.xls` 图表数据来自单元格区域或 `ChartSpec::inline` 直接给的数值数组（§33.14），多条系列各用各的数（`ChartSpec::inline_series`，§33.14「多条系列」），但**一条系列只能用一种**（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29）与强调/退出/动作路径（`with_title_effect` / `with_body_effect`，`EffectKind::{Emphasis, Exit, MotionPath}`，写在 `ProgTags` 0x1388 的时间节点树里，ppt.md §9.30）（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头，填充色、轮廓色/粗细/虚线、无线条与无填充都可控，形状里还能写字、能旋转翻转、能带阴影：`SlideSpec::with_auto_shape`，ppt.md §9.28–§9.28.5））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
 | XOR 只测了合成流 | ~~已关闭~~：`samples/ms/xor.xls` 是微软 Excel 95 带修改密码保存的真文件（4 字节 `FILEPASS`），往返测试仍保留作无文件回归 |
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |

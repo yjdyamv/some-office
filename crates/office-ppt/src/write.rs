@@ -277,9 +277,6 @@ fn u32b(v: u32) -> [u8; 4] {
     v.to_le_bytes()
 }
 
-/// Trimmed `PowerPoint Document` stream used by [`write_presentation`].
-const TEMPLATE_STREAM: &[u8] = include_bytes!("../templates/minimal.bin");
-
 /// Pack a finished `PowerPoint Document` stream into a compound file.
 fn pack(stream: &[u8], edit_at: u32, pictures: &[u8]) -> Vec<u8> {
     pack_with(stream, edit_at, pictures, None, None)
@@ -348,14 +345,15 @@ pub fn write_from_slide_template(
 
 /// Build a `.ppt` from a list of slides.
 ///
-/// Only the `Document` skeleton (environment, style, theme) and the two
-/// master-side objects come from the template baked into this crate (a trimmed
-/// deck written by Microsoft PowerPoint, trimmed by `examples/trimtemplate.rs`);
-/// every slide is a fresh [`slide_record`] holding [`text_shape`] and
-/// [`picture_shape`] records — no shape tree is cloned (docs/ppt.md §9.24).
+/// The deck starts from [`crate::plain::plain_stream`], the blank
+/// `PowerPoint Document` stream spelled out record by record; only its
+/// `Document` skeleton (environment, style, theme) and the two master-side
+/// objects are reused, while every slide is a fresh [`slide_record`] holding
+/// [`text_shape`] and [`picture_shape`] records — no shape tree is cloned
+/// (docs/ppt.md §9.24).
 ///
-/// The generated slide points its `masterIdRef` at the template's first layout,
-/// which the deck carries as persist object 3.
+/// The generated slide points its `masterIdRef` at the layout the plain stream
+/// carries as persist object 3.
 pub fn write_presentation(slides: &[SlideSpec]) -> Result<Vec<u8>, crate::Error> {
     write_presentation_with(slides, None, None)
 }
@@ -397,7 +395,7 @@ fn build_presentation(
     if slides.is_empty() {
         return Err(crate::Error::NoDocument);
     }
-    let stream = TEMPLATE_STREAM;
+    let stream = crate::plain::plain_stream();
     let top = crate::records(stream, 0, stream.len());
     let dir = persist_entries(stream, &top).ok_or(crate::Error::NoDocument)?;
     let blob = |id: u32| -> Option<Vec<u8>> {
