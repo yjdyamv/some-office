@@ -172,6 +172,8 @@ pub const REC_OBJ: u16 = 0x005D;
 pub const REC_TXO: u16 = 0x01B6;
 /// Hyperlink (`HLINK`).
 pub const REC_HLINK: u16 = 0x01B8;
+/// The tooltip that goes with the `HLINK` in front of it.
+pub const REC_HLINK_TOOLTIP: u16 = 0x0800;
 /// Data validation criteria (`Dv`).
 pub const REC_DV: u16 = 0x01BE;
 /// The header of the `Dv` list (`DVal`).
@@ -980,7 +982,13 @@ pub struct Hyperlink {
     pub first: (u16, u16),
     pub last: (u16, u16),
     /// Where the link points: a URL, a `mailto:` address or a `file:` path.
+    /// Empty for a link that only jumps inside the workbook.
     pub url: String,
+    /// Where the link jumps inside the workbook, e.g. `Sheet2!A1` or `A1`.
+    /// Empty for a link that only names an address.
+    pub sub_address: String,
+    /// The tooltip Excel shows when the pointer rests on the cell.
+    pub tip: String,
     /// The friendly name Excel shows instead of the address (may be empty).
     pub text: String,
 }
@@ -2276,6 +2284,7 @@ fn parse_sheet_extras(
     let mut texts: Vec<(u16, String, Vec<(u16, Font)>)> = Vec::new();
     let mut last_obj: Option<u16> = None;
     let mut links = Vec::new();
+    let mut tips: Vec<((u16, u16), String)> = Vec::new();
     let mut validations = Vec::new();
     let mut print: Option<PrintSetup> = None;
     let mut protected = false;
@@ -2380,6 +2389,11 @@ fn parse_sheet_extras(
                     links.push(link);
                 }
             }
+            REC_HLINK_TOOLTIP => {
+                if let Some(tip) = parse_tooltip(r.data) {
+                    tips.push(tip);
+                }
+            }
             REC_SETUP => {
                 // paperSize (2), scale (2), pageStart (2), fitWidth (2),
                 // fitHeight (2), grbit (2), hRes (2), vRes (2), header and
@@ -2434,6 +2448,13 @@ fn parse_sheet_extras(
             }
         })
         .collect();
+    // A tooltip belongs to the link on the same range; Excel writes the two
+    // back to back but the ranges are what pair them.
+    for link in links.iter_mut() {
+        if let Some((_, tip)) = tips.iter().find(|(first, _)| *first == link.first) {
+            link.tip = tip.clone();
+        }
+    }
     Extras {
         print,
         comments,
@@ -2841,27 +2862,66 @@ fn decode_unicode_body(body: &[u8], cch: usize) -> Option<String> {
     }
 }
 
-/// `HLINK`: `ref8`, the hyperlink CLSID, two unknown `u32`s, the friendly name,
-/// the URL moniker CLSID and finally the address (`docs/xls.md` §21.3).
+/// `HLINK`: `ref8`, the hyperlink CLSID, `linkOpts`, the friendly name, the
+/// address and finally the `SubAddress` — each present only when its flag says
+/// so (`docs/xls.md` §20.3).
 fn parse_hlink(data: &[u8]) -> Option<Hyperlink> {
-    if data.len() < 8 + 16 {
+    if data.len() < 8 + 16 + 8 {
         return None;
     }
     let u16_at = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
     let u32_at = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
     let first = (u16_at(0), u16_at(4));
     let last = (u16_at(2), u16_at(6));
-    let mut at = 8 + 16 + 4 + 4;
-    let cch_text = u32_at(at) as usize;
-    at += 4;
-    let text = read_utf16z(data.get(at..)?, cch_text)?;
-    at += cch_text * 2;
-    // The URL moniker CLSID, a byte size that also counts the 24-byte moniker
-    // tail, and finally the address itself (NUL-terminated).
-    at += 16 + 4;
-    let url = read_utf16z(data.get(at..)?, data.len() / 2)?;
-    Some(Hyperlink { first, last, url, text })
+    // A constant `2` sits in front of the flags; then `linkOpts`, measured on
+    // `tools/links3.xls`: 0x01 an address, 0x02 "absolute", 0x04 a display
+    // name, 0x08 a sub-address and 0x10 a display name again — Excel always
+    // sets 0x10 together with 0x04.
+    let opts = u32_at(8 + 16 + 4);
+    let mut at = 8 + 16 + 8;
+    if at > data.len() {
+        return None;
+    }
+    let mut text = String::new();
+    if opts & 0x04 != 0 {
+        let cch = u32_at(at) as usize;
+        at += 4;
+        text = read_utf16z(data.get(at..)?, cch)?;
+        // `cch` counts the terminating NUL, so the text is `cch - 1` characters.
+        at += cch * 2;
+    }
+    let mut url = String::new();
+    if opts & 0x02 != 0 {
+        // A URL moniker: its CLSID, a byte size that also counts the NUL and
+        // the 24-byte tail, the address, then the tail.
+        at += 16;
+        let size = u32_at(at) as usize;
+        at += 4;
+        url = read_utf16z(data.get(at..)?, size / 2)?;
+        at += size;
+    }
+    let mut sub_address = String::new();
+    if opts & 0x08 != 0 && at + 4 <= data.len() {
+        let cch = u32_at(at) as usize;
+        at += 4;
+        sub_address = read_utf16z(data.get(at..)?, cch)?;
+    }
+    Some(Hyperlink { first, last, url, sub_address, tip: String::new(), text })
 }
+
+/// `HLinkToolTip`: the tooltip of the `HLINK` in front of it. Excel writes the
+/// record id twice, then the same `ref8`, then the tip as UTF-16
+/// (`docs/xls.md` §20.4).
+fn parse_tooltip(data: &[u8]) -> Option<((u16, u16), String)> {
+    if data.len() < 10 {
+        return None;
+    }
+    let u16_at = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+    let first = (u16_at(2), u16_at(6));
+    let tip = read_utf16z(data.get(10..)?, (data.len() - 10) / 2 + 1)?;
+    Some((first, tip))
+}
+
 
 /// `cch` UTF-16 code units including the terminating NUL.
 fn read_utf16z(data: &[u8], cch: usize) -> Option<String> {

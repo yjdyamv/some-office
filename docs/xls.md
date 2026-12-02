@@ -1168,45 +1168,102 @@ for cell_comment in &sheet.comments {
 
 ### 21.2 超链接：`HLINK` 的字节布局
 
+一条链接可以是三种东西的任意组合：地址（URL / `mailto:`）、工作表内部的跳转
+（`SubAddress`，比如 `Sheet2!A1`）、悬停提示（`ScreenTip`）。三者各有自己的开关位，
+所以这一节的字段是**按 `linkOpts` 的位依次出现**的，不是固定布局：
+
 ```
-ref8         rwFirst(2) rwLast(2) colFirst(2) colLast(2)   // 0 基
+ref8         rwFirst(2) rwLast(2) colFirst(2) colLast(2)   // 0 基，可跨格
 CLSID        CLSID_Hyperlink = 79EAC9D0-BAF9-11CE-8C82-00AA004BA90B
-u32          2
-u32          0x17
+u32          2                             // 恒为 2，没在别处出现过
+u32          linkOpts
+  if opts & 0x04:
 u32          cchText                       // 含结尾 NUL
 text         UTF-16LE + NUL
+  if opts & 0x01:
 CLSID        CLSID_StdURLMoniker = 79EAC9E0-BAF9-11CE-8C82-00AA004BA90B
 u32          byte size of the address + 26
 address      UTF-16LE + NUL
 tail         26 bytes, identical in every sample
+  if opts & 0x08:
+u32          cchSubAddress                 // 含结尾 NUL
+sub          UTF-16LE + NUL
 ```
 
-两个坑：
+`linkOpts` 的位（实测 `tools/links3.xls` 的七条链接，源码见
+`crates/office-xls/src/write.rs::write_hlink`）：
+
+| 位 | 含义 | Excel 实测值 |
+|----|------|--------------|
+| 0x01 | 有地址（URL / mailto） | 只有地址时 `0x03` |
+| 0x02 | 恒与 0x01 同置（「绝对地址」） | 同上 |
+| 0x04 | 有显示文字 | 地址 + 文字 `0x17` |
+| 0x08 | 有 `SubAddress` | 只跳转时 `0x0c`，地址 + 跳转 `0x1f` |
+| 0x10 | 恒与 0x04 同置 | 同上 |
+
+悬停提示不是 `HLINK` 里的字段，而是紧跟在它后面的**独立记录**
+`HLinkToolTip`(0x0800)，并且记录体里又写了一遍自己的 id：
+
+```
+u16          0x0800                        // 记录体开头重复一次 id
+ref8         rwFirst(2) rwLast(2) colFirst(2) colLast(2)
+u16          cch                           // 含结尾 NUL
+tip          UTF-16LE + NUL
+```
+
+它靠 `ref8` 和前面的 `HLINK` 配对，所以读侧要先收 `HLINK` 再按 `ref8` 回填
+（`crates/office-xls/src/lib.rs::parse_sheet_extras`）。位置必须**紧跟**在
+`HLINK` 之后，挪到别处 Excel 不认。
+
+四个坑：
 
 - `ref8` 是**0 基**行号/列号，和 BIFF 里几乎所有其它行列字段都相反；
 - URL 前面那个 u32 不是字符数，而是**字节长度**（地址 2 倍 + 26 字节尾巴）。
-  照字符数读会多要一倍，`read_utf16z` 直接返回 `None`，看起来像「记录不存在」。
+  照字符数读会多要一倍，`read_utf16z` 直接返回 `None`，看起来像「记录不存在」；
+- CLSID 后面那个恒为 2 的 u32 很容易漏掉：漏掉的话 `linkOpts` 会读成 2，于是
+  整条记录被当成「只有地址」……而实际上地址根本不在那儿，读出来的是乱码。
+  早期版本就把它写成 `2 | 0x17` 两个字段，读侧也照着读，自写自读一直「正确」；
+- `cchText` 含结尾 NUL，所以 `cch = 字符数 + 1`；`read_utf16z` 会 `take_while(!=0)`，
+  多给一个字符也不会多读。
 
 写侧：
 
 ```rust
+use office_xls::write::Link;
+
 let links = [
-    Link { row: 1, col: 1, url: "https://example.com/page", text: "example.com" },
-    Link { row: 3, col: 1, url: "mailto:someone@example.com", text: "mail us" },
+    // 地址 + 悬停提示
+    Link::new(1, 1, "https://example.com/page", "example.com")
+        .with_tip("go to example"),
+    // 只跳转，不出工作簿
+    Link::new(5, 1, "", "jump").to_sheet("A9").with_tip("jump there"),
+    // 跨三列两行的链接
+    Link::new(7, 1, "https://example.com/x", "span").spanning(3, 2),
 ];
 let bytes = write_workbook(&[SheetData::new("Links", &cells).with_links(&links)]);
 ```
 
-`text` 为空时用 `url` 兜底（Excel 显示的就是地址本身）。`HLINK` 写在单元格记录
-之后、`EOF` 之前，位置不重要，Excel 按 `ref8` 挂到单元格上。
+`Link::new(row, col, url, text)` 是单格外部链接，`to_sheet` 填内部跳转，
+`with_tip` 填提示，`spanning` 拉成矩形。`text` 为空时用 `url` 兜底（Excel 显示的
+就是地址本身）。`HLINK` 写在单元格记录之后、`EOF` 之前，位置不重要，Excel 按
+`ref8` 挂到单元格上。
+
+读侧拿到的是 `Hyperlink { first, last, url, sub_address, tip, text }`，`first`/`last`
+是 `(row, col)` 的 0 基对。
 
 真 Excel 复核 `tools/check_links.ps1 samples/written-links.xls`：
 
 ```
 app path: C:\Program Files\Microsoft Office\Root\Office16
-$B$2: text=example.com address=https://example.com/page type=0
-$B$4: text=mail us     address=mailto:someone@example.com type=0
+used: $A$1:$B$8
+$A$1: text=links below (no link)
+$B$2: text=example.com address=https://example.com/page sub= tip=go to example type=0 range=$B$2
+$B$4: text=mail us address=mailto:someone@example.com sub= tip= type=0 range=$B$4
+$B$6: text=jump address= sub=A9 tip=jump there type=0 range=$B$6
+$B$8: text=span address=https://example.com/x sub= tip= type=0 range=$B$8:$D$9
 ```
+
+`range=$B$8:$D$9` 那行是 `spanning(3, 2)` 的证据：Excel 把整块都算作这条链接。
 
 ### 21.3 脚本要「删」注册表键，不是「改」它
 

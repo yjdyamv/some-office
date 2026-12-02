@@ -21,7 +21,7 @@ try {
     if ($null -eq $text -or "$text" -eq "") { continue }
     if ($cell.Hyperlinks.Count -gt 0) {
       $link = $cell.Hyperlinks.Item(1)
-      "{0}: text={1} address={2} type={3}" -f $cell.Address(), $text, $link.Address, $link.Type
+      "{0}: text={1} address={2} sub={3} tip={4} type={5} range={6}" -f $cell.Address(), $text, $link.Address, $link.SubAddress, $link.ScreenTip, $link.Type, $link.Range.Address()
     } else {
       "{0}: text={1} (no link)" -f $cell.Address(), $text
     }

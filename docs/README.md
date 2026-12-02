@@ -39,7 +39,7 @@ tools/           cfb_list.py（Python 原型）、make_samples*.ps1（WPS 样本
 ## 快速开始
 
 ```console
-$ cargo test                        # 379 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
+$ cargo test                        # 381 个测试（单元 + 真实文件集成 + 随机往返 + 损坏输入）
 $ cargo run -q -p officedump -- info samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.doc
 $ cargo run -q -p officedump -- text samples/hello.xls
@@ -177,7 +177,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | 目录 | ✅ .doc：`table_of_contents(&[&str])` 生成跨段落的 `TOC` 域（`\o "1-3" \h`），Word 打开后 `Fields.Update()` 即按大纲级别填入条目与页码；`table_of_contents_with(&[TocEntry])` 直接写好缓存条目（每条 `HYPERLINK \l` + 嵌套 `PAGEREF`，右对齐点线制表位），真 Word 打开即显示（doc.md §14.30） |
 | 书签 | ✅ `.doc` 读：`Doc::bookmarks`（`Bookmark { name, start, end }`，`SttbfBkmk`/`PlcfBkf`/`PlcfBkl` 三个 FIB 对）；写：`Documents::bookmarks(&[BookmarkSpec])`，位置用「段落下标 + 段内字符下标」，不往正文加字符，真 Word 读回验证；文档内跳转用 `hyperlink_to(bookmark, text)`（doc.md §14.18、§14.18.1） |
 | 样式 | ✅ `.doc` 读：`Doc::styles`（`StyleDef { name, para, char }`，下标即 `istd`）；写：`Documents::styles(&[StyleSpec])`（段落样式 `StyleSpec::new`、字符样式 `StyleSpec::character`，run 用 `CharProps::style_id` 加入），调用方样式从 `istd` 15 起，前 15 槽写 Word 的内建样式，真 Word 读回样式名与属性（doc.md §14.19） |
-| .xls 批注与超链接 | ✅ 读：`Sheet::comments`（作者 + 正文 + 逐字符字体 `Comment::runs`，正文在 `OBJ`/`TXO` 里）与 `Sheet::hyperlinks`；写：`SheetData::with_comments(&[CommentSpec])`（`NOTE`/`OBJ`/`TXO` + Escher 批注框，§32.5 的 `CommentSpec::styled` 可逐字符换字体/字号/粗斜/颜色）与 `SheetData::with_links`（`HLINK`），真 Excel 读回验证（xls.md §21、§32） |
+| .xls 批注与超链接 | ✅ 读：`Sheet::comments`（作者 + 正文 + 逐字符字体 `Comment::runs`，正文在 `OBJ`/`TXO` 里）与 `Sheet::hyperlinks`；写：`SheetData::with_comments(&[CommentSpec])`（`NOTE`/`OBJ`/`TXO` + Escher 批注框，§32.5 的 `CommentSpec::styled` 可逐字符换字体/字号/粗斜/颜色）与 `SheetData::with_links`（`HLINK`，`Link::with_tip` 悬停提示 / `to_sheet` 内部跳转 / `spanning` 跨格），真 Excel 读回验证（xls.md §21、§32） |
 | .xls 数据验证 | ✅ 读：`Sheet::validations`（列表/整数区间/区域列表，含提示与错误文本）；写：`SheetData::with_validations`（`Dv` + `DVal`），真 Excel 读回验证（xls.md §22） |
 | .xls 自动筛选 | ✅ 读：`Sheet::filter`（从 globals 的 `_FilterDatabase` 名字取区域）；写：`SheetData::with_filter`（`AutoFilterInfo` + `Name`），真 Excel 读回验证（xls.md §23） |
 | .xls 工作表视图 | ✅ 写：`Layout::gridlines`/`headings`/`outline_symbols`/`zoom`（`WINDOW2` 的 grbit + 偏移 12，另写 `Scl`）；读：`Sheet::furniture` 的同名字段（xls.md §31） |

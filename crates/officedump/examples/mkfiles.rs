@@ -1762,10 +1762,17 @@ line two").author("amy"),
         Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("links below".into()), runs: None },
         Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("example.com".into()), runs: None },
         Cell { row: 3, col: 1, xf: 0, value: CellValue::Text("mail us".into()), runs: None },
+        Cell { row: 5, col: 1, xf: 0, value: CellValue::Text("jump".into()), runs: None },
+        Cell { row: 7, col: 1, xf: 0, value: CellValue::Text("span".into()), runs: None },
     ];
     let links = [
-        Link { row: 1, col: 1, url: "https://example.com/page", text: "example.com" },
-        Link { row: 3, col: 1, url: "mailto:someone@example.com", text: "mail us" },
+        Link::new(1, 1, "https://example.com/page", "example.com")
+            .with_tip("go to example"),
+        Link::new(3, 1, "mailto:someone@example.com", "mail us"),
+        Link::new(5, 1, "", "jump")
+            .to_sheet("A9")
+            .with_tip("jump there"),
+        Link::new(7, 1, "https://example.com/x", "span").spanning(3, 2),
     ];
     let xls = office_xls::write::write_workbook(&[office_xls::write::SheetData::new(
         "Links", &cells,

@@ -209,6 +209,8 @@ const DEFAULT_COLDX: u16 = 2342;
 
 /// `HLINK`: one hyperlink on a cell range (`docs/xls.md` §20.2).
 const REC_HLINK: u16 = 0x01B8;
+/// `HLinkToolTip`: the tooltip of the `HLINK` in front of it.
+const REC_HLINK_TOOLTIP: u16 = 0x0800;
 /// `CLSID_Hyperlink`, the first moniker in an `HLINK` payload.
 const CLSID_HYPERLINK: [u8; 16] = [
     0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B,
@@ -875,16 +877,51 @@ fn xf_tail(xf: &XfSpec, palette: &[(u8, u8, u8)]) -> [u8; 16] {
 }
 
 /// One worksheet of a workbook written by [`write_workbook`].
-/// One hyperlink: a URL attached to a single cell.
+/// One hyperlink: an address, a place inside the workbook, a tooltip, or any
+/// combination of the three, attached to a range of cells.
 #[derive(Clone, Copy, Debug)]
 pub struct Link<'a> {
-    /// 0-based row and column of the cell the link hangs on.
+    /// 0-based row and column of the first cell the link hangs on.
     pub row: u16,
     pub col: u16,
     /// The address, e.g. `https://example.com/` or `mailto:someone@example.com`.
     pub url: &'a str,
     /// The text shown in the cell. An empty string shows `url`.
     pub text: &'a str,
+    /// A place inside this workbook, e.g. `Sheet2!A1`. Empty for a plain link.
+    pub sub_address: &'a str,
+    /// The tooltip Excel shows when the pointer rests on the cell.
+    pub tip: &'a str,
+    /// How many columns the link spans, `1` for a single cell.
+    pub cols: u16,
+    /// How many rows the link spans, `1` for a single cell.
+    pub rows: u16,
+}
+
+impl<'a> Link<'a> {
+    /// A single-cell link to `url`, showing `text` in the cell.
+    pub fn new(row: u16, col: u16, url: &'a str, text: &'a str) -> Self {
+        Link { row, col, url, text, sub_address: "", tip: "", cols: 1, rows: 1 }
+    }
+
+    /// Jump inside the workbook instead of leaving it.
+    pub fn to_sheet(mut self, sub_address: &'a str) -> Self {
+        self.sub_address = sub_address;
+        self
+    }
+
+    /// Show `tip` when the pointer rests on the cell.
+    pub fn with_tip(mut self, tip: &'a str) -> Self {
+        self.tip = tip;
+        self
+    }
+
+    /// Stretch the link over `cols` columns and `rows` rows.
+    pub fn spanning(mut self, cols: u16, rows: u16) -> Self {
+        self.cols = cols;
+        self.rows = rows;
+        self
+    }
 }
 
 /// One bound of a validation rule.
@@ -2282,36 +2319,75 @@ fn write_header_footer(out: &mut Vec<u8>, kind: u16, text: &str) {
     rec(out, kind, &p);
 }
 
-/// `HLINK`: the reference range, the display string, and the URL moniker.
-/// Measured layout, `docs/xls.md` §20.2 — the second length field counts bytes
-/// (the address plus the 26-byte tail), not characters.
+/// `HLINK`: the reference range, the display string, the address and the
+/// sub-address, each behind its flag (`docs/xls.md` §20.3). Excel writes a
+/// `HLinkToolTip` right after the link when the link has a tip.
 fn write_hlink(out: &mut Vec<u8>, link: &Link<'_>) {
-    let text = if link.text.is_empty() { link.url } else { link.text };
+    let text = if link.text.is_empty() && !link.url.is_empty() { link.url } else { link.text };
     let mut p = Vec::new();
     // ref8: rwFirst, rwLast, colFirst, colLast — zero-based, unlike almost
     // every other BIFF row/column field.
-    for _ in 0..2 {
-        p.extend_from_slice(&link.row.to_le_bytes());
-    }
-    for _ in 0..2 {
-        p.extend_from_slice(&link.col.to_le_bytes());
-    }
+    let last_row = link.row + link.rows.saturating_sub(1);
+    let last_col = link.col + link.cols.saturating_sub(1);
+    p.extend_from_slice(&link.row.to_le_bytes());
+    p.extend_from_slice(&last_row.to_le_bytes());
+    p.extend_from_slice(&link.col.to_le_bytes());
+    p.extend_from_slice(&last_col.to_le_bytes());
     p.extend_from_slice(&CLSID_HYPERLINK);
+    // A constant `2` Excel always writes, then `linkOpts` (measured on
+    // `tools/links3.xls`): 0x01 an address, 0x02 "absolute", 0x04 and 0x10 a
+    // display name, 0x08 a sub-address.
     p.extend_from_slice(&2u32.to_le_bytes());
-    p.extend_from_slice(&0x17u32.to_le_bytes());
-    p.extend_from_slice(&((text.chars().count() as u32 + 1).to_le_bytes()));
-    for unit in text.encode_utf16() {
-        p.extend_from_slice(&unit.to_le_bytes());
+    let mut opts = 0u32;
+    if !link.url.is_empty() {
+        opts |= 0x01 | 0x02;
     }
-    p.extend_from_slice(&0u16.to_le_bytes());
-    p.extend_from_slice(&CLSID_URL_MONIKER);
-    let bytes = (link.url.encode_utf16().count() * 2 + HLINK_TAIL.len()) as u32;
-    p.extend_from_slice(&bytes.to_le_bytes());
-    for unit in link.url.encode_utf16() {
-        p.extend_from_slice(&unit.to_le_bytes());
+    if !text.is_empty() {
+        opts |= 0x04 | 0x10;
     }
-    p.extend_from_slice(&HLINK_TAIL);
+    if !link.sub_address.is_empty() {
+        opts |= 0x08;
+    }
+    p.extend_from_slice(&opts.to_le_bytes());
+    if !text.is_empty() {
+        p.extend_from_slice(&(text.encode_utf16().count() as u32 + 1).to_le_bytes());
+        for unit in text.encode_utf16() {
+            p.extend_from_slice(&unit.to_le_bytes());
+        }
+        p.extend_from_slice(&0u16.to_le_bytes());
+    }
+    if !link.url.is_empty() {
+        p.extend_from_slice(&CLSID_URL_MONIKER);
+        let bytes = (link.url.encode_utf16().count() * 2 + HLINK_TAIL.len()) as u32;
+        p.extend_from_slice(&bytes.to_le_bytes());
+        for unit in link.url.encode_utf16() {
+            p.extend_from_slice(&unit.to_le_bytes());
+        }
+        p.extend_from_slice(&HLINK_TAIL);
+    }
+    if !link.sub_address.is_empty() {
+        p.extend_from_slice(&(link.sub_address.encode_utf16().count() as u32 + 1).to_le_bytes());
+        for unit in link.sub_address.encode_utf16() {
+            p.extend_from_slice(&unit.to_le_bytes());
+        }
+        p.extend_from_slice(&0u16.to_le_bytes());
+    }
     rec(out, REC_HLINK, &p);
+    if !link.tip.is_empty() {
+        // `HLinkToolTip` repeats the record id, then the same `ref8`, then the
+        // tip as UTF-16 (the record length covers the id).
+        let mut t = Vec::new();
+        t.extend_from_slice(&REC_HLINK_TOOLTIP.to_le_bytes());
+        t.extend_from_slice(&link.row.to_le_bytes());
+        t.extend_from_slice(&last_row.to_le_bytes());
+        t.extend_from_slice(&link.col.to_le_bytes());
+        t.extend_from_slice(&last_col.to_le_bytes());
+        for unit in link.tip.encode_utf16() {
+            t.extend_from_slice(&unit.to_le_bytes());
+        }
+        t.extend_from_slice(&0u16.to_le_bytes());
+        rec(out, REC_HLINK_TOOLTIP, &t);
+    }
 }
 
 // --- comments --------------------------------------------------------------
@@ -4157,8 +4233,8 @@ mod style_tests {
     fn hyperlinks_round_trip() {
         let cells = [Cell { row: 1, col: 1, xf: 0, value: CellValue::Text("click me".into()), runs: None }];
         let links = [
-            Link { row: 1, col: 1, url: "https://example.com/page", text: "click me" },
-            Link { row: 4, col: 1, url: "mailto:someone@example.com", text: "" },
+            Link::new(1, 1, "https://example.com/page", "click me"),
+            Link::new(4, 1, "mailto:someone@example.com", ""),
         ];
         let bytes = write_workbook(&[SheetData::new("Links", &cells).with_links(&links)]);
         let wb = crate::parse(&bytes).expect("parse back");
@@ -4171,6 +4247,29 @@ mod style_tests {
         assert_eq!(found[1].first, (4, 1));
         assert_eq!(found[1].url, "mailto:someone@example.com");
         assert_eq!(found[1].text, "mailto:someone@example.com", "empty text falls back to the url");
+    }
+
+    #[test]
+    fn a_link_can_carry_a_tip_and_a_sub_address() {
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("jump".into()), runs: None }];
+        let links = [
+            Link::new(0, 0, "", "jump").to_sheet("A9").with_tip("jump there"),
+            Link::new(2, 0, "https://example.com/", "span").spanning(3, 2),
+        ];
+        let bytes = write_workbook(&[SheetData::new("Links", &cells).with_links(&links)]);
+        let wb = crate::parse(&bytes).expect("parse back");
+        let found = &wb.sheets[0].hyperlinks;
+        assert_eq!(found.len(), 2, "{found:?}");
+        // A sub-address link has no URL, only the place it jumps to.
+        assert_eq!(found[0].url, "");
+        assert_eq!(found[0].sub_address, "A9");
+        assert_eq!(found[0].tip, "jump there");
+        assert_eq!(found[0].text, "jump");
+        // A range link spans more than its anchor cell.
+        assert_eq!(found[1].first, (2, 0));
+        assert_eq!(found[1].last, (3, 2));
+        assert_eq!(found[1].url, "https://example.com/");
+        assert_eq!(found[1].tip, "");
     }
 
     #[test]

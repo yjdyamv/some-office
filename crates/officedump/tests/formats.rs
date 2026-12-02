@@ -942,6 +942,24 @@ fn xls_comment_styles_read_and_write() {
     );
 }
 
+#[test]
+fn xls_links_carry_tips_and_sub_addresses() {
+    let bytes = std::fs::read(sample("written-links.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    let links = &wb.sheets[0].hyperlinks;
+    assert_eq!(links.len(), 4, "{links:?}");
+    assert_eq!(links[0].url, "https://example.com/page");
+    assert_eq!(links[0].tip, "go to example");
+    assert_eq!(links[1].url, "mailto:someone@example.com");
+    assert_eq!(links[1].tip, "");
+    assert_eq!(links[2].url, "");
+    assert_eq!(links[2].sub_address, "A9");
+    assert_eq!(links[2].tip, "jump there");
+    // The last link stretches over three columns and two rows.
+    assert_eq!(links[3].first, (7, 1));
+    assert_eq!(links[3].last, (8, 3));
+}
+
 /// A defined name is a `NAME` record whose text is a `ShortXLUnicodeString`
 /// (a width flag and then the characters, no second count) — reading it one
 /// byte off lost the first character of every name.
