@@ -2220,10 +2220,17 @@ F000
 文字用单字节还是 UTF-16 由 `CONTINUE` 的首字节决定（`0x00` / `0x01`），
 非 ASCII 文本自动转成 UTF-16。
 
-字体 run 两条、每条 8 字节：`ich 00 00 | 16 00 | fd 7f | 00 00` 与
-`cch 00 00 | 17 00 | 00 00 | 00 00`。第二、四个字段在 Excel 自己的文件里
-**同一条批注的两条 run 都不一致**（有的 `0x7FFD`、有的 0），属于未初始化
-内容，读侧必须忽略，写侧照抄第一条带 `0x7FFD` 即可。
+字体 run 每条 8 字节：`ich (2) | ifnt (2) | 2 字节未初始化`。
+一条没有样式的批注 Excel 写两条 run：`(0, 0x7FFD)` 与 `(cch, 0x7FFD)`；
+`0x7FFD` 是「用批注框自己的字体」，两条 run 里那个「未初始化」字段
+读侧必须忽略，写侧写 0 即可。
+
+`ifnt` 从 **1** 开始数 `FONT` 记录（和单元格的 `ifnt` 从 0 开始不同），
+这一点用 Excel 自己写的文件对过：`tools/plainnote.xls` 里 `FONT` 共 23 条，
+run 指向 `0x7FFD`；`tools/boldnote.xls`（`Characters(1,5).Font.Size = 14`、
+`Characters(7,4).Font.Bold = $true`）的 run 表是
+`(0, 0x17) (5, 0x16) (6, 0x18) (10, 0x16) (15, 0x17)`，第 22 条 `FONT` 正好是
+`h=180 opts=0001 icv=81 [宋体]`——即 `ifnt = 记录序号`。
 
 ### 32.4 真 Excel 读回
 
@@ -2247,6 +2254,46 @@ assert_eq!(sheet.comments[0].text, "first remark");
 
 单测：`write::tests::{comments_round_trip, a_sheet_without_comments_has_no_note_records}`、
 `lib::tests::reads_comments_from_the_excel_sample`（读 `samples/ms/xlsnote.xls`）。
+
+### 32.5 写带样式的批注
+
+`CommentSpec::styled(&runs)` 收一串 `(ich, Font)`，`ich` 是批注文字里的字符
+下标（UTF-16 计数），每个 run 的字体按 `ifnt` 写成 1 起的 `FONT` 记录号：
+
+```rust
+let bold = Font { bold: true, size: 14.0, name: "Arial".into(), ..Font::default_face() };
+let red = Font { size: 12.0, colour: Some((0xFF, 0, 0)), colour_index: 10, ..bold.clone() };
+let runs = [(0u16, bold), (6, red), (17, Font::default_face())];
+let notes = [CommentSpec::new(0, 2, "plain BOLD red tail").author("me").styled(&runs)];
+let xls = write_workbook(&[SheetData::new("Notes", &cells).with_comments(&notes)]);
+```
+
+两个坑：
+
+1. **批注的字体也要进 `FONT` 表**。run 只是指名，写字时必须先把这些面子推进
+   工作簿的 `fonts`，否则 `ifnt` 指到的是别人的面（`write_workbook_with` 里
+   `label_ifmts` 那段之后就做了这件事）。
+2. **`ifnt` 是 1 起的记录号，不是 `BASE_FONTS + FONT_PAIR * i + 1` 那套
+   单元格偏移**。按单元格那套写，Excel 会把整条批注画成默认字体——这正是
+   第一版的症状（19 个字符全是 `size=10 bold=False`）。
+
+真 Excel 读回（`tools/check_note_style.ps1`，逐字符）：
+
+```text
+$ powershell -File tools/check_note_style.ps1
+comment @ A1 author=[bob] len=19
+  ch1 'p' bold=True italic=False size=14 colour=#000000 name=Arial
+  ...
+  ch7 'B' bold=True italic=False size=12 colour=#0000ff name=Arial
+  ...
+  ch18 'i' bold=True italic=False size=10 colour=#000000 name=Arial
+```
+
+（`#0000ff` 是 COM 的 BGR 打包值，实际是红色。）
+
+单测：`write::a_note_keeps_the_font_of_each_run`、
+集成 `crates/officedump/tests/formats.rs::xls_comment_styles_read_and_write`
+（读 `samples/written-note-style.xls`）。
 
 ## 33. 图表：模板 + 打补丁
 

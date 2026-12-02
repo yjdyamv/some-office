@@ -967,6 +967,10 @@ pub struct Comment {
     /// The name Excel shows in the comment box (`NOTE.stAuthor`).
     pub author: String,
     pub text: String,
+    /// The font each stretch of [`text`](Self::text) is drawn in, when the
+    /// note styles part of itself (`docs/xls.md` §32.5). Empty when the whole
+    /// note uses the box's default face.
+    pub runs: Vec<(u16, Font)>,
 }
 
 /// One hyperlink (`HLINK`, MS-XLS §2.1.7.2).
@@ -1857,7 +1861,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
             biff8,
         };
         let (cells, furniture) = parse_sheet_cells(&recs[start..], &sst, &sst_runs, &fonts, biff8, &ctx)?;
-        let extras = parse_sheet_extras(&recs, start, biff8, &ctx, &palette);
+        let extras = parse_sheet_extras(&recs, start, biff8, &ctx, &palette, &fonts);
         sheets.push(Sheet {
             name,
             kind,
@@ -1905,7 +1909,7 @@ fn parse_stream_inner(stream: &[u8], decrypted: bool) -> Result<Workbook> {
                         biff8,
                     };
                     let (cells, furniture) = parse_sheet_cells(&recs[k..], &sst, &sst_runs, &fonts, biff8, &ctx)?;
-                    let extras = parse_sheet_extras(&recs, k, biff8, &ctx, &palette);
+                    let extras = parse_sheet_extras(&recs, k, biff8, &ctx, &palette, &fonts);
                     sheets.push(Sheet {
                         name,
                         kind: SheetKind::from_dt(dt),
@@ -2264,11 +2268,12 @@ fn parse_sheet_extras(
     biff8: bool,
     ctx: &formula::Ctx<'_>,
     palette: &HashMap<u16, (u8, u8, u8)>,
+    fonts: &[Font],
 ) -> Extras {
     // `start` points at the sheet's `BOF`, so we are already one level deep.
     let mut depth = 1i32;
     let mut notes: Vec<(u16, u16, u16, String)> = Vec::new();
-    let mut texts: Vec<(u16, String)> = Vec::new();
+    let mut texts: Vec<(u16, String, Vec<(u16, Font)>)> = Vec::new();
     let mut last_obj: Option<u16> = None;
     let mut links = Vec::new();
     let mut validations = Vec::new();
@@ -2317,6 +2322,11 @@ fn parse_sheet_extras(
                     .get(10..12)
                     .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
                     .unwrap_or(0);
+                let cb_runs = r
+                    .data
+                    .get(12..14)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                    .unwrap_or(0);
                 let mut body = Vec::new();
                 let mut j = at + 1;
                 while j < recs.len() && recs[j].kind == REC_CONTINUE {
@@ -2324,7 +2334,8 @@ fn parse_sheet_extras(
                     j += 1;
                 }
                 if let (Some(id), Some(text)) = (last_obj, decode_txo_text(&body, cch, biff8)) {
-                    texts.push((id, text));
+                    let runs = decode_txo_runs(&body, cch, cb_runs, fonts, palette);
+                    texts.push((id, text, runs));
                 }
             }
             // `SHEETLAYOUT`: the tab colour is "the colour below the sheet
@@ -2412,15 +2423,15 @@ fn parse_sheet_extras(
 
     let comments = notes
         .into_iter()
-        .map(|(row, col, id, author)| Comment {
-            row,
-            col,
-            author,
-            text: texts
-                .iter()
-                .find(|(object, _)| *object == id)
-                .map(|(_, text)| text.clone())
-                .unwrap_or_default(),
+        .map(|(row, col, id, author)| {
+            let found = texts.iter().find(|(object, _, _)| *object == id);
+            Comment {
+                row,
+                col,
+                author,
+                text: found.map(|(_, text, _)| text.clone()).unwrap_or_default(),
+                runs: found.map(|(_, _, runs)| runs.clone()).unwrap_or_default(),
+            }
         })
         .collect();
     Extras {
@@ -2774,6 +2785,43 @@ fn decode_txo_text(body: &[u8], cch: usize, biff8: bool) -> Option<String> {
     } else {
         Some(decode_cp1252(chars.get(..cch)?))
     }
+}
+
+/// The `FontRun`s a comment's `TXO` carries, resolved against the `FONT` table.
+///
+/// The text block and the run block share the `CONTINUE`s of one `TXO`: the
+/// text takes `1 + cch` (or `1 + 2 cch`) bytes, and the run table starts right
+/// after it (`docs/xls.md` §32.5). Each run is `ich (2) | ifnt (2) | 2 junk`;
+/// `ifnt` counts `FONT` records from 1, unlike a cell's `ifnt` (`0x7FFD` means
+/// "the box's own face", which is what Excel writes for an unstyled note).
+fn decode_txo_runs(
+    body: &[u8],
+    cch: usize,
+    cb_runs: usize,
+    fonts: &[Font],
+    palette: &HashMap<u16, (u8, u8, u8)>,
+) -> Vec<(u16, Font)> {
+    let high = body.first().is_some_and(|b| b & 1 != 0);
+    let text_len = 1 + if high { cch * 2 } else { cch };
+    let table = match body.get(text_len..) {
+        Some(rest) if cb_runs > 0 => rest.get(..cb_runs).unwrap_or(rest),
+        _ => return Vec::new(),
+    };
+    let mut runs = Vec::new();
+    for run in table.chunks_exact(8) {
+        let ich = u16::from_le_bytes([run[0], run[1]]);
+        let ifnt = u16::from_le_bytes([run[2], run[3]]);
+        let Some(font) = ifnt.checked_sub(1).and_then(|n| fonts.get(n as usize)).cloned() else {
+            continue;
+        };
+        // Runs name a font that the palette may colour; resolve it here because
+        // `fonts` is the resolved table and the reader never re-walks it.
+        let font = Font { colour: font.colour.or_else(|| {
+            palette.get(&font.colour_index).copied()
+        }), ..font };
+        runs.push((ich, font));
+    }
+    runs
 }
 
 /// `cch` characters of an `XLUnicodeString` body, either UTF-16 or cp1252.

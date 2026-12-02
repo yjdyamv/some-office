@@ -922,6 +922,26 @@ fn xls_tab_colours_read_and_write() {
     assert_eq!(wb.sheets[2].tab_colour, Some((0x12, 0x34, 0x56)));
 }
 
+/// A note's own runs number `FONT` from 1 and carry
+/// `ich | ifnt | 2 uninitialised bytes`; the plain tail is `0x7FFD`.
+#[test]
+fn xls_comment_styles_read_and_write() {
+    let bytes = std::fs::read(sample("written-note-style.xls")).unwrap();
+    let wb = office_xls::parse(&bytes).unwrap();
+    let note = &wb.sheets[0].comments[0];
+    assert_eq!(note.author, "bob");
+    assert_eq!(note.text, "plain BOLD red tail");
+    let got: Vec<(u16, f64, bool, Option<(u8, u8, u8)>)> = note
+        .runs
+        .iter()
+        .map(|(ich, f)| (*ich, f.size, f.bold, f.colour))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(0, 14.0, true, None), (6, 12.0, true, Some((0xFF, 0, 0))), (17, 10.0, false, None)]
+    );
+}
+
 /// A defined name is a `NAME` record whose text is a `ShortXLUnicodeString`
 /// (a width flag and then the characters, no second count) — reading it one
 /// byte off lost the first character of every name.

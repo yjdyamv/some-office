@@ -1233,6 +1233,7 @@ fn main() {
     // A sheet with two cell comments, each with its own author (docs/xls.md §32).
     {
         use office_xls::write::{CommentSpec, SheetData};
+        use office_xls::Font;
         let cells = [
             Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("remark target".into()), runs: None },
             Cell { row: 1, col: 0, xf: 0, value: CellValue::Text("second target".into()), runs: None },
@@ -1247,6 +1248,25 @@ line two").author("amy"),
         let xls = office_xls::write::write_workbook(&[sheet]);
         std::fs::write("samples/written-notes.xls", &xls).unwrap();
         println!("samples/written-notes.xls ({} bytes)", xls.len());
+
+        // A note that styles part of itself (`docs/xls.md` §32.5). The first
+        // run starts at 0 so the whole first line is bold and large; the rest
+        // keeps the box's own face.
+        let bold = Font { name: "Arial".into(), size: 14.0, bold: true, ..Font::default() };
+        let red = Font { size: 12.0, colour_index: 10, colour: Some((0xFF, 0, 0)), ..bold.clone() };
+        let runs = [(0u16, bold.clone()), (6, red), (17, Font::default_face())];
+        let cells = [Cell {
+            row: 0,
+            col: 0,
+            xf: 0,
+            value: CellValue::Text("styled target".into()),
+            runs: None,
+        }];
+        let notes = [CommentSpec::new(0, 0, "plain BOLD red tail").author("bob").styled(&runs)];
+        let sheet = SheetData::new("Styled", &cells).with_comments(&notes);
+        let xls = office_xls::write::write_workbook(&[sheet]);
+        std::fs::write("samples/written-note-style.xls", &xls).unwrap();
+        println!("samples/written-note-style.xls ({} bytes)", xls.len());
     }
 
     // A charted sheet: the chart is a substream of its own, and what the sheet

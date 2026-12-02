@@ -1379,6 +1379,18 @@ pub fn write_workbook_with<'a>(
                 .collect()
         })
         .collect();
+    // A note's styled runs name a `FONT` the same way an `XF` does, so their
+    // faces have to be in the table before it is written (`docs/xls.md` §32.5).
+    for sheet in sheets {
+        for spec in sheet.comments {
+            for (_, font) in spec.runs {
+                if base_fonts().iter().any(|f| f == font) || fonts.iter().any(|f| f == font) {
+                    continue;
+                }
+                fonts.push(font.clone());
+            }
+        }
+    }
     let mut sst = Vec::new();
     if !texts.is_empty() {
         sst.extend_from_slice(&(total as u32).to_le_bytes()); // cstTotal
@@ -1468,7 +1480,7 @@ pub fn write_workbook_with<'a>(
     // --- one substream per sheet --------------------------------------------
     let mut substreams = Vec::new();
     for (i, sheet) in sheets.iter().enumerate() {
-        let sub = sheet_substream(sheet, &texts, &maps[i], &palette, &label_ifmts[i]);
+        let sub = sheet_substream(sheet, &texts, &maps[i], &palette, &label_ifmts[i], &fonts);
         // Chart substreams come after the sheet's own `EOF`; `BOUNDSHEET`
         // still points at the sheet, and Excel finds the chart by its `BOF`.
         substreams.push(sub);
@@ -1669,6 +1681,7 @@ fn sheet_substream<'a>(
     map: &[u16],
     palette: &[(u8, u8, u8)],
     label_ifmts: &[Option<u16>],
+    fonts: &[Font],
 ) -> Vec<u8> {
     // --- sheet substream ----------------------------------------------------
     let mut out = Vec::new();
@@ -1912,6 +1925,7 @@ fn sheet_substream<'a>(
                 sheet.pictures,
                 sheet.charts,
                 label_ifmts,
+                fonts,
             )
         {
             out.extend_from_slice(&tail);
@@ -2315,6 +2329,10 @@ pub struct CommentSpec<'a> {
     pub author: &'a str,
     /// The note itself; `\n` starts a new line.
     pub text: &'a str,
+    /// The face a stretch of the note is drawn in, starting at the character
+    /// given (`docs/xls.md` §32.5). Empty means the whole note uses the box's
+    /// own default face. Characters before the first run keep that default.
+    pub runs: &'a [(u16, Font)],
 }
 
 impl<'a> CommentSpec<'a> {
@@ -2325,12 +2343,20 @@ impl<'a> CommentSpec<'a> {
             col,
             author: "",
             text,
+            runs: &[],
         }
     }
 
     /// Name the author, which is what Excel shows above the note.
     pub fn author(mut self, author: &'a str) -> Self {
         self.author = author;
+        self
+    }
+
+    /// Style part of the note: a face starting at character `ich` (counted in
+    /// characters of `text`, `\n` included) and lasting until the next run.
+    pub fn styled(mut self, runs: &'a [(u16, Font)]) -> Self {
+        self.runs = runs;
         self
     }
 }
@@ -2383,9 +2409,32 @@ fn comment_obj(id: u16) -> Vec<u8> {
     out
 }
 
+/// Where a note's run finds its `FONT`. The numbering is the one an `XF` and an
+/// `SST` run use (`BASE_FONTS + FONT_PAIR * i + 1`), because all three index the
+/// same table; the four base faces are searched first so a note styled with the
+/// plain face costs no record. `write_workbook_with` has already added every
+/// note font to `fonts` before the `FONT` records are written, so this only
+/// ever looks up (`docs/xls.md` §32.5`).
+/// The `FONT` record number a note's run should name: comment runs count from
+/// 1, so the first record is `1` (`docs/xls.md` §32.5).
+fn comment_font(fonts: &[Font], font: &Font) -> u16 {
+    const BOX_FACE: u16 = 0x7FFD;
+    if let Some(at) = base_fonts().iter().position(|f| f == font) {
+        return at as u16 + 1;
+    }
+    match fonts.iter().position(|f| f == font) {
+        Some(at) => BASE_FONTS + FONT_PAIR * at as u16 + 1,
+        None => BOX_FACE,
+    }
+}
+
 /// A comment's `TXO` plus the two `CONTINUE` records holding its text and the
 /// font runs that cover it.
-fn comment_text(text: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+fn comment_text(
+    text: &str,
+    runs: &[(u16, Font)],
+    fonts: &[Font],
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let wide = !text.is_ascii();
     let chars = if wide {
         text.encode_utf16().count()
@@ -2401,21 +2450,44 @@ fn comment_text(text: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     } else {
         first.extend_from_slice(text.as_bytes());
     }
-    let mut runs = Vec::new();
-    for (ich, ifnt, font) in [(0u16, 0x16u16, 0x7FFDu16), (chars as u16, 0x17u16, 0u16)] {
-        runs.extend_from_slice(&ich.to_le_bytes());
-        runs.extend_from_slice(&ifnt.to_le_bytes());
-        runs.extend_from_slice(&font.to_le_bytes());
-        runs.extend_from_slice(&0u16.to_le_bytes());
+    // Excel always writes the pair "a run at 0, then a run at the end of the
+    // text that goes back to the box's own face" (`0x17` / `0x7FFD` are the
+    // values it uses for those two). Our own runs go in between, and each is
+    // followed by that closing run when it is the last one.
+    let mut table = Vec::new();
+    // One run is `ich | ifnt | 2 uninitialised bytes` — the `ifnt` field comes
+    // straight after the character index, which is the part Excel reads.
+    let push = |ich: u16, ifnt: u16, extra: u16, table: &mut Vec<u8>| {
+        table.extend_from_slice(&ich.to_le_bytes());
+        table.extend_from_slice(&ifnt.to_le_bytes());
+        table.extend_from_slice(&extra.to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+    };
+    let mut sorted: Vec<(u16, Font)> = runs
+        .iter()
+        .map(|(ich, font)| ((*ich).min(chars as u16), font.clone()))
+        .collect();
+    sorted.sort_by_key(|(ich, _)| *ich);
+    if sorted.is_empty() {
+        // The plain note Excel writes for an unstyled comment: a run at 0
+        // naming no face (`0x7FFD`, the garbage Excel puts in the field when
+        // the box's own face applies) and one at the end going back to it.
+        push(0, 0x7FFD, 0, &mut table);
+    } else {
+        for (ich, font) in &sorted {
+            let ifnt = comment_font(fonts, font);
+            push(*ich, ifnt, 0, &mut table);
+        }
     }
+    push(chars as u16, 0x7FFD, 0, &mut table);
     let mut txo = Vec::new();
     txo.extend_from_slice(&0x0212u16.to_le_bytes()); // grbit
     txo.extend_from_slice(&0u16.to_le_bytes()); // rot
     txo.extend_from_slice(&[0u8; 6]);
     txo.extend_from_slice(&(chars as u16).to_le_bytes()); // cchText
-    txo.extend_from_slice(&(runs.len() as u16).to_le_bytes()); // cbRuns
+    txo.extend_from_slice(&(table.len() as u16).to_le_bytes()); // cbRuns
     txo.extend_from_slice(&[0u8; 4]);
-    (txo, first, runs)
+    (txo, first, table)
 }
 
 /// The `NOTE` that ties a cell to its box.
@@ -2686,6 +2758,7 @@ fn write_sheet_shapes(
     pictures: &[PictureSpec<'_>],
     charts: &[ChartSpec<'_>],
     label_ifmts: &[Option<u16>],
+    fonts: &[Font],
 ) -> Option<Vec<u8>> {
     // A comment box sheds its `F00D` into a record of its own, so the container
     // above it counts eight bytes that are not in the chunk; a picture or chart
@@ -2732,10 +2805,10 @@ fn write_sheet_shapes(
         if i < comments.len() {
             out.extend_from_slice(&comment_obj(id));
             rec(out, REC_MSODRAWING, &comment_textbox());
-            let (txo, text, runs) = comment_text(comments[i].text);
+            let (txo, text, table) = comment_text(comments[i].text, comments[i].runs, fonts);
             rec(out, REC_TXO_WRITE, &txo);
             rec(out, REC_CONTINUE, &text);
-            rec(out, REC_CONTINUE, &runs);
+            rec(out, REC_CONTINUE, &table);
         } else if i < comments.len() + pictures.len() {
             out.extend_from_slice(&picture_obj(id));
         } else {
@@ -4207,6 +4280,34 @@ here");
     }
 
     #[test]
+    fn a_note_keeps_the_font_of_each_run() {
+        // A note's runs number `FONT` from 1, and a run that just names a face
+        // the box already has is the one Excel writes for an unstyled note
+        // (`docs/xls.md` §32.5). Both halves are checked here: the styled run
+        // has to survive the trip, and the plain tail has to come back as a
+        // face nobody styled.
+        let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("x".into()), runs: None }];
+        let bold = Font { bold: true, size: 14.0, name: "Arial".into(), ..Font::default_face() };
+        let red = Font { size: 12.0, colour: Some((0xFF, 0, 0)), colour_index: 10, ..bold.clone() };
+        let plain = Font::default_face();
+        let runs = [(0u16, bold.clone()), (6, red.clone()), (17, plain.clone())];
+        let notes = [CommentSpec::new(0, 0, "plain BOLD red tail").author("me").styled(&runs)];
+        let sheet = SheetData::new("Notes", &cells).with_comments(&notes);
+        let bytes = write_workbook(&[sheet]);
+        let wb = crate::parse(&bytes).unwrap();
+        let note = &wb.sheets[0].comments[0];
+        assert_eq!(note.text, "plain BOLD red tail");
+        assert_eq!(note.runs.len(), 3, "{:?}", note.runs);
+        let sizes: Vec<f64> = note.runs.iter().map(|(_, f)| f.size).collect();
+        assert_eq!(sizes, vec![14.0, 12.0, 10.0]);
+        assert!(note.runs[0].1.bold);
+        assert_eq!(note.runs[1].0, 6);
+        assert_eq!(note.runs[1].1.colour, Some((0xFF, 0, 0)), "the palette is consulted");
+        assert_eq!(note.runs[2].0, 17);
+        assert!(!note.runs[2].1.bold);
+    }
+
+    #[test]
     fn a_sheet_without_comments_has_no_note_records() {
         let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
         let sheet = SheetData::new("Plain", &cells);
@@ -4731,7 +4832,8 @@ here");
     fn a_picture_next_to_a_comment_keeps_both() {
         let image = crate::picture::tests::pixel_png();
         let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
-        let comments = [CommentSpec { row: 0, col: 2, author: "me", text: "note" }];
+        let comments =
+            [CommentSpec { row: 0, col: 2, author: "me", text: "note", runs: &[] }];
         let pictures = [PictureSpec::new(&image, (5, 1), (2, 2))];
         let bytes = write_workbook(&[SheetData::new("M", &cells)
             .with_comments(&comments)
