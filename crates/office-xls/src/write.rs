@@ -2763,7 +2763,7 @@ fn picture_frame(spec: &PictureSpec<'_>, spid: u32, pib: u32) -> Vec<u8> {
         sp.extend_from_slice(&value.to_le_bytes());
     };
     prop(&mut sp, 0x007F, 0x01FB_0000);
-    prop(&mut sp, 0x4104, pib as u32); // pib: the blip index
+    prop(&mut sp, 0x4104, pib); // pib: the blip index
     prop(&mut sp, 0x013F, 0x0006_0000);
     prop(&mut sp, 0x0006, 0x0000_01BF);
     prop(&mut sp, 0x0010, 0x0000_01FF);
@@ -3073,8 +3073,6 @@ impl<'a> ChartSpec<'a> {
     }
 }
 
-/// The chart substreams to append after a sheet, one per chart.
-
 /// A `RecordTString`: two reserved bytes, the character count, the "UTF-16"
 /// flag, then the text.
 fn chart_text(text: &str) -> Vec<u8> {
@@ -3180,7 +3178,6 @@ fn chart_inline_blocks_series(labels: &[String], series: &[&[f64]]) -> Vec<u8> {
 /// around a standard chart, as our own constants. The dynamic series, links,
 /// title and axis values are spliced in by [`chart_substream`]; the layout
 /// rectangles are Excel's standard chart geometry.
-
 const CHART_BOF: [u8; 16] = [
     0x00, 0x06, 0x20, 0x00, 0x5A, 0x4F, 0xCD, 0x07, 0xC1, 0x00, 0x02, 0x00, 0x06, 0x08, 0x00, 0x00,
 ];

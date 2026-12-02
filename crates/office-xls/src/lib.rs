@@ -4128,6 +4128,80 @@ mod tests {
         assert!(wb.charts[1].legend);
     }
 
+    /// Every kind against every variant, round-tripped through our own
+    /// reader: the writer picks a different record panel per kind and a
+    /// different tail per legend/label switch (`docs/xls.md` §33.1, §33.10),
+    /// so the eight-times-four grid is where a wrong branch shows up.
+    #[test]
+    fn every_chart_kind_and_variant_round_trips() {
+        use crate::write::{ChartKind, ChartSpec, SheetData, write_workbook};
+        let kinds = [
+            (ChartKind::Line, chart::ChartKind::Line),
+            (ChartKind::Column, chart::ChartKind::Column),
+            (ChartKind::Bar, chart::ChartKind::Bar),
+            (ChartKind::Pie, chart::ChartKind::Pie),
+            (ChartKind::Area, chart::ChartKind::Area),
+            (ChartKind::Doughnut, chart::ChartKind::Doughnut),
+            (ChartKind::Scatter, chart::ChartKind::Scatter),
+            (ChartKind::Radar, chart::ChartKind::Radar),
+        ];
+        let mut cells = vec![
+            Cell { row: 0, col: 0, xf: 0, value: CellValue::Text("Month".into()), runs: None },
+            Cell { row: 0, col: 1, xf: 0, value: CellValue::Text("Sales".into()), runs: None },
+        ];
+        for row in 1u16..=6 {
+            cells.push(Cell {
+                row,
+                col: 0,
+                xf: 0,
+                value: CellValue::Text(format!("M{row}")),
+                runs: None,
+            });
+            cells.push(Cell {
+                row,
+                col: 1,
+                xf: 0,
+                value: CellValue::Number(f64::from(row) * 10.0),
+                runs: None,
+            });
+        }
+        for (kind, want) in kinds {
+            for (variant, legend, labels) in [
+                ("plain", false, false),
+                ("legend", true, false),
+                ("labels", false, true),
+                ("legend+labels", true, true),
+            ] {
+                let mut spec = ChartSpec::new(kind, (1, 6, 1, 1), (8, 0))
+                    .categories(1, 6, 0)
+                    .title("MATRIX")
+                    .series("Sales");
+                if legend {
+                    spec = spec.legend();
+                }
+                if labels {
+                    spec = spec.labels().label_format("0.0%");
+                }
+                let charts = [spec];
+                let sheet = SheetData::new("Data", &cells).with_charts(&charts);
+                let bytes = write_workbook(&[sheet]);
+                let wb = parse(&bytes).unwrap_or_else(|e| panic!("{want:?} {variant}: {e}"));
+                let chart = wb.charts.first().expect("one chart");
+                assert_eq!(chart.kind, Some(want), "{want:?} {variant}: kind");
+                assert_eq!(chart.legend, legend, "{want:?} {variant}: legend");
+                assert_eq!(chart.data_labels, labels, "{want:?} {variant}: labels");
+                assert_eq!(
+                    chart.label_format.as_deref(),
+                    if labels { Some("0.0%") } else { None },
+                    "{want:?} {variant}: label format"
+                );
+                assert_eq!(chart.title.as_deref(), Some("MATRIX"), "{want:?} {variant}");
+                assert_eq!(chart.series, ["Sales"], "{want:?} {variant}");
+                assert_eq!(chart.values.expect("values").a1(), "B2:B7", "{want:?} {variant}");
+            }
+        }
+    }
+
     /// Excel's own chart sample: the two `Ref8U` links decode to the ranges the
     /// sheet really plots (`B2:B4` values, `A2:A4` categories).
     #[test]
