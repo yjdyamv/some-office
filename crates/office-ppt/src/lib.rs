@@ -147,6 +147,16 @@ pub const TIME_PROP_EFFECT_TYPE: u16 = 9;
 pub const TIME_PROP_EFFECT_CLASS: u16 = 11;
 /// `TimeAnimateBehaviorAtom`'s property id for a motion path.
 pub const TIME_PROP_MOTION_PATH: u32 = 0x2C;
+/// `TimeConditionContainer`: the start/end condition of a timing node.
+pub const RT_TIME_CONDITION: u16 = 0xF125;
+/// `TimeConditionAtom`: the operand of a [`RT_TIME_CONDITION`].
+pub const RT_TIME_CONDITION_ATOM: u16 = 0xF128;
+/// `TimeModifierAtom`: one behaviour modifier (first byte 3/4/5).
+pub const RT_TIME_MODIFIER: u16 = 0xF129;
+/// `TimeBehaviorListContainer`: the property blocks a behaviour carries.
+pub const RT_TIME_BEHAVIOR_LIST: u16 = 0xF12A;
+/// `TimePropertyAtom`: 16 bytes of per-behaviour properties.
+pub const RT_TIME_PROPERTY_ATOM: u16 = 0xF133;
 
 /// `CurrentUserAtom.headerToken`; PowerPoint refuses the stream without it.
 pub const CURRENT_USER_TOKEN: u32 = 0xE391_C05F;

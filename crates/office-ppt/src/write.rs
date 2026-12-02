@@ -205,6 +205,24 @@ const RT_PARA_BUILD: u16 = 0x2B08;
 const RT_BUILD_ATOM: u16 = 0x2B03;
 const RT_PARA_BUILD_ATOM: u16 = 0x2B09;
 const RT_VISUAL_SHAPE_ATOM: u16 = 0x2AFB;
+const RT_TIME_NODE_ATOM: u16 = 0xF127;
+const RT_TIME_PROPERTY_LIST: u16 = 0xF13D;
+const RT_TIME_VARIANT: u16 = 0xF142;
+const RT_TIME_CONDITION: u16 = 0xF125;
+const RT_TIME_CONDITION_ATOM: u16 = 0xF128;
+const RT_TIME_MODIFIER: u16 = 0xF129;
+const RT_TIME_BEHAVIOR_LIST: u16 = 0xF12A;
+const RT_TIME_PROPERTY_ATOM: u16 = 0xF133;
+const RT_TIME_STRING_LIST: u16 = 0xF13E;
+const RT_CLIENT_VISUAL_ELEMENT: u16 = 0xF13C;
+const RT_TIME_EFFECT_BEHAVIOR: u16 = 0xF12D;
+const RT_TIME_SET_BEHAVIOR: u16 = 0xF131;
+const RT_TIME_ANIMATE_BEHAVIOR: u16 = 0xF12B;
+const RT_TIME_EFFECT_BEHAVIOR_ATOM: u16 = 0xF136;
+const RT_TIME_SET_BEHAVIOR_ATOM: u16 = 0xF13A;
+const RT_TIME_ANIMATE_BEHAVIOR_ATOM: u16 = 0xF134;
+const TIME_PROP_EFFECT_TYPE: u16 = 9;
+const TIME_PROP_EFFECT_CLASS: u16 = 11;
 
 // Escher record types.
 const ESCHER_SPGR: u16 = 0xF009;
@@ -1085,13 +1103,231 @@ const EFFECT_GROUP_HEAD: [u8; 80] = [
     0x00, 0xFF, 0xFF, 0xFF, 0xFF,
 ];
 
-/// The four behaviours, taken byte for byte from PowerPoint 2016's own files
-/// (docs/ppt.md §9.30.2). Every one starts with its group's innermost
-/// `TimeNodeContainer` and carries the shape id in two `VisualShapeAtom`s,
-/// which [`effect_group`] patches in.
-const EFFECT_EMPHASIS: &[u8] = include_bytes!("../templates/emphasis-set.bin");
-const EFFECT_EXIT: &[u8] = include_bytes!("../templates/exit.bin");
-const EFFECT_PATH: &[u8] = include_bytes!("../templates/path-move.bin");
+/// The three behaviours are built here record by record (the donors are gone);
+/// every byte below is the layout PowerPoint writes, with the shape id patched
+/// in by [`effect_group`] (`docs/ppt.md` §9.30.2).
+
+/// A `TimeVariant` (0xF142): tag in `recInstance`; `1` = i32, `3` = UTF-16.
+fn time_variant_int(tag: u16, value: u32) -> Vec<u8> {
+    let mut v = vec![1u8];
+    v.extend_from_slice(&value.to_le_bytes());
+    ppt(0, tag, RT_TIME_VARIANT, &v)
+}
+
+fn time_variant_str(tag: u16, text: &str) -> Vec<u8> {
+    let mut v = vec![3u8];
+    for unit in text.encode_utf16().chain([0]) {
+        v.extend_from_slice(&unit.to_le_bytes());
+    }
+    ppt(0, tag, RT_TIME_VARIANT, &v)
+}
+
+/// A `TimeConditionContainer` (0xF125, `recInstance` 1): one 16-byte
+/// `TimeConditionAtom`.
+fn time_condition(tail: [u8; 4]) -> Vec<u8> {
+    let mut atom = vec![0u8; 16];
+    atom[12..16].copy_from_slice(&tail);
+    ppt(0xF, 1, RT_TIME_CONDITION, &ppt(0, 0, RT_TIME_CONDITION_ATOM, &atom))
+}
+
+/// The `VisualShapeAtom` (0x2AFB) that names the animated shape; word 2 is the
+/// spid [`effect_group`] patches in.
+fn visual_shape() -> Vec<u8> {
+    ppt(
+        0,
+        0,
+        RT_VISUAL_SHAPE_ATOM,
+        &[
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ],
+    )
+}
+
+/// The `ClientVisualElement` (0xF13C) wrapping one [`visual_shape`].
+fn client_visual() -> Vec<u8> {
+    container(RT_CLIENT_VISUAL_ELEMENT, &[visual_shape()])
+}
+
+/// A `TimePropertyAtom` (0xF133, 16 bytes): the per-behaviour property block.
+fn time_property(first: u32) -> Vec<u8> {
+    let mut atom = vec![0u8; 16];
+    atom[0..4].copy_from_slice(&first.to_le_bytes());
+    ppt(0, 0, RT_TIME_PROPERTY_ATOM, &atom)
+}
+
+/// A `TimeBehaviorListContainer` (0xF12A): the property block, an optional
+/// property-name list and the animated shape.
+fn behavior_list(first: u32, names: Option<Vec<u8>>) -> Vec<u8> {
+    let mut children = vec![time_property(first)];
+    if let Some(names) = names {
+        children.push(ppt(0xF, 1, RT_TIME_STRING_LIST, &names));
+    }
+    children.push(client_visual());
+    container(RT_TIME_BEHAVIOR_LIST, &children)
+}
+
+/// The "fade" effect behaviour (`TimeEffectBehaviorContainer`); `exit` flips
+/// the transition operand.
+fn fade_behavior(exit: bool) -> Vec<u8> {
+    let mut atom = vec![3u8, 0, 0, 0];
+    atom.extend_from_slice(&u32::from(exit).to_le_bytes());
+    let children = vec![
+        ppt(0, 0, RT_TIME_EFFECT_BEHAVIOR_ATOM, &atom),
+        time_variant_str(1, "fade"),
+        behavior_list(0, None),
+    ];
+    container(RT_TIME_EFFECT_BEHAVIOR, &children)
+}
+
+/// The visibility-set behaviour (`TimeSetBehaviorContainer`): the emphasis's
+/// and the path's "make it visible" step.
+fn visibility_behavior() -> Vec<u8> {
+    set_behavior("visible")
+}
+
+/// The exit's "hide it again" step.
+fn hidden_behavior() -> Vec<u8> {
+    set_behavior("hidden")
+}
+
+fn set_behavior(word: &str) -> Vec<u8> {
+    let mut names = vec![3u8];
+    for unit in "style.visibility".encode_utf16().chain([0]) {
+        names.extend_from_slice(&unit.to_le_bytes());
+    }
+    let children = vec![
+        ppt(0, 0, RT_TIME_SET_BEHAVIOR_ATOM, &[1, 0, 0, 0, 1, 0, 0, 0]),
+        time_variant_str(1, word),
+        behavior_list(4, Some(ppt(0, 0, RT_TIME_VARIANT, &names))),
+    ];
+    container(RT_TIME_SET_BEHAVIOR, &children)
+}
+
+/// The motion-path behaviour (`TimeAnimateBehaviorContainer`).
+fn path_behavior() -> Vec<u8> {
+    let list = vec![
+        time_property(4),
+        ppt(0xF, 1, RT_TIME_STRING_LIST, &ppt(0, 0, RT_TIME_VARIANT, &[3, 0, 0])),
+        client_visual(),
+    ];
+    let children = vec![
+        ppt(
+            0,
+            0,
+            RT_TIME_ANIMATE_BEHAVIOR_ATOM,
+            &[1, 0, 0, 0, 0x2C, 0, 0, 0, 1, 0, 0, 0],
+        ),
+        time_variant_str(3, ""),
+        container(RT_TIME_BEHAVIOR_LIST, &list),
+    ];
+    container(RT_TIME_ANIMATE_BEHAVIOR, &children)
+}
+
+/// The property list of an innermost group: the five `TimeVariant`s that name
+/// the effect (`class` 1 = entrance/emphasis, 2 = exit; `subclass` 1 =
+/// emphasis).
+fn effect_properties(effect: u32, class: u32, subclass: u32) -> Vec<u8> {
+    container(
+        RT_TIME_PROPERTY_LIST,
+        &[
+            time_variant_int(0x14, 1),
+            time_variant_int(TIME_PROP_EFFECT_TYPE, effect),
+            time_variant_int(0x0A, 0),
+            time_variant_int(TIME_PROP_EFFECT_CLASS, class),
+            time_variant_int(0x13, subclass),
+        ],
+    )
+}
+
+/// One `ExtTimeNodeContainer`: a `TimeNodeAtom` (the eight dwords PowerPoint
+/// writes for this node level) followed by `children`.
+fn time_node(words: [u32; 8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut atom = Vec::with_capacity(32);
+    for word in words {
+        atom.extend_from_slice(&word.to_le_bytes());
+    }
+    let mut all = vec![ppt(0, 0, RT_TIME_NODE_ATOM, &atom)];
+    all.extend(children.iter().cloned());
+    time_container(&all)
+}
+
+/// A behaviour group: the node, an empty property list, the behaviour and —
+/// only for the visibility sets — its closing condition (`tail` goes into the
+/// condition's last dword). The fade and path groups have no condition.
+fn behaviour_group(words: [u32; 8], behaviour: Vec<u8>, tail: Option<[u8; 4]>) -> Vec<u8> {
+    match tail {
+        Some(tail) => time_node(
+            words,
+            &[
+                container(RT_TIME_PROPERTY_LIST, &[]),
+                behaviour,
+                time_condition(tail),
+            ],
+        ),
+        None => time_node(words, &[container(RT_TIME_PROPERTY_LIST, &[]), behaviour]),
+    }
+}
+
+/// A plain group: the node and `children` (which start with the property
+/// list naming the effect).
+fn plain_group(words: [u32; 8], children: &[Vec<u8>]) -> Vec<u8> {
+    time_node(words, children)
+}
+
+/// The emphasis behaviour: the visibility set first, then the fade.
+fn emphasis_behaviour() -> Vec<u8> {
+    plain_group(
+        [0, 0, 0, 3, 0, 0, 0, 1],
+        &[
+            effect_properties(10, 1, 1),
+            time_condition([0; 4]),
+            behaviour_group([0, 0, 3, 3, 0, 0, 1, 0x19], visibility_behavior(), Some([0; 4])),
+            behaviour_group([0, 0, 3, 0, 0, 0, 0x1F4, 0x18], fade_behavior(false), None),
+        ],
+    )
+}
+
+/// The exit behaviour: three modifiers, then the fade-out, then the hide.
+fn exit_behaviour() -> Vec<u8> {
+    let modifiers: Vec<Vec<u8>> = [3u32, 4, 5]
+        .iter()
+        .map(|m| {
+            let mut atom = vec![0u8; 8];
+            atom[0..4].copy_from_slice(&m.to_le_bytes());
+            ppt(0, 0, RT_TIME_MODIFIER, &atom)
+        })
+        .collect();
+    plain_group(
+        [0, 0, 0, 3, 0, 0, 0, 1],
+        &[
+            effect_properties(10, 2, 0),
+            time_condition([0; 4]),
+            modifiers[0].clone(),
+            modifiers[1].clone(),
+            modifiers[2].clone(),
+            behaviour_group([0, 0, 3, 0, 0, 0, 0x1F4, 0x18], fade_behavior(true), None),
+            behaviour_group(
+                [0, 0, 3, 3, 0, 0, 1, 0x19],
+                hidden_behavior(),
+                Some([0xF3, 0x01, 0x00, 0x00]),
+            ),
+        ],
+    )
+}
+
+/// The motion-path behaviour: the visibility set, then the path.
+fn path_behaviour() -> Vec<u8> {
+    plain_group(
+        [0, 0, 0, 3, 0, 0, 0, 1],
+        &[
+            effect_properties(24, 1, 1),
+            time_condition([0; 4]),
+            behaviour_group([0, 0, 3, 3, 0, 0, 1, 0x19], visibility_behavior(), Some([0; 4])),
+            behaviour_group([0, 0, 3, 3, 0, 0, 1, 0x19], path_behavior(), None),
+        ],
+    )
+}
 
 /// `SlideTime10Atom` payload: the slide's own timestamp. PowerPoint accepts
 /// any value here; the one below is from a real file.
@@ -1107,18 +1343,16 @@ fn time_container(children: &[Vec<u8>]) -> Vec<u8> {
 
 /// One behaviour group for an effect on `spid`.
 fn effect_group(kind: EffectKind, spid: u32) -> Vec<u8> {
-    let template = match kind {
+    let mut behaviour = match kind {
         // An emphasis is PowerPoint's "emphasis-set": the same fade-in an
         // entry uses, with the visibility set instead of a transition.
-        EffectKind::Emphasis => EFFECT_EMPHASIS,
-        EffectKind::Exit => EFFECT_EXIT,
-        EffectKind::MotionPath => EFFECT_PATH,
+        EffectKind::Emphasis => emphasis_behaviour(),
+        EffectKind::Exit => exit_behaviour(),
+        EffectKind::MotionPath => path_behaviour(),
     };
-    let mut behaviour = template.to_vec();
     // Both `VisualShapeAtom`s name the shape; the rest of the record is a
-    // constant property set.
-    // `VisualShapeAtom`s name the shape. They are walked as records, not
-    // searched for by byte pattern, because their payload's own third word is a
+    // constant property set. They are walked as records, not searched for by
+    // byte pattern, because their payload's own third word is a
     // `ff ff ff ff` that looks like the start of a record.
     let mut at = 0usize;
     while at + 28 <= behaviour.len() {

@@ -2347,6 +2347,17 @@ slide 1  offset 39730  persist Some(5) runs 2 notes 0 transition none animation 
 
 ## 9.30 强调、退出、路径动画（`1388` 时间节点树）
 
+**版权清理**：三个行为树（原 `templates/emphasis-set.bin` 664 B、`exit.bin`
+710 B、`path-move.bin` 679 B，剪自 PowerPoint 2016 写出的文件）已全部改为
+代码生成（`emphasis_behaviour()` / `exit_behaviour()` / `path_behaviour()`）：
+树的骨架（`EFFECT_ROOT_HEAD` / `EFFECT_SEQUENCE_HEAD` / `EFFECT_GROUP_HEAD`）
+本就是源码常量，行为层按本节的布局逐记录拼装 —— F127 的八个 dword、五个
+`F142` 变体（tag 20/9/10/11/19）、`F125` 条件（**`recInstance` 1**）、退出独有
+的三条 `F129` 修饰符（各 **8 字节**）、`F12A` 里的 `F133` 首 dword 与
+`F13E`/`F13C`。与 donor 逐字节比对：唯一差异是形状 id（本就该打补丁）和
+`EFFECT_GROUP_HEAD` 里本属于我们自己的 `F128` 尾 dword。生成版与模板版产出
+的整份文件**逐字节相同**。
+
 `AnimationInfoAtom`（§9.29）只说明「这个形状进场时怎么出现」。PowerPoint 把
 「强调」「退出」「动作路径」写在**另一个地方**：幻灯片记录里的
 `ProgTags`（**0x1388**）容器，套着 `ProgBinaryTag`（**0x138A**）里的
@@ -2485,6 +2496,11 @@ slide 3 effects=1
 单测：`write::tests::effects_land_in_the_slide_timing_tree`（三种效果各写一遍，
 读回形状 id 落在正文那枚上）、`write::tests::a_slide_without_effects_has_no_timing_tree`、
 `write::tests::cloned_slides_each_get_their_own_cluster`。
+
+**既有问题（与版权清理无关，两版同样复现）**：`mkfiles` 的
+`samples/written-effects.ppt`（以及克隆路径的 `written-effects-template.ppt`）
+当前被 PowerPoint 拒收——模板版与生成版**逐字节相同**，故为树外的装配问题；
+§9.30.6 当年的验证走的是别的临时牌组。待单独排查。
 
 ## 9.31 形状的单击动作（超链接与跳转）
 
