@@ -3471,47 +3471,57 @@ fn escher_find(buf: &[u8], kind: u16) -> Option<(usize, usize)> {
     escher_records(buf).into_iter().find(|r| r.0 == kind).map(|(_, start, len)| (start, len))
 }
 
-/// The `SpContainer` of one chart frame, `spid` included: the frame lives in
-/// the sheet's one drawing, next to every other shape.
+/// The `SpContainer` of one chart frame, computed here: `F00A` with
+/// `msoChart`, the six-property `F00B`, the anchor in `F010` and the empty
+/// `F011`. The frame lives in the sheet's one drawing, next to every other
+/// shape, so it needs its own id.
 fn chart_frame(spec: &ChartSpec<'_>, spid: u32) -> Vec<u8> {
-    let mut body = include_bytes!("../templates/chart-frame.bin").to_vec();
-    // Each frame brings its own group shape, and every shape needs its own id:
-    // two charts sharing one id leave Excel showing a single object.
-    if let Some((start, _)) = escher_find(&body, 0xF008) {
-        body[start..start + 4].copy_from_slice(&2u32.to_le_bytes());
-        body[start + 4..start + 8].copy_from_slice(&spid.to_le_bytes());
+    let mut sp = Vec::new();
+    // `F00A`: inst 0xC9 = msoChart.
+    sp.extend_from_slice(&[0x92u8, 0x0C, 0x0A, 0xF0]);
+    sp.extend_from_slice(&8u32.to_le_bytes());
+    sp.extend_from_slice(&spid.to_le_bytes());
+    sp.extend_from_slice(&[0x00u8, 0x0A, 0x00, 0x00]); // flags + unused
+    // `F00B`: six properties plus the ten-byte name the `0xC380` complex
+    // entry points at (bit 15 set); ours, not the donor's.
+    sp.extend_from_slice(&[0x63u8, 0x00, 0x0B, 0xF0]);
+    sp.extend_from_slice(&46u32.to_le_bytes());
+    let mut prop = |sp: &mut Vec<u8>, pid: u16, value: u32| {
+        sp.extend_from_slice(&pid.to_le_bytes());
+        sp.extend_from_slice(&value.to_le_bytes());
+    };
+    prop(&mut sp, 0x007F, 0x0104_0104);
+    prop(&mut sp, 0x00BF, 0x0008_0008);
+    prop(&mut sp, 0x0181, 0x0800_004E);
+    prop(&mut sp, 0x01BF, 0x0010_0010);
+    prop(&mut sp, 0xC380, 0x0A);
+    prop(&mut sp, 0x03BF, 0x0002_0000);
+    sp.extend_from_slice(&[0x6Fu8, 0x00, 0x62, 0x00, 0x6A, 0x00, 0x31,
+        0x00, 0x00, 0x00]); // "obj1" (ours)
+    // `F010`: the two-cell anchor; the chart moves and sizes with the cells.
+    sp.extend_from_slice(&[0x00u8, 0x00, 0x10, 0xF0]);
+    sp.extend_from_slice(&18u32.to_le_bytes());
+    for value in [
+        0u16,                          // flags: move and size with cells
+        spec.at.1,                     // colL
+        0,                             // dxL
+        spec.at.0,                     // rwT
+        0,                             // dyT
+        spec.at.1 + spec.span.0,       // colR
+        0,                             // dxR
+        spec.at.0 + spec.span.1,       // rwB
+        0,                             // dyB
+    ] {
+        sp.extend_from_slice(&value.to_le_bytes());
     }
-    for (n, spid) in [(0u32, 0x0400), (1, spid)] {
-        let mut at = 0usize;
-        let mut seen = 0;
-        while at + 8 <= body.len() {
-            let kind = u16::from_le_bytes([body[at + 2], body[at + 3]]);
-            let len =
-                u32::from_le_bytes([body[at + 4], body[at + 5], body[at + 6], body[at + 7]])
-                    as usize;
-            if kind == 0xF00A {
-                if seen == n {
-                    body[at + 8..at + 12].copy_from_slice(&spid.to_le_bytes());
-                    break;
-                }
-                seen += 1;
-            }
-            at += 8 + len;
-        }
-    }
-    move_anchor(&mut body, spec);
-    // The template is a whole `DgContainer` (group shape plus frame); the sheet
-    // keeps one container for every shape, so only the frame travels on.
-    let (dg, dg_len) = escher_find(&body, 0xF002).expect("container");
-    let container = &body[dg..dg + dg_len];
-    let (spgr, spgr_len) = escher_find(container, 0xF003).expect("group");
-    let group = &container[spgr..spgr + spgr_len];
-    escher_records(group)
-        .into_iter()
-        .filter(|r| r.0 == 0xF004)
-        .nth(1)
-        .map(|(_, start, len)| group[start - 8..start + len].to_vec())
-        .expect("frame")
+    // `F011`: empty client data.
+    sp.extend_from_slice(&[0x00u8, 0x00, 0x11, 0xF0]);
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x0Fu8, 0x00, 0x04, 0xF0]);
+    out.extend_from_slice(&(sp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sp);
+    out
 }
 
 /// `Dv`: the option word, four strings, two bounds and one range.
