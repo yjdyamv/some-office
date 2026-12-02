@@ -211,17 +211,25 @@ impl LegendPos {
         let (ax1, ay1) = (area[0], area[1]);
         let (ax2, ay2) = (ax1 + area[2], ay1 + area[3]);
         let (lx, ly, ldx, ldy) = (legend[0], legend[1], legend[2], legend[3]);
-        if lx > ax2 {
-            return if ly < ay1 { LegendPos::Corner } else { LegendPos::Right };
+        // A box over the area is `Top` when it straddles the middle and the
+        // corner preset when it hugs the right half; a box below is `Bottom`.
+        if ly + ldy <= ay1 {
+            return if lx + ldx / 2 > ax1 + area[2] / 2 {
+                LegendPos::Corner
+            } else {
+                LegendPos::Top
+            };
         }
-        if lx + ldx < ax1 {
+        if ly >= ay2 {
+            return LegendPos::Bottom;
+        }
+        // `Left` is about where the box starts, not where it ends: a wide
+        // legend over a wide plot still reaches into the area.
+        if lx < ax1 {
             return LegendPos::Left;
         }
-        if ly + ldy < ay1 {
-            return LegendPos::Top;
-        }
-        if ly > ay2 {
-            return LegendPos::Bottom;
+        if lx > ax2 {
+            return LegendPos::Right;
         }
         // A legend the frames put *inside* the chart area: Excel only does that
         // for a top legend whose box overlaps the plot.

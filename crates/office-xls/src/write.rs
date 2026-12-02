@@ -3420,32 +3420,35 @@ fn chart_legend_size(spec: &ChartSpec<'_>) -> (i32, i32) {
 /// The legend's rectangle, its frame and the record naming the preset
 /// position, placed against the chart area's own frame.
 ///
-/// The rectangle is in tenths of a point and says where the box sits; its
-/// frame says how big it is, in points (`docs/xls.md` §33.10). Left and right
-/// centre the box against the area's own height, top and bottom sit over its
-/// width, the corner crosses its top-right corner.
+/// The rectangle is normalised: `0..4000` covers the chart's width on `x` and
+/// its height on `y`, whatever the object's size is (`docs/xls.md` §33.10).
+/// Left and right centre the box against the area's own height, top and
+/// bottom sit over its width, the corner crosses its top-right corner.
 fn chart_legend(
     spec: &ChartSpec<'_>,
     position: LegendPos,
     area: [i32; 4],
 ) -> ([u8; 20], [u8; 20], [u8; 60]) {
     let [ax, ay, adx, ady] = area;
-    let (ax2, ay2) = (ax + adx, ay + ady);
+    let ay2 = ay + ady;
     let (wide, tall) = chart_legend_size(spec);
     let (dx, dy) = (wide * 10, tall * 10);
     // The two horizontal presets are the ones Excel recognizes from geometry
     // alone, and only for the numbers a donor chart carries: a zero-width box
     // whose frame is a six-unit band, 107 units above the area or 266 below it.
+    // The side presets pin themselves to the edge of the chart, which is
+    // `4000` in the rectangle's own units: Excel keeps a 33-unit margin there
+    // and leaves the box flush when it is wide.
     let (x, y, dx, dy) = match position {
         LegendPos::Top => (ax + adx / 2 - 87, ay - 107, 0, 124),
         LegendPos::Bottom => (ax + adx / 2 - 87, ay2 + 266, 0, 124),
-        LegendPos::Right => (ax2 + 60, ay + ady / 2 - dy / 2, dx, dy),
-        LegendPos::Left => (ax - dx - 90, ay + ady / 2 - dy / 2, dx, dy),
-        LegendPos::Corner => (ax2 + 60, ay - dy - 100, dx, dy),
+        LegendPos::Right => (4000 - dx - 33, ay + ady / 2 - dy / 2, dx, dy),
+        LegendPos::Left => (33, ay + ady / 2 - dy / 2, dx, dy),
+        LegendPos::Corner => (4000 - dx - 33, ay - dy - 100, dx, dy),
     };
     let (fx, fy, fdx, fdy) = match position {
         LegendPos::Top | LegendPos::Bottom => (x - 3, y, 0, 6),
-        _ => (x, y + 5, wide, tall),
+        _ => (x, y + 1, wide, tall),
     };
     // The flag word after the rectangle: the horizontal presets carry it
     // differently from the ones anchored to a side.
