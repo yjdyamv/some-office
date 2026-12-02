@@ -3072,6 +3072,11 @@ impl<'a> ChartSpec<'a> {
 
     /// Draw the legend at one of Excel's five preset positions, instead of the
     /// kind's usual side.
+    ///
+    /// The box is drawn where asked and its size follows the entries, so Excel
+    /// paints it there; `Legend.Position` reads the preset back for `Top` and
+    /// `Bottom` only, because the other three need the layout cache Excel
+    /// recomputes per screen (`docs/xls.md` §33.10).
     pub fn legend_at(mut self, position: LegendPos) -> Self {
         self.legend = true;
         self.legend_position = Some(position);
