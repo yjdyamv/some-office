@@ -83,8 +83,8 @@ fn walk_shapes(data: &[u8], at: usize, end: usize) {
     for rec in records(data, at, end) {
         if rec.is_container() {
             walk_shapes(data, rec.offset + 8, rec.offset + 8 + rec.len);
-        } else if rec.kind == 0xF011 {
-            println!("  F011 @{} len={}", rec.offset, rec.len);
+        } else if rec.kind == 0xF011 || rec.kind == 0xF00D {
+            println!("  {:04X} @{} len={}", rec.kind, rec.offset, rec.len);
             dump(data, rec.offset + 8, rec.offset + 8 + rec.len, 2, true);
         }
     }

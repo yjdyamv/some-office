@@ -2560,3 +2560,46 @@ dump 工具 `crates/officedump/examples/linkdump.rs`（`cargo run -q --example l
 无动作的形状保持沉默）与 `tests::reads_the_click_actions_powerpoint_wrote`
 （`samples/ms/action.ppt`，微软自己写的动作）。
 
+### 9.31.1 文本内的超链接
+
+超链接还可以只挂在**一段文字**上。记录在形状的 `ClientTextbox`（`F00D`）里，
+紧跟 `TextSpecialInfoAtom` 之后、制表位（`0x0FA6`）之前，两条一组：
+
+```text
+0FF2  MouseClickInteractiveInfoContainer   与形状级动作同一条原子（§9.31）
+0FDF  MouseClickTextInteractiveInfoAtom    8 字节：begin u32 | end u32
+```
+
+`begin` 是第一个被链接的字符（0 起），`end` 是**最后一个的后一个**——donor
+（`tools/tmp_textlink.ps1`，COM 里 `Characters(5, 8)`）写的是 `begin=4, end=12`，
+即 "the guid" 八个字符。目标同样走 Document 的 `ExObjList`；一个框可以有多组
+`0FF2+0FDF`。
+
+PowerPoint **不会**为链接拆分样式 run——donor 的 `0FA1` 是覆盖全部 18 个字符的
+一条 run——所以读侧的定界只能靠 `0FDF`：`TextRun::hyperlink` 给出这段文字的
+URL，run 在链接边界上被切开（`"see "` / `"the guid"` / `"e now"`）。
+
+写侧：
+
+```rust
+let slide = SlideSpec::new("Text links").with_auto_shape(
+    AutoShapeSpec::new(AutoShape::Rectangle, 320, 60)
+        .at(40, 120)
+        .text("see the guide now", 14)
+        .text_link("https://example.com/guide", 4, 13),
+);
+```
+
+真 PowerPoint 2016 读回 `samples/written-text-links.ppt`
+（`tools/check_text_link.ps1`，逐字符读 `ActionSettings`）：
+
+```text
+[see ] -
+[the guide] linked to https://example.com/guide
+[ now] -
+```
+
+单测：`write::tests::a_text_link_lands_in_the_client_textbox`（写读往返，切分点
+精确）与 `tests::reads_the_text_hyperlink_powerpoint_wrote`
+（`samples/ms/text-links.ppt`，微软自己写的文本链接）。
+

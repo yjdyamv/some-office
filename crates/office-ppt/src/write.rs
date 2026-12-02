@@ -182,6 +182,10 @@ const RT_EX_HYPERLINK_ATOM: u16 = 0x0FD3;
 const RT_CSTRING: u16 = 0x0FBA;
 const RT_INTERACTIVE_INFO: u16 = 0x0FF2;
 const RT_INTERACTIVE_INFO_ATOM: u16 = 0x0FF3;
+/// `MouseClickTextInteractiveInfoAtom`: the character range of a text
+/// hyperlink, riding in the `ClientTextbox` after the special-info atom
+/// (`docs/ppt.md` §9.31.1).
+const RT_TEXT_INTERACTIVE_INFO: u16 = 0x0FDF;
 /// `InteractiveInfoActionEnum`: follow the `ExHyperlink`, or jump.
 const II_HYPERLINK_ACTION: u8 = 4;
 const II_JUMP_ACTION: u8 = 3;
@@ -450,6 +454,11 @@ fn build_presentation(
                     urls.push(url.clone());
                 }
             }
+            for link in &shape.text_links {
+                if !urls.contains(&link.url) {
+                    urls.push(link.url.clone());
+                }
+            }
         }
     }
     let ex_objects = if urls.is_empty() {
@@ -533,6 +542,13 @@ fn build_presentation(
                     insert_client_data(&mut shape, &info);
                 }
                 None => {}
+            }
+            // Text hyperlinks ride in the client textbox instead, one
+            // `InteractiveInfo` + `TextRange` pair per link (§9.31.1).
+            for link in &shape_spec.text_links {
+                let id = urls.iter().position(|u| *u == link.url).unwrap_or(0) as u32 + 1;
+                let records = text_link_records(id, link.begin, link.end);
+                insert_text_link(&mut shape, &records);
             }
             shapes.push(shape);
             next += 1;
@@ -1501,7 +1517,7 @@ fn insert_client_data(shape: &mut Vec<u8>, record: &[u8]) {
     }
 }
 
-/// The Document's `ExObjList` (`docs/ppt.md` §9.31): an atom seeding the
+/// The `ExObjList` (`docs/ppt.md` §9.31): an atom seeding the
 /// object ids, then one `ExHyperlink` per distinct URL — id, friendly name and
 /// target, the last two both being the URL, exactly as PowerPoint writes them.
 fn ex_obj_list(links: &[(u32, &str)]) -> Vec<u8> {
@@ -1517,6 +1533,64 @@ fn ex_obj_list(links: &[(u32, &str)]) -> Vec<u8> {
         body.extend_from_slice(&ppt(0xF, 0, RT_EX_HYPERLINK, &hyperlink));
     }
     ppt(0xF, 0, RT_EX_OBJ_LIST, &body)
+}
+
+/// The records one text hyperlink adds to a shape's client textbox: the same
+/// `InteractiveInfo` a shape action carries, plus the `TextRange` naming the
+/// linked characters (`docs/ppt.md` §9.31.1).
+fn text_link_records(hyperlink_id: u32, begin: u16, end: u16) -> Vec<u8> {
+    let mut out = interactive_info(hyperlink_id, II_HYPERLINK_ACTION, 0, LT_URL);
+    let mut range = Vec::new();
+    range.extend_from_slice(&u32b(u32::from(begin)));
+    range.extend_from_slice(&u32b(u32::from(end)));
+    out.extend_from_slice(&ppt(0, 0, RT_TEXT_INTERACTIVE_INFO, &range));
+    out
+}
+
+/// Splice `record` into a shape's client textbox ahead of its tab-stop record
+/// (`0x0FA6`) — the exact position PowerPoint writes text links at.
+fn insert_text_link(shape: &mut Vec<u8>, record: &[u8]) {
+    let end = shape.len();
+    let mut pos = 8;
+    while pos + 8 <= end {
+        let kind = u16::from_le_bytes([shape[pos + 2], shape[pos + 3]]);
+        let len = u32::from_le_bytes([
+            shape[pos + 4],
+            shape[pos + 5],
+            shape[pos + 6],
+            shape[pos + 7],
+        ]) as usize;
+        if kind == ESCHER_CLIENT_TEXTBOX {
+            let stop = pos + 8 + len;
+            let mut at = None;
+            let mut inner = pos + 8;
+            while inner + 8 <= stop {
+                let child = u16::from_le_bytes([shape[inner + 2], shape[inner + 3]]);
+                let child_len = u32::from_le_bytes([
+                    shape[inner + 4],
+                    shape[inner + 5],
+                    shape[inner + 6],
+                    shape[inner + 7],
+                ]) as usize;
+                if child == 0x0FA6 {
+                    at = Some(inner);
+                    break;
+                }
+                inner += 8 + child_len;
+            }
+            let at = at.unwrap_or(stop);
+            shape.splice(at..at, record.iter().copied());
+            // The textbox grew, and so did the shape around it.
+            let grown = (len + record.len()) as u32;
+            shape[pos + 4..pos + 8].copy_from_slice(&grown.to_le_bytes());
+            fix_lengths(shape);
+            return;
+        }
+        pos += 8 + len;
+        if len == 0 {
+            break;
+        }
+    }
 }
 
 /// The `DgContainer` (F002) of one drawing: a group shape owning the cluster,
@@ -1696,8 +1770,21 @@ pub struct AutoShapeSpec {
     pub flip: Option<u8>,
     /// Draw a drop shadow: `(offset_x, offset_y)` in points.
     pub shadow: Option<(f32, f32)>,
+    /// Hyperlinks over stretches of the shape's text (`docs/ppt.md` §9.31.1).
+    pub text_links: Vec<TextLink>,
     /// What clicking the shape does (`docs/ppt.md` §9.31).
     pub action: Option<ShapeAction>,
+}
+
+/// A hyperlink over a character range of a shape's text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextLink {
+    pub url: String,
+    /// The first linked character, 0-based and counted the way the text atoms
+    /// count (characters, the paragraph mark excluded).
+    pub begin: u16,
+    /// One past the last linked character.
+    pub end: u16,
 }
 
 impl AutoShapeSpec {
@@ -1718,6 +1805,7 @@ impl AutoShapeSpec {
             rotation: None,
             flip: None,
             shadow: None,
+            text_links: Vec::new(),
             action: None,
         }
     }
@@ -1809,6 +1897,14 @@ impl AutoShapeSpec {
     /// Jump within the show when the shape is clicked (`docs/ppt.md` §9.31).
     pub fn jump(mut self, jump: Jump) -> Self {
         self.action = Some(ShapeAction::Jump(jump));
+        self
+    }
+
+    /// Link the characters `[begin, end)` of the shape's text to `url`
+    /// (`docs/ppt.md` §9.31.1). The shape needs `.text` for the link to have
+    /// somewhere to live.
+    pub fn text_link(mut self, url: impl Into<String>, begin: u16, end: u16) -> Self {
+        self.text_links.push(TextLink { url: url.into(), begin, end });
         self
     }
 }
@@ -3044,6 +3140,33 @@ mod tests {
             ShapeAction::Hyperlink("https://example.com/two".into())
         );
         assert_ne!(actions[0].spid, actions[1].spid, "each shape names itself");
+    }
+
+    /// A hyperlink over part of a shape's text: the run the link covers
+    /// carries the URL, the rest stays plain (`docs/ppt.md` §9.31.1).
+    #[test]
+    fn a_text_link_lands_in_the_client_textbox() {
+        let bytes = write_presentation(&[SlideSpec::new("Text links").with_auto_shape(
+            AutoShapeSpec::new(AutoShape::Rectangle, 320, 60)
+                .at(40, 120)
+                .text("see the guide now", 14)
+                .text_link("https://example.com/guide", 4, 13),
+        )])
+        .unwrap();
+        let deck = crate::parse(&bytes).unwrap();
+        let runs: Vec<_> = deck.slides[0].texts
+            .iter()
+            .filter(|r| r.group == 2) // the auto shape's text; the title is group 1
+            .map(|r| (r.text.clone(), r.hyperlink.clone()))
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                ("see ".to_string(), None),
+                ("the guide".to_string(), Some("https://example.com/guide".to_string())),
+                (" now".to_string(), None),
+            ]
+        );
     }
 
     #[test]

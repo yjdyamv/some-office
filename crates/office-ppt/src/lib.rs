@@ -78,6 +78,9 @@ pub const RT_CSTRING: u16 = 0x0FBA;
 pub const RT_INTERACTIVE_INFO: u16 = 0x0FF2;
 /// `InteractiveInfoAtom`: what clicking the shape does (§9.31).
 pub const RT_INTERACTIVE_INFO_ATOM: u16 = 0x0FF3;
+/// `MouseClickTextInteractiveInfoAtom`: the character range of a hyperlink
+/// that hangs inside a `ClientTextbox` (§9.31.1).
+pub const RT_TEXT_INTERACTIVE_INFO: u16 = 0x0FDF;
 
 pub const RT_OFFICEART_DGG_CONTAINER: u16 = 0xF000;
 pub const RT_OFFICEART_DG_CONTAINER: u16 = 0xF002;
@@ -372,6 +375,10 @@ pub struct TextRun {
     /// (`docs/ppt.md` §9.29). It belongs to the shape, so every run of one
     /// text atom carries the same value.
     pub animation: Option<Animation>,
+    /// The URL this stretch of text links to, when the shape's text carries a
+    /// hyperlink over exactly these characters (`docs/ppt.md` §9.31.1). A run
+    /// that straddles a link boundary is split at it.
+    pub hyperlink: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1485,6 +1492,7 @@ fn build_slide(
         &mut pictures,
         &mut 0usize,
         None,
+        links,
         0,
     );
     Slide {
@@ -1720,6 +1728,7 @@ fn notes_text(data: &[u8], rec: Record) -> Vec<TextRun> {
         &mut pictures,
         &mut 0usize,
         None,
+        &HashMap::new(),
         0,
     );
     texts
@@ -2181,6 +2190,7 @@ fn walk(
     pictures: &mut Vec<u32>,
     groups: &mut usize,
     animation: Option<Animation>,
+    links: &HashMap<u32, String>,
     depth: usize,
 ) {
     if depth > MAX_DEPTH {
@@ -2195,8 +2205,26 @@ fn walk(
     // `ClientTextbox` that carries the text, so remember it for the runs the
     // rest of this level produces.
     let mut shape_animation = animation;
+    // A text hyperlink rides inside the `ClientTextbox`: the `InteractiveInfo`
+    // names the target, the `TextInteractiveInfo` atom that follows gives the
+    // character range. The ranges collect here and the runs this level
+    // produced are split at their boundaries once the records are done.
+    let base = out.len();
+    let mut text_links: Vec<(usize, usize, u32)> = Vec::new();
+    let mut pending_link: Option<u32> = None;
     for rec in records(data, start, end) {
         match rec.kind {
+            RT_INTERACTIVE_INFO => {
+                pending_link = interactive_info_target(data, rec);
+            }
+            RT_TEXT_INTERACTIVE_INFO => {
+                if let (Some(id), Some((begin, end))) = (
+                    pending_link.take(),
+                    text_interactive_range(data, rec),
+                ) {
+                    text_links.push((begin, end, id));
+                }
+            }
             RT_TEXT_HEADER_ATOM => {
                 pending = None;
                 let p = rec.payload(data);
@@ -2216,6 +2244,7 @@ fn walk(
                     format: TextFormat::default(),
                     group: *groups,
                     animation: shape_animation,
+                    hyperlink: None,
                 });
                 pending = Some(out.len() - 1);
             }
@@ -2231,6 +2260,7 @@ fn walk(
                     format: TextFormat::default(),
                     group: *groups,
                     animation: shape_animation,
+                    hyperlink: None,
                 });
                 pending = Some(out.len() - 1);
             }
@@ -2255,6 +2285,7 @@ fn walk(
                             format: TextFormat::default(),
                             group: last.group,
                             animation: last.animation,
+                            hyperlink: None,
                         });
                     }
                     out.push(TextRun {
@@ -2263,6 +2294,7 @@ fn walk(
                         format,
                         group: last.group,
                         animation: last.animation,
+                        hyperlink: None,
                     });
                     at = end;
                 }
@@ -2273,6 +2305,7 @@ fn walk(
                         format: TextFormat::default(),
                         group: last.group,
                         animation: last.animation,
+                        hyperlink: None,
                     });
                 }
             }
@@ -2296,6 +2329,7 @@ fn walk(
                     pictures,
                     groups,
                     shape_animation,
+                    links,
                     depth + 1,
                 );
             }
@@ -2308,6 +2342,84 @@ fn walk(
             _ => pending = None,
         }
     }
+    apply_text_links(out, base, &text_links, links);
+}
+
+/// Split the runs a text box produced at its hyperlink boundaries, marking the
+/// covered stretches with their URL (`docs/ppt.md` §9.31.1).
+///
+/// PowerPoint does not split the style runs at a link — the donor's single
+/// format run spans linked and plain characters alike — so the `0x0FDF` ranges
+/// are the only delimiter this reader has.
+fn apply_text_links(
+    out: &mut Vec<TextRun>,
+    base: usize,
+    text_links: &[(usize, usize, u32)],
+    links: &HashMap<u32, String>,
+) {
+    if text_links.is_empty() || base >= out.len() {
+        return;
+    }
+    // Which link covers each character of the text box.
+    let total: usize = out[base..].iter().map(|r| r.text.chars().count()).sum();
+    let mut owner: Vec<Option<u32>> = vec![None; total];
+    for (begin, end, id) in text_links {
+        for c in (*begin..*end).take(total) {
+            owner[c] = Some(*id);
+        }
+    }
+    let mut rebuilt: Vec<TextRun> = Vec::new();
+    let mut at = 0usize;
+    for run in out[base..].iter() {
+        let chars: Vec<char> = run.text.chars().collect();
+        let stop = at + chars.len();
+        let mut c = at;
+        while c < stop {
+            let owner_at = owner.get(c).copied().flatten();
+            let mut n = c + 1;
+            while n < stop && owner.get(n).copied().flatten() == owner_at {
+                n += 1;
+            }
+            rebuilt.push(TextRun {
+                kind: run.kind.clone(),
+                text: chars[c - at..n - at].iter().collect(),
+                format: run.format.clone(),
+                group: run.group,
+                animation: run.animation.clone(),
+                hyperlink: owner_at.and_then(|id| links.get(&id).cloned()),
+            });
+            c = n;
+        }
+        at = stop;
+    }
+    out.splice(base.., rebuilt);
+}
+
+/// The `ExHyperlinkIdRef` of an `InteractiveInfo` container's atom.
+fn interactive_info_target(data: &[u8], rec: Record) -> Option<u32> {
+    let body = rec.payload(data);
+    for child in records(&body, 0, rec.len) {
+        if child.kind == RT_INTERACTIVE_INFO_ATOM {
+            let p = child.payload(&body);
+            if p.len() >= 12 {
+                return Some(u32::from_le_bytes([p[4], p[5], p[6], p[7]]));
+            }
+        }
+    }
+    None
+}
+
+/// The `TextRange` of a `MouseClickTextInteractiveInfoAtom`: the 0-based first
+/// linked character and the one after the last.
+fn text_interactive_range(data: &[u8], rec: Record) -> Option<(usize, usize)> {
+    let p = rec.payload(data);
+    if p.len() < 8 {
+        return None;
+    }
+    Some((
+        u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize,
+        u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as usize,
+    ))
 }
 
 /// Pull the `pib` (picture index) out of an `OfficeArtFOPT` property table.
@@ -2931,6 +3043,7 @@ mod tests {
             &mut pics,
             &mut 0usize,
             None,
+            &HashMap::new(),
             0,
         );
         assert_eq!(texts.len(), 1);
@@ -2960,6 +3073,41 @@ mod tests {
         let doc = cfb.stream("PowerPoint Document").ok()?;
         let user = cfb.stream("Current User").ok();
         Some((doc, user))
+    }
+
+    fn text_links_deck() -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/text-links.ppt");
+        if !std::path::Path::new(p).exists() {
+            return None;
+        }
+        let bytes = std::fs::read(p).ok()?;
+        let cfb = office_cfb::Cfb::parse(bytes).ok()?;
+        let doc = cfb.stream("PowerPoint Document").ok()?;
+        let user = cfb.stream("Current User").ok();
+        Some((doc, user))
+    }
+
+    /// A deck PowerPoint wrote with a hyperlink over part of a shape's text
+    /// (`tools/tmp_textlink.ps1`, `Characters(5, 8)` = characters 4..12 of
+    /// "see the guide now"): the runs split at the link's boundaries and the
+    /// covered one names the URL (`docs/ppt.md` §9.31.1).
+    #[test]
+    fn reads_the_text_hyperlink_powerpoint_wrote() {
+        let Some((doc, user)) = text_links_deck() else { return };
+        let deck = parse_stream(&doc, user.as_deref()).expect("parse");
+        let runs: Vec<_> = deck.slides[0].texts
+            .iter()
+            .filter(|r| r.group == 1)
+            .map(|r| (r.text.clone(), r.hyperlink.clone()))
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                ("see ".to_string(), None),
+                ("the guid".to_string(), Some("https://example.com/guide".to_string())),
+                ("e now".to_string(), None),
+            ]
+        );
     }
 
     /// A deck PowerPoint wrote with one hyperlink shape and one jump shape

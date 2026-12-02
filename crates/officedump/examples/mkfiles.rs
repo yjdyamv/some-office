@@ -1269,6 +1269,20 @@ fn main() {
         println!("samples/written-actions.ppt ({} bytes)", bytes.len());
     }
 
+    // A hyperlink over part of a shape's text: characters 4..13 of the text
+    // ("the guide") link out, the rest stays plain (docs/ppt.md §9.31.1).
+    {
+        let slides = vec![SlideSpec::new("Text links").with_auto_shape(
+            AutoShapeSpec::new(AutoShape::Rectangle, 320, 60)
+                .at(40, 120)
+                .text("see the guide now", 14)
+                .text_link("https://example.com/guide", 4, 13),
+        )];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-text-links.ppt", &bytes).unwrap();
+        println!("samples/written-text-links.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![
