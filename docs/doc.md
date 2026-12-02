@@ -714,10 +714,11 @@ word   table: paras=10 rows=2 cols=3
 
 `crates/office-doc/src/write.rs` 的 `Run::picture(...)` 现在把这 831 字节**从零算出来**
 （不再携带从真 Word 文件里剪出的模板 `picture-data.bin`，版权上彻底干净）：
-`PICF` 各字段、`SpContainer` 的 `F00A`/`F00B`（九条属性 + 两份形状名 + 固定 10 字节）、
+`PICF` 各字段、`SpContainer` 的 `F00A`/`F00B`（九条属性 + 两份形状名，都是自己的
+`"picture"`，donor 里的 `"pixel"`/`"图片 1"` 已被替换）、
 `F122`、`F010` 锚点（`0x80000000`）、`FBSE`（`ver_inst 0x0062`、btWin32/btMacOS=6、
 自选 uid）与 BLIP（按魔数选 `0xF01E`/`0xF01F`/`0xF02A`，实例值 0x6E0/0x46A/0x216）
-全部由代码计算，形状名用自己的 `"picture"`。与原模板逐字节比对，唯一差异是
+全部由代码计算。与原模板逐字节比对，唯一差异是
 uid 和 `dxaGoal`/`dyaGoal`。Word 实测（生成版与模板版行为一致）：
 
 ```text
