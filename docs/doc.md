@@ -3099,17 +3099,31 @@ table 1: 2 columns, 2 rows, widths [4153, 4153] twips
     row 2: "in-21" | "in-22"
 ```
 
-**写侧还不做**，原因是试过之后才明白的：只写深度不够。把 `sprmPItap` = 2、
-`0x244B`、`0x244C` 和 `
-` 结尾全都照抄之后，Word 打开我们写的文件仍然是
-「一张表」——`Tables.Count = 1`，内层两行的文字并进了外层单元格（只写深度、不写
-`0x244B`/`0x244C` 时是另一种拍平：`Tables.Count` 还是 1，但行数变成 4，内外两层的行
-排在一起）。差别落在**内层行尾的 `TDefTable`** 上：Word 自己写的那条
-声明 512 字节（`cb = 0x0200`）却只发 9 字节，紧跟一条 4 字节的 `0x646B`（三行分别是
-`0x3c`/`0x74`/`0xac`，每条差 56），而我们的行尾是一条完整的 70 字节 `TDefTable`。
-也就是说内层行的定义很可能不全在 `PAPX` 里，`0x646B` 是个指针；它指向哪里、要不要
-另外造一段数据，没有可抄的样本。所以 API 不提供 `Table::with_nested`：写出去只会
-得到一张被拍平的表格，不如不给。
+**写侧还不做**，但内层行的字节布局这次全部解开了（`crates/officedump/examples/docfkp.rs`
+把两份文件的 PAPX FKP 逐条 dump 出来对拍；`samples/ms/table-nested.doc` 为 donor）：
 
+内层**单元格**段落的 PAPX 是三条 sprm：`sprmPFInTable`（`0x2416`）= 1、
+`sprmPItap`（`0x6649`）= 2、`sprmPFInnerTableCell`（`0x244B`）= 1——连对齐 sprm
+（`0x2403`）都没有。内层**行尾**段落在 flags 之外还有一条紧凑的 `TDefTable`
+（`itcMac` + 三个列边界，**不带** `TC80`，与扁平行那 48 字节的全量版不同）、
+`sprmTDxaGapHalf`（`0x9602`）= 108、`sprmTWidthBefore`/`sprmTWidthIndent`
+（各 3 字节零）与 `sprmTCellPaddingDefault`（`0xD634`），并且**没有** `sprmPFTtp`
+（`0x2417`）——行尾标记换成了 `sprmPFInnerTtp`（`0x244C`）。
+
+更大的发现在 `sprmPTableProps`（**`0x646B`**，MS-DOC §3.6 有专页）：Word 2016 在
+**每一条**表格行尾（扁平的也一样）的 PAPX 里都写它，操作数是 `Data` 流里的一个
+**`PrcData` 偏移**（`cbGrpprl` + grpprl）。规范明说：**能处理这个 sprm 的程序会
+忽略该 PAPX 里其余的 Prl，改用 PrcData**——它是行属性的第二份表示。Word 自己的
+这份「镜像」甚至可以是陈旧的：donor 的四条镜像全部写着 `TInsert(2, 360)` +
+`TDxaCol(1968/1969)`，与 TDefTable 里的 4153/8306 对不上，Word 照样按 TDefTable
+显示。把内层镜像改成**空** `PrcData`（cbGrpprl = 0），嵌套结构依然完好——所以
+镜像内容并不参与 Word 的嵌套判定。
+
+**仍然不通的地方**：把上面全部 sprm（含镜像）逐字节复刻进我们写的文件之后，
+Word 2016 打开仍然只有一张表——重存验证显示内层段落的 `sprmPItap` 被读成 1、
+两个 inner 标志被丢弃。donor 被 Word 重存后嵌套原样保留，而我们结构相同的文件
+被拍平，说明判定条件在本轮没有覆盖到的地方：候选包括 FIB 的 `csw`（我们写的是
+旧式 FIB 布局，`csw` = 0，Word 的是 14）、piece 的 `Prm`（donor 为 `0x280`）、
+piece 的压缩方式（donor 压缩、我们 UTF-16）等。写侧依旧不提供 `Table::with_nested`。
 单测：`lib::tests::reads_a_nested_table_from_the_sample`、
 `crates/officedump/tests/formats.rs::doc_nested_tables_are_paragraphs_one_depth_deeper`。
