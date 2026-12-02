@@ -286,8 +286,8 @@ fn info(
                     None => "none".to_string(),
                 };
                 let animations = animations_of(s);
-                println!("slide {:<6} offset {:<8} persist {:?} runs {} notes {} transition {} animation {}",
-                    s.index + 1, s.offset, s.persist_id, s.texts.len(), s.notes.len(), transition, animations);
+                println!("slide {:<6} offset {:<8} persist {:?} runs {} notes {} transition {} animation {} action {}",
+                    s.index + 1, s.offset, s.persist_id, s.texts.len(), s.notes.len(), transition, animations, actions_of(s));
             }
         }
         Format::Unknown => println!("(no WordDocument / Workbook / PowerPoint Document stream)"),
@@ -324,6 +324,24 @@ fn animations_of(slide: &office_ppt::Slide) -> String {
         }
         parts.push(format!("#{} {}", run.group, parts_for_run.join(" ")));
     }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// One entry per shape with a click action: the URL it opens or the slide it
+/// jumps to, keyed by the shape's `spid` (`docs/ppt.md` §9.31).
+fn actions_of(slide: &office_ppt::Slide) -> String {
+    let parts: Vec<String> = slide
+        .actions
+        .iter()
+        .map(|a| match &a.action {
+            office_ppt::ShapeAction::Hyperlink(url) => format!("#{} url={url}", a.spid),
+            office_ppt::ShapeAction::Jump(jump) => format!("#{} jump {jump:?}", a.spid),
+        })
+        .collect();
     if parts.is_empty() {
         "none".to_string()
     } else {

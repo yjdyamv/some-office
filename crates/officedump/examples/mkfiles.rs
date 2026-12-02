@@ -1240,6 +1240,35 @@ fn main() {
         println!("samples/written-wide.ppt ({} bytes)", bytes.len());
     }
 
+    // Shapes with click actions: two hyperlinks (their URLs shared through the
+    // Document's `ExObjList`) and a jump to the next slide (docs/ppt.md §9.31).
+    {
+        use office_ppt::write::Jump;
+        let slides = vec![
+            SlideSpec::new("Actions")
+                .with_auto_shape(
+                    AutoShapeSpec::new(AutoShape::Rectangle, 180, 60)
+                        .at(40, 120)
+                        .text("example.com", 14)
+                        .hyperlink("https://example.com/ppt"),
+                )
+                .with_auto_shape(
+                    AutoShapeSpec::new(AutoShape::Oval, 180, 60)
+                        .at(260, 120)
+                        .text("next", 14)
+                        .jump(Jump::NextSlide),
+                ),
+            SlideSpec::new("Second").with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 180, 60)
+                    .at(40, 120)
+                    .hyperlink("https://example.com/second"),
+            ),
+        ];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-actions.ppt", &bytes).unwrap();
+        println!("samples/written-actions.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![

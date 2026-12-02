@@ -61,11 +61,30 @@ pub const RT_TEXT_SPECIAL_INFO_ATOM: u16 = 0x0FAA;
 pub const RT_PERSIST_DIRECTORY_ATOM: u16 = 0x1772;
 /// `CryptSession10Container` — holds the encryption header of a protected file.
 pub const RT_CRYPT_SESSION: u16 = 0x2F14;
+/// `ExObjListContainer`: the Document's external objects, one `ExHyperlink`
+/// per hyperlink target (docs/ppt.md §9.31).
+pub const RT_EX_OBJ_LIST: u16 = 0x0409;
+/// `ExObjListAtom`: its `exObjIdSeed` is at least the largest object id.
+pub const RT_EX_OBJ_LIST_ATOM: u16 = 0x040A;
+/// `ExHyperlinkContainer`: one hyperlink target, named by its id.
+pub const RT_EX_HYPERLINK: u16 = 0x0FD7;
+/// `ExHyperlinkAtom`: the `exHyperlinkId` the action atoms refer to.
+pub const RT_EX_HYPERLINK_ATOM: u16 = 0x0FD3;
+/// `CString`: the friendly name (instance 0) and target (instance 1) of an
+/// `ExHyperlink`, plain UTF-16LE.
+pub const RT_CSTRING: u16 = 0x0FBA;
+/// `MouseClickInteractiveInfoContainer` inside a shape's `OfficeArtClientData`
+/// (instance 1 is the mouse-over variant).
+pub const RT_INTERACTIVE_INFO: u16 = 0x0FF2;
+/// `InteractiveInfoAtom`: what clicking the shape does (§9.31).
+pub const RT_INTERACTIVE_INFO_ATOM: u16 = 0x0FF3;
 
 pub const RT_OFFICEART_DGG_CONTAINER: u16 = 0xF000;
 pub const RT_OFFICEART_DG_CONTAINER: u16 = 0xF002;
 pub const RT_OFFICEART_SPGR_CONTAINER: u16 = 0xF003;
 pub const RT_OFFICEART_SP_CONTAINER: u16 = 0xF004;
+/// `OfficeArtFSP`: a shape's id and flags.
+pub const RT_OFFICEART_SP: u16 = 0xF00A;
 pub const RT_OFFICEART_CLIENT_TEXTBOX: u16 = 0xF00D;
 /// OfficeArt property table of a shape (`pib`, fill, line, ...).
 pub const RT_OFFICEART_FOPT: u16 = 0xF00B;
@@ -379,6 +398,62 @@ pub struct Slide {
     /// (`docs/ppt.md` §9.30). Entry effects live on the shape instead
     /// ([`TextRun::animation`]).
     pub effects: Vec<SlideEffect>,
+    /// What clicking each of the slide's shapes does (`docs/ppt.md` §9.31).
+    pub actions: Vec<SlideAction>,
+}
+
+/// One shape's click action (`docs/ppt.md` §9.31).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlideAction {
+    /// The `spid` of the shape the action belongs to (`OfficeArtFSP`).
+    pub spid: u32,
+    pub action: ShapeAction,
+}
+
+/// What clicking a shape does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeAction {
+    /// Open the URL — a `Hyperlink` action pointing at an `ExHyperlink`.
+    Hyperlink(String),
+    /// Jump within the same slide show.
+    Jump(Jump),
+}
+
+/// Where a jump action lands (`InteractiveInfoJumpEnum`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    NextSlide,
+    PreviousSlide,
+    FirstSlide,
+    LastSlide,
+    LastSlideViewed,
+    EndShow,
+}
+
+impl Jump {
+    /// The `InteractiveInfoJumpEnum` value (`docs/ppt.md` §9.31).
+    pub fn code(self) -> u8 {
+        match self {
+            Jump::NextSlide => 1,
+            Jump::PreviousSlide => 2,
+            Jump::FirstSlide => 3,
+            Jump::LastSlide => 4,
+            Jump::LastSlideViewed => 5,
+            Jump::EndShow => 6,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Jump> {
+        Some(match code {
+            1 => Jump::NextSlide,
+            2 => Jump::PreviousSlide,
+            3 => Jump::FirstSlide,
+            4 => Jump::LastSlide,
+            5 => Jump::LastSlideViewed,
+            6 => Jump::EndShow,
+            _ => return None,
+        })
+    }
 }
 
 /// How a slide comes onto the screen.
@@ -1008,6 +1083,44 @@ pub fn parse_stream(data: &[u8], current_user: Option<&[u8]>) -> Result<Presenta
         .copied()
         .ok_or(Error::NoDocument)?;
 
+    // The `ExObjList` names the targets of the shapes' hyperlink actions:
+    // one `ExHyperlink` per URL, keyed by its `exHyperlinkId` (docs/ppt.md
+    // §9.31).
+    let mut links: HashMap<u32, String> = HashMap::new();
+    for rec in records(data, doc.offset + 8, doc.offset + 8 + doc.len) {
+        if rec.kind != RT_EX_OBJ_LIST {
+            continue;
+        }
+        for hyperlink in records(data, rec.offset + 8, rec.offset + 8 + rec.len) {
+            if hyperlink.kind != RT_EX_HYPERLINK {
+                continue;
+            }
+            let body = hyperlink.payload(data);
+            let mut id = 0u32;
+            let mut target = String::new();
+            for child in records(&body, 0, hyperlink.len) {
+                match child.kind {
+                    RT_EX_HYPERLINK_ATOM => {
+                        let p = child.payload(&body);
+                        if p.len() >= 4 {
+                            id = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                        }
+                    }
+                    // Instance 0 is the friendly name, instance 1 the target;
+                    // PowerPoint writes the URL for both, so prefer the target
+                    // and fall back to whichever string is there.
+                    RT_CSTRING => {
+                        if child.instance == 1 || target.is_empty() {
+                            target = decode_utf16le(&child.payload(&body));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            links.insert(id, target);
+        }
+    }
+
     // 2. SlideListWithText instance 0 lists slide persist-ids in presentation order.
     let mut slides = Vec::new();
     let mut ordered = false;
@@ -1028,7 +1141,7 @@ pub fn parse_stream(data: &[u8], current_user: Option<&[u8]>) -> Result<Presenta
                 if let Some(&off) = persist.get(&pid) {
                     if let Some(rec) = read_record(data, off as usize, data.len()) {
                         if rec.kind == RT_SLIDE {
-                            slides.push(build_slide(data, rec, slides.len(), Some(pid)));
+                            slides.push(build_slide(data, rec, slides.len(), Some(pid), &links));
                             ordered = true;
                         }
                     }
@@ -1053,7 +1166,7 @@ pub fn parse_stream(data: &[u8], current_user: Option<&[u8]>) -> Result<Presenta
     // 3. Fallback: every Slide record in stream order.
     if slides.is_empty() {
         for rec in top.iter().filter(|r| r.kind == RT_SLIDE) {
-            slides.push(build_slide(data, *rec, slides.len(), None));
+            slides.push(build_slide(data, *rec, slides.len(), None, &links));
         }
     }
 
@@ -1353,7 +1466,13 @@ fn notes_id_ref(data: &[u8], slide: &Slide) -> Option<u32> {
     None
 }
 
-fn build_slide(data: &[u8], rec: Record, index: usize, persist_id: Option<u32>) -> Slide {
+fn build_slide(
+    data: &[u8],
+    rec: Record,
+    index: usize,
+    persist_id: Option<u32>,
+    links: &HashMap<u32, String>,
+) -> Slide {
     let mut texts = Vec::new();
     let mut kind = TextKind::Other;
     let mut pictures = Vec::new();
@@ -1378,7 +1497,91 @@ fn build_slide(data: &[u8], rec: Record, index: usize, persist_id: Option<u32>) 
         transition: transition_of(data, rec),
         effects: effects_of(data, rec),
         hidden: hidden_of(data, rec),
+        actions: actions_of(data, rec, links),
     }
+}
+
+/// The click actions of the slide's shapes (`docs/ppt.md` §9.31): each shape's
+/// `OfficeArtClientData` may carry a `MouseClickInteractiveInfoContainer`
+/// naming either an `ExHyperlink` or a slide to jump to.
+fn actions_of(data: &[u8], rec: Record, links: &HashMap<u32, String>) -> Vec<SlideAction> {
+    let mut out = Vec::new();
+    collect_actions(data, rec.offset + 8, rec.offset + 8 + rec.len, None, links, &mut out);
+    out
+}
+
+/// Depth-first walk of a slide's Escher tree, pairing each shape's `FSP`
+/// (`spid`) with the `InteractiveInfo` in its client data.
+fn collect_actions(
+    data: &[u8],
+    at: usize,
+    end: usize,
+    mut spid: Option<u32>,
+    links: &HashMap<u32, String>,
+    out: &mut Vec<SlideAction>,
+) {
+    for rec in records(data, at, end) {
+        match rec.kind {
+            // `OfficeArtFSP`: the first u32 is the shape id.
+            RT_OFFICEART_SP => {
+                let p = rec.payload(data);
+                if p.len() >= 4 {
+                    spid = Some(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+                }
+            }
+            RT_OFFICEART_CLIENT_DATA => {
+                if let Some(action) = click_action(data, rec, links) {
+                    out.push(SlideAction { spid: spid.unwrap_or(0), action });
+                }
+            }
+            _ => {}
+        }
+        // Only a shape container scopes the `spid`: the group and its shapes
+        // each name themselves, and nothing outside can claim their ids.
+        let inner_spid = if rec.kind == RT_OFFICEART_SP_CONTAINER { None } else { spid };
+        if rec.is_container() {
+            collect_actions(
+                data,
+                rec.offset + 8,
+                rec.offset + 8 + rec.len,
+                inner_spid,
+                links,
+                out,
+            );
+        }
+    }
+}
+
+/// The `InteractiveInfoAtom` of a shape's client data, resolved against the
+/// Document's `ExObjList` (`links`).
+fn click_action(data: &[u8], rec: Record, links: &HashMap<u32, String>) -> Option<ShapeAction> {
+    let body = rec.payload(data);
+    for child in records(&body, 0, rec.len) {
+        if child.kind != RT_INTERACTIVE_INFO {
+            continue;
+        }
+        let inner = child.payload(&body);
+        for atom in records(&inner, 0, child.len) {
+            if atom.kind != RT_INTERACTIVE_INFO_ATOM {
+                continue;
+            }
+            let p = atom.payload(&inner);
+            if p.len() < 13 {
+                continue;
+            }
+            let link_id = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+            // InteractiveInfoActionEnum: 3 jump, 4 hyperlink.
+            return match p[8] {
+                4 => {
+                    let url = links.get(&link_id).cloned().unwrap_or_default();
+                    Some(ShapeAction::Hyperlink(url))
+                }
+                3 => Jump::from_code(p[10]).map(ShapeAction::Jump),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 /// The slide is hidden: `SlideShowSlideInfoAtom` byte 10 bit 2.
@@ -2745,6 +2948,35 @@ mod tests {
         let doc = cfb.stream("PowerPoint Document").ok()?;
         let user = cfb.stream("Current User").ok();
         Some((doc, user))
+    }
+
+    fn actions_deck() -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/ms/action.ppt");
+        if !std::path::Path::new(p).exists() {
+            return None;
+        }
+        let bytes = std::fs::read(p).ok()?;
+        let cfb = office_cfb::Cfb::parse(bytes).ok()?;
+        let doc = cfb.stream("PowerPoint Document").ok()?;
+        let user = cfb.stream("Current User").ok();
+        Some((doc, user))
+    }
+
+    /// A deck PowerPoint wrote with one hyperlink shape and one jump shape
+    /// (`tools/tmp_action3.ps1`): the URL comes out of the Document's
+    /// `ExObjList`, the jump out of the atom alone (`docs/ppt.md` §9.31).
+    #[test]
+    fn reads_the_click_actions_powerpoint_wrote() {
+        let Some((doc, user)) = actions_deck() else { return };
+        let deck = parse_stream(&doc, user.as_deref()).expect("parse");
+        let actions = &deck.slides[0].actions;
+        assert_eq!(actions.len(), 2, "the two shapes without actions stay silent");
+        assert_eq!(
+            actions[0].action,
+            ShapeAction::Hyperlink("https://example.com/donor".into())
+        );
+        assert_eq!(actions[1].action, ShapeAction::Jump(Jump::NextSlide));
+        assert_ne!(actions[0].spid, actions[1].spid);
     }
 
     #[test]

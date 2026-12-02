@@ -5,7 +5,7 @@
 //! page, then the `PersistDirectoryAtom` and `UserEditAtom` that say where each
 //! persist object lives. The `Current User` stream points at the last edit.
 
-pub use crate::{Animation, EffectKind, SlideSize, Transition, TransitionKind};
+pub use crate::{Animation, EffectKind, Jump, ShapeAction, SlideSize, Transition, TransitionKind};
 
 /// One picture for a slide: the image bytes plus the size it is drawn at, in
 /// points (1/72 inch).
@@ -173,6 +173,21 @@ const RT_CURRENT_USER: u16 = 0x0FF6;
 const RT_PERSIST_DIRECTORY_ATOM: u16 = 0x1772;
 const RT_NOTES: u16 = 0x03F0;
 const RT_NOTES_ATOM: u16 = 0x03F1;
+
+// Click actions (MS-PPT 2.10/2.13, `docs/ppt.md` §9.31).
+const RT_EX_OBJ_LIST: u16 = 0x0409;
+const RT_EX_OBJ_LIST_ATOM: u16 = 0x040A;
+const RT_EX_HYPERLINK: u16 = 0x0FD7;
+const RT_EX_HYPERLINK_ATOM: u16 = 0x0FD3;
+const RT_CSTRING: u16 = 0x0FBA;
+const RT_INTERACTIVE_INFO: u16 = 0x0FF2;
+const RT_INTERACTIVE_INFO_ATOM: u16 = 0x0FF3;
+/// `InteractiveInfoActionEnum`: follow the `ExHyperlink`, or jump.
+const II_HYPERLINK_ACTION: u8 = 4;
+const II_JUMP_ACTION: u8 = 3;
+/// `LinkToEnum`: the action's target is a URL; `LT_Nil` fills jump actions.
+const LT_URL: u8 = 8;
+const LT_NIL: u8 = 0xFF;
 
 // Timing records (MS-PPT 2.8): the emphasis / exit / motion-path tree.
 const RT_PROG_TAGS: u16 = 0x1388;
@@ -425,6 +440,25 @@ fn build_presentation(
     let mut slide_atoms: Vec<Vec<u8>> = Vec::new();
     let mut notes: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut notes_atoms: Vec<Vec<u8>> = Vec::new();
+    // One `ExHyperlink` per distinct URL, in first-use order; jump actions
+    // need no entry at all (`docs/ppt.md` §9.31).
+    let mut urls: Vec<String> = Vec::new();
+    for spec in slides {
+        for shape in &spec.auto_shapes {
+            if let Some(ShapeAction::Hyperlink(url)) = &shape.action {
+                if !urls.contains(url) {
+                    urls.push(url.clone());
+                }
+            }
+        }
+    }
+    let ex_objects = if urls.is_empty() {
+        Vec::new()
+    } else {
+        let named: Vec<(u32, &str)> =
+            urls.iter().enumerate().map(|(i, u)| (i as u32 + 1, u.as_str())).collect();
+        ex_obj_list(&named)
+    };
     let mut cluster = FIRST_CLUSTER;
     for (index, spec) in slides.iter().enumerate() {
         let base = (cluster as u32) << 10;
@@ -483,8 +517,24 @@ fn build_presentation(
             shapes.push(picture_shape(next, pib as u32, picture.width, picture.height));
             next += 1;
         }
-        for shape in &spec.auto_shapes {
-            shapes.push(auto_shape(next, shape));
+        for shape_spec in &spec.auto_shapes {
+            let mut shape = auto_shape(next, shape_spec);
+            // A click action rides in the shape's client data (`docs/ppt.md`
+            // §9.31); hyperlink targets are shared through the Document's
+            // `ExObjList`, so every URL gets one id for the whole deck.
+            match &shape_spec.action {
+                Some(ShapeAction::Hyperlink(url)) => {
+                    let id = urls.iter().position(|u| u == url).unwrap_or(0) as u32 + 1;
+                    let info = interactive_info(id, II_HYPERLINK_ACTION, 0, LT_URL);
+                    insert_client_data(&mut shape, &info);
+                }
+                Some(ShapeAction::Jump(jump)) => {
+                    let info = interactive_info(0, II_JUMP_ACTION, jump.code(), LT_NIL);
+                    insert_client_data(&mut shape, &info);
+                }
+                None => {}
+            }
+            shapes.push(shape);
             next += 1;
         }
 
@@ -556,6 +606,7 @@ fn build_presentation(
         &style,
         &theme,
         &document_atom,
+        &ex_objects,
     );
 
     let notes_master = strip_round_trip(&blob(NOTES_MASTER_OBJECT).ok_or(crate::Error::NoDocument)?);
@@ -1381,6 +1432,93 @@ fn fix_lengths(shape: &mut [u8]) {
     }
 }
 
+/// The `MouseClickInteractiveInfoContainer` one click action rides in
+/// (`docs/ppt.md` §9.31): a 16-byte `InteractiveInfoAtom` naming either an
+/// `ExHyperlink` (`hyperlink_id`, `LT_Url`) or a slide to jump to.
+fn interactive_info(hyperlink_id: u32, action: u8, jump: u8, hyperlink_type: u8) -> Vec<u8> {
+    let mut atom = Vec::new();
+    atom.extend_from_slice(&u32b(0)); // soundIdRef
+    atom.extend_from_slice(&u32b(hyperlink_id)); // exHyperlinkIdRef
+    atom.push(action);
+    atom.push(0); // oleVerb
+    atom.push(jump);
+    atom.push(0); // fAnimated | fStopSound | fCustomShowReturn | fVisited | reserved
+    atom.push(hyperlink_type);
+    atom.extend_from_slice(&[0, 0, 0]); // unused
+    ppt(0xF, 0, RT_INTERACTIVE_INFO, &ppt(0, 0, RT_INTERACTIVE_INFO_ATOM, &atom))
+}
+
+/// Splice `record` into a shape's `OfficeArtClientData`, ahead of the records
+/// already there — the same first-position rule the animation container
+/// follows (`docs/ppt.md` §9.29.3). The auto-shape templates carry no client
+/// data at all, so one is added ahead of the client textbox, the position
+/// PowerPoint's own action shapes use.
+fn insert_client_data(shape: &mut Vec<u8>, record: &[u8]) {
+    let end = shape.len();
+    let mut pos = 8;
+    while pos + 8 <= end {
+        let kind = u16::from_le_bytes([shape[pos + 2], shape[pos + 3]]);
+        let len = u32::from_le_bytes([
+            shape[pos + 4],
+            shape[pos + 5],
+            shape[pos + 6],
+            shape[pos + 7],
+        ]) as usize;
+        if kind == ESCHER_CLIENT_DATA {
+            let at = pos + 8;
+            shape.splice(at..at, record.iter().copied());
+            // The client data grew, and so did the shape around it.
+            let len_at = pos + 4;
+            let grown = (len + record.len()) as u32;
+            shape[len_at..len_at + 4].copy_from_slice(&grown.to_le_bytes());
+            fix_lengths(shape);
+            return;
+        }
+        pos += 8 + len;
+        if len == 0 {
+            break;
+        }
+    }
+    let mut pos = 8;
+    while pos + 8 <= shape.len() {
+        let kind = u16::from_le_bytes([shape[pos + 2], shape[pos + 3]]);
+        let len = u32::from_le_bytes([
+            shape[pos + 4],
+            shape[pos + 5],
+            shape[pos + 6],
+            shape[pos + 7],
+        ]) as usize;
+        if kind == ESCHER_CLIENT_TEXTBOX {
+            let client = ppt(0xF, 0, ESCHER_CLIENT_DATA, record);
+            shape.splice(pos..pos, client);
+            fix_lengths(shape);
+            return;
+        }
+        pos += 8 + len;
+        if len == 0 {
+            break;
+        }
+    }
+}
+
+/// The Document's `ExObjList` (`docs/ppt.md` §9.31): an atom seeding the
+/// object ids, then one `ExHyperlink` per distinct URL — id, friendly name and
+/// target, the last two both being the URL, exactly as PowerPoint writes them.
+fn ex_obj_list(links: &[(u32, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let seed = links.iter().map(|(id, _)| *id).max().unwrap_or(0) + 1;
+    body.extend_from_slice(&ppt(0, 0, RT_EX_OBJ_LIST_ATOM, &u32b(seed)));
+    for (id, url) in links {
+        let wide: Vec<u8> = url.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let mut hyperlink = Vec::new();
+        hyperlink.extend_from_slice(&ppt(0, 0, RT_EX_HYPERLINK_ATOM, &u32b(*id)));
+        hyperlink.extend_from_slice(&ppt(0, 0, RT_CSTRING, &wide));
+        hyperlink.extend_from_slice(&ppt(0, 1, RT_CSTRING, &wide));
+        body.extend_from_slice(&ppt(0xF, 0, RT_EX_HYPERLINK, &hyperlink));
+    }
+    ppt(0xF, 0, RT_EX_OBJ_LIST, &body)
+}
+
 /// The `DgContainer` (F002) of one drawing: a group shape owning the cluster,
 /// the `FDG` that counts them, and `shapes`.
 fn dg_container(cluster: u16, shapes: &[Vec<u8>]) -> Vec<u8> {
@@ -1558,6 +1696,8 @@ pub struct AutoShapeSpec {
     pub flip: Option<u8>,
     /// Draw a drop shadow: `(offset_x, offset_y)` in points.
     pub shadow: Option<(f32, f32)>,
+    /// What clicking the shape does (`docs/ppt.md` §9.31).
+    pub action: Option<ShapeAction>,
 }
 
 impl AutoShapeSpec {
@@ -1578,6 +1718,7 @@ impl AutoShapeSpec {
             rotation: None,
             flip: None,
             shadow: None,
+            action: None,
         }
     }
 
@@ -1656,6 +1797,18 @@ impl AutoShapeSpec {
     /// `7` long dash dot, `8` long dash dot dot, `9` system dash).
     pub fn line_dash(mut self, dash: u8) -> Self {
         self.line_dash = Some(dash);
+        self
+    }
+
+    /// Open `url` when the shape is clicked (`docs/ppt.md` §9.31).
+    pub fn hyperlink(mut self, url: impl Into<String>) -> Self {
+        self.action = Some(ShapeAction::Hyperlink(url.into()));
+        self
+    }
+
+    /// Jump within the show when the shape is clicked (`docs/ppt.md` §9.31).
+    pub fn jump(mut self, jump: Jump) -> Self {
+        self.action = Some(ShapeAction::Jump(jump));
         self
     }
 }
@@ -2857,6 +3010,42 @@ mod tests {
         assert_eq!(crate::parse(&plain).unwrap().slide_size, Some(SlideSize::new(7680, 4320)));
     }
 
+    /// A shape's click action survives a write/read round trip: the URL
+    /// resolved through the Document's `ExObjList`, the jump straight out of
+    /// the shape's client data (`docs/ppt.md` §9.31).
+    #[test]
+    fn a_shape_can_carry_a_click_action() {
+        let bytes = write_presentation(&[SlideSpec::new("Actions")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 160, 60)
+                    .at(40, 120)
+                    .hyperlink("https://example.com/one"),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 160, 60).at(240, 120).jump(Jump::NextSlide),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 160, 60)
+                    .at(40, 220)
+                    .hyperlink("https://example.com/two"),
+            )
+            .with_auto_shape(AutoShapeSpec::new(AutoShape::Oval, 160, 60).at(240, 220))])
+        .unwrap();
+        let deck = crate::parse(&bytes).unwrap();
+        let actions = &deck.slides[0].actions;
+        assert_eq!(actions.len(), 3, "the plain fourth shape stays silent");
+        assert_eq!(
+            actions[0].action,
+            ShapeAction::Hyperlink("https://example.com/one".into())
+        );
+        assert_eq!(actions[1].action, ShapeAction::Jump(Jump::NextSlide));
+        assert_eq!(
+            actions[2].action,
+            ShapeAction::Hyperlink("https://example.com/two".into())
+        );
+        assert_ne!(actions[0].spid, actions[1].spid, "each shape names itself");
+    }
+
     #[test]
     fn metadata_round_trips() {
         let summary = office_oleps::Summary {
@@ -4053,6 +4242,7 @@ pub fn document(per_object: &[u32], style: &[u8], theme: &[u8], document_atom: &
         style,
         theme,
         document_atom,
+        &[],
     )
 }
 
@@ -4069,7 +4259,9 @@ pub struct DeckLists<'a> {
 /// A slide's `masterIdRef` has to name a *layout*, not the main master, so a
 /// deck that wants visible shapes lists both (docs/ppt.md §9.14). The atoms are
 /// `SlidePersistAtom` records, as built by [`slide_persist_atom_full`]; the notes
-/// ones carry `cPersist = 4` (docs §9.25).
+/// ones carry `cPersist = 4` (docs §9.25). `ex_objects` is the serialized
+/// `ExObjList` for the deck's hyperlink actions, empty when there are none
+/// (docs/ppt.md §9.31).
 pub fn document_with(
     per_object: &[u32],
     blips: &[(u32, u32)],
@@ -4077,6 +4269,7 @@ pub fn document_with(
     style: &[u8],
     theme: &[u8],
     document_atom: &[u8],
+    ex_objects: &[u8],
 ) -> Vec<u8> {
     const FONTS: [(&str, [u8; 4]); 3] = [
         ("\u{7b49}\u{7ebf}", [0x86, 0x00, 0x04, 0x02]),
@@ -4085,6 +4278,11 @@ pub fn document_with(
     ];
     let mut body = Vec::new();
     body.extend_from_slice(&ppt(1, 0, 0x03E9, document_atom));
+    // The `ExObjList` sits between the `DocumentAtom` and the `Environment`,
+    // where PowerPoint puts it (docs/ppt.md §9.31).
+    if !ex_objects.is_empty() {
+        body.extend_from_slice(ex_objects);
+    }
     body.extend_from_slice(&environment(&FONTS, style));
     body.extend_from_slice(&drawing_group_with(per_object, blips));
     body.extend_from_slice(&slide_list_with_text(1, lists.masters));

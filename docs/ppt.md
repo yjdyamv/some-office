@@ -2484,3 +2484,79 @@ slide 3 effects=1
 读回形状 id 落在正文那枚上）、`write::tests::a_slide_without_effects_has_no_timing_tree`、
 `write::tests::cloned_slides_each_get_their_own_cluster`。
 
+## 9.31 形状的单击动作（超链接与跳转）
+
+单击动作不是幻灯片级记录，而是**形状自己的**：`OfficeArtClientData`（`0xF011`）里多一条
+`MouseClickInteractiveInfoContainer`（`0x0FF2`，instance 0 = 单击、1 = 悬停），里面是一条
+16 字节的 `InteractiveInfoAtom`（`0x0FF3`，MS-PPT §2.6.10）：
+
+```text
+偏移 0   soundIdRef        u32   0 = 无声
+偏移 4   exHyperlinkIdRef  u32   指向 Document 里 ExObjList 的某条 ExHyperlink
+偏移 8   action            u8    InteractiveInfoActionEnum：3 跳转 / 4 超链接 / 7 命名放映
+偏移 9   oleVerb           u8
+偏移 10  jump              u8    InteractiveInfoJumpEnum：1 下一页 … 6 结束放映
+偏移 11  标志位            u8    fAnimated / fStopSound / fCustomShowReturn / fVisited 各 1 位
+偏移 12  hyperlinkType     u8    LinkToEnum：8 = URL（LT_Url），0xFF = 无（LT_Nil，跳转动作填它）
+偏移 13  unused            3 B
+```
+
+URL 动作还需要 Document 的配合：`ExObjList`（`0x0409`，插在 `DocumentAtom` 与
+`Environment` 之间）= `ExObjListAtom`（`0x040A`，`exObjIdSeed` ≥ 最大 id，实测写
+max+1）+ 每条 URL 一个 `ExHyperlink`（`0x0FD7`）：`ExHyperlinkAtom`（id）+ 两条
+`CString`（`0x0FBA`，instance 0 = friendly name、1 = target——PowerPoint 两处都写
+URL）。**跳转动作不需要 `ExObjList`**，原子自己就够。
+
+PowerPoint 自己有个怪癖：同一个 URL 它写**两条** `ExHyperlink`（id 1 和 4），形状引用
+第二条，第一条是孤儿（`samples/ms/action.ppt` 实测，`tools/tmp_action3.ps1` 生成）；
+`action.ppt`/`action2.ppt` 两份 donor 都如此。我们只写一条、id 从 1 连续编，
+PowerPoint 照样收——最小形式就够。
+
+```rust
+let slide = SlideSpec::new("Actions")
+    .with_auto_shape(
+        AutoShapeSpec::new(AutoShape::Rectangle, 180, 60)
+            .at(40, 120)
+            .text("example.com", 14)
+            .hyperlink("https://example.com/ppt"),
+    )
+    .with_auto_shape(
+        AutoShapeSpec::new(AutoShape::Oval, 180, 60).at(260, 120).jump(Jump::NextSlide),
+    );
+```
+
+自动形状模板本来**没有** `ClientData`，写入时现补一条 `F011`（放在 `ClientTextbox`
+之前——PowerPoint 自己的动作形状就是这个顺序）；已经有 `F011` 的形状（文字形状）则把
+动作容器插在最前，与动画容器同一条规矩（§9.29.3）。
+
+真 PowerPoint 2016 读回 `samples/written-actions.ppt`（`tools/check_actions.ps1`，逐形状
+读 `ActionSettings(ppMouseClick)`）：
+
+```text
+slide 1: shapes=3
+  [Rectangle 1] action=0 addr=[]
+  [矩形 3] action=7 addr=[https://example.com/ppt]
+  [椭圆 4] action=1 addr=[]
+slide 2: shapes=2
+  [Rectangle 1] action=0 addr=[]
+  [矩形 3] action=7 addr=[https://example.com/second]
+```
+
+`action=7` 是 COM 的 `ppActionHyperlink`、`action=1` 是 `ppActionNextSlide`——与
+PowerPoint 自己写的动作形状读回值一致。
+
+读侧 `Slide::actions`（`SlideAction { spid, action }`，URL 已按 `ExObjList` 解析）；
+`officedump info` 每张幻灯片末尾多一列：
+
+```text
+slide 1  offset 39982  persist Some(5) runs 3 notes 0 transition none animation none action #4098 url=https://example.com/ppt; #4099 jump NextSlide
+```
+
+dump 工具 `crates/officedump/examples/linkdump.rs`（`cargo run -q --example linkdump
+-p officedump -- FILE`）把 `ExObjList` 与每条形状的 `ClientData` 子树连 hex 一起打出来，
+本次测量的字节全部来自它。
+
+单测：`write::tests::a_shape_can_carry_a_click_action`（写读往返：两条 URL + 一条跳转，
+无动作的形状保持沉默）与 `tests::reads_the_click_actions_powerpoint_wrote`
+（`samples/ms/action.ppt`，微软自己写的动作）。
+
