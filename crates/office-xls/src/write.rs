@@ -34,7 +34,7 @@ pub use crate::{
     Align, Border, BorderStyle, BoxBorder, Cell, CellValue, ConditionOperator, Dxf, Fill, Pattern,
     RuleKind, VAlign,
 };
-pub use crate::chart::ChartKind;
+pub use crate::chart::{ChartKind, LegendPos};
 
 /// The corners of a range, in the order `ptgArea3d` stores them.
 trait Area {
@@ -2963,6 +2963,9 @@ pub struct ChartSpec<'a> {
     pub axis: Option<(f64, f64, f64)>,
     /// Whether to draw a legend (the series names in a box).
     pub legend: bool,
+    /// Where that legend sits; `None` keeps the kind's usual side — right for
+    /// most kinds, the corner for a pie.
+    pub legend_position: Option<LegendPos>,
     /// Whether to print each point's value next to it. The label block lives
     /// inside the series, so it comes from the template like the legend does.
     pub labels: bool,
@@ -2990,6 +2993,7 @@ impl<'a> ChartSpec<'a> {
             extra_series_names: Vec::new(),
             axis: None,
             legend: false,
+            legend_position: None,
             labels: false,
             label_format: None,
             at,
@@ -3063,6 +3067,14 @@ impl<'a> ChartSpec<'a> {
     /// Draw a legend, which shows the series name.
     pub fn legend(mut self) -> Self {
         self.legend = true;
+        self
+    }
+
+    /// Draw the legend at one of Excel's five preset positions, instead of the
+    /// kind's usual side.
+    pub fn legend_at(mut self, position: LegendPos) -> Self {
+        self.legend = true;
+        self.legend_position = Some(position);
         self
     }
 
@@ -3366,28 +3378,115 @@ const CHART_LABELS_FRAME: [u8; 32] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 /// The legend block: the `Legend` record with its rectangle, then its text
-/// block.
-const CHART_LEGEND_RECT: [u8; 20] = [
-    0x68, 0x0D, 0x00, 0x00, 0x6D, 0x08, 0x00, 0x00, 0x15, 0x02, 0x00, 0x00, 0xD8, 0x01, 0x00, 0x00,
-    0x07, 0x01, 0x12, 0x00,
-];
-const CHART_LEGEND_FRAME: [u8; 20] = [
-    0x05, 0x00, 0x01, 0x00, 0x68, 0x0D, 0x00, 0x00, 0x6D, 0x08, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00,
-    0x12, 0x00, 0x00, 0x00,
-];
+/// block. The frame and the `0x089D` payload come with the rectangle, grouped
+/// per preset position: the ordinal in that payload is the one thing Excel
+/// keeps about the position that geometry cannot say (`docs/xls.md` §33.10).
+/// A `0x089D` payload: the record's own id, a layout id Excel rewrites as it
+/// likes, the position's ordinal, then padding.
+const fn chart_legend_position(layout: u32, ordinal: u32) -> [u8; 60] {
+    let mut out = [0u8; 60];
+    out[0] = 0x9D;
+    out[1] = 0x08;
+    let l = layout.to_le_bytes();
+    out[12] = l[0];
+    out[13] = l[1];
+    out[14] = l[2];
+    out[15] = l[3];
+    let o = ordinal.to_le_bytes();
+    out[16] = o[0];
+    out[17] = o[1];
+    out[18] = o[2];
+    out[19] = o[3];
+    out
+}
+
+/// The size of the legend's box, in points: Excel lays out about thirty points
+/// of padding plus two per character of the longest entry, and eleven points
+/// per entry plus six.
+fn chart_legend_size(spec: &ChartSpec<'_>) -> (i32, i32) {
+    let names = std::iter::once(spec.series)
+        .chain(spec.extra_series_names.iter().map(String::as_str));
+    let longest = names.clone().map(|name| name.chars().count()).max();
+    let entries = names.count().max(1) as i32;
+    (30 + 2 * longest.unwrap_or(0) as i32, 6 + 11 * entries)
+}
+
+/// The legend's rectangle, its frame and the record naming the preset
+/// position, placed against the chart area's own frame.
+///
+/// The rectangle is in tenths of a point and says where the box sits; its
+/// frame says how big it is, in points (`docs/xls.md` §33.10). Left and right
+/// centre the box against the area's own height, top and bottom sit over its
+/// width, the corner crosses its top-right corner.
+fn chart_legend(
+    spec: &ChartSpec<'_>,
+    position: LegendPos,
+    area: [i32; 4],
+) -> ([u8; 20], [u8; 20], [u8; 60]) {
+    let [ax, ay, adx, ady] = area;
+    let (ax2, ay2) = (ax + adx, ay + ady);
+    let (wide, tall) = chart_legend_size(spec);
+    let (dx, dy) = (wide * 10, tall * 10);
+    // The two horizontal presets are the ones Excel recognizes from geometry
+    // alone, and only for the numbers a donor chart carries: a zero-width box
+    // whose frame is a six-unit band, 107 units above the area or 266 below it.
+    let (x, y, dx, dy) = match position {
+        LegendPos::Top => (ax + adx / 2 - 87, ay - 107, 0, 124),
+        LegendPos::Bottom => (ax + adx / 2 - 87, ay2 + 266, 0, 124),
+        LegendPos::Right => (ax2 + 60, ay + ady / 2 - dy / 2, dx, dy),
+        LegendPos::Left => (ax - dx - 90, ay + ady / 2 - dy / 2, dx, dy),
+        LegendPos::Corner => (ax2 + 60, ay - dy - 100, dx, dy),
+    };
+    let (fx, fy, fdx, fdy) = match position {
+        LegendPos::Top | LegendPos::Bottom => (x - 3, y, 0, 6),
+        _ => (x, y + 5, wide, tall),
+    };
+    // The flag word after the rectangle: the horizontal presets carry it
+    // differently from the ones anchored to a side.
+    let tail = match position {
+        LegendPos::Top | LegendPos::Bottom => [0x07u8, 0x01, 0x02, 0x00],
+        _ => [0x07, 0x01, 0x12, 0x00],
+    };
+    let (layout, ordinal) = match position {
+        LegendPos::Right => (0x08BC, 6),
+        LegendPos::Corner => (0x0D8E, 2),
+        LegendPos::Bottom => (0x093B, 0),
+        LegendPos::Top => (0x0572, 4),
+        LegendPos::Left => (0x08F8, 8),
+    };
+    let mut rect = [0u8; 20];
+    for (i, v) in [x, y, dx, dy].into_iter().enumerate() {
+        rect[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    rect[16..20].copy_from_slice(&tail);
+    let mut frame = [0u8; 20];
+    frame[0..4].copy_from_slice(&[0x05, 0x00, 0x01, 0x00]);
+    for (i, v) in [fx, fy, fdx, fdy].into_iter().enumerate() {
+        let at = 4 + i * 4;
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    (rect, frame, chart_legend_position(layout, ordinal))
+}
+
+/// The `x, y, dx, dy` a `0x1041` chart-area frame carries after its header.
+fn chart_area_rect(frame: &[u8]) -> [i32; 4] {
+    let mut out = [0i32; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let at = 2 + i * 4;
+        *slot = i32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
+    }
+    out
+}
+
+/// The legend's own text frame: the box's inner rectangle, which the column
+/// family, the area and the pie share.
 const CHART_LEGEND_INNER: [u8; 32] = [
     0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCB, 0xFF, 0xFF, 0xFF, 0x9B, 0xFF, 0xFF, 0xFF,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
-/// The scatter's legend sits slightly higher and closer to the plot.
-const CHART_LEGEND_RECT_SCATTER: [u8; 20] = [
-    0x3F, 0x0D, 0x00, 0x00, 0x60, 0x08, 0x00, 0x00, 0x3E, 0x02, 0x00, 0x00, 0xA1, 0x01, 0x00, 0x00,
-    0x07, 0x01, 0x12, 0x00,
-];
-const CHART_LEGEND_FRAME_SCATTER: [u8; 20] = [
-    0x05, 0x00, 0x01, 0x00, 0x3E, 0x0D, 0x00, 0x00, 0x5F, 0x08, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00,
-    0x12, 0x00, 0x00, 0x00,
-];
+
+/// The scatter's legend text frame sits slightly higher than the column
+/// family's: the legend's own box is the same one, only its text block moves.
 const CHART_LEGEND_INNER_SCATTER: [u8; 32] = [
     0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCB, 0xFF, 0xFF, 0xFF, 0xA7, 0xFF, 0xFF, 0xFF,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3571,7 +3670,7 @@ fn chart_substream(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, O
     // The chart-area and title frames: a pie's legend takes a corner bite out
     // of them, so the pie carries its own pair per case; the scatter's two
     // value axes give it its own pair.
-    rec(&mut out, 0x1041, &if scatter {
+    let area_frame: [u8; 18] = if scatter {
         if spec.legend { CHART_AREA_FRAME_SCATTER_LEGEND } else { CHART_AREA_FRAME_SCATTER }
     } else if pie {
         if spec.legend {
@@ -3587,7 +3686,8 @@ fn chart_substream(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, O
         }
     } else {
         CHART_AREA_FRAME
-    });
+    };
+    rec(&mut out, 0x1041, &area_frame);
 
     // The chart title's frame with its text, then the axes (unless a pie).
     let with_axes = !pie;
@@ -3696,22 +3796,20 @@ fn chart_substream(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, O
         rec(&mut out, 0x086B, &CHART_AREA_EXTRA);
     }
     if spec.legend {
-        // The legend's rectangle: the column family puts it on the right, a
-        // pie or doughnut in the corner, and the scatter slightly higher.
-        let (rect, frame, inner) = if scatter {
-            (
-                CHART_LEGEND_RECT_SCATTER,
-                CHART_LEGEND_FRAME_SCATTER,
-                CHART_LEGEND_INNER_SCATTER,
-            )
-        } else if pie {
-            (
-                [0x4Cu8, 0x0E, 0, 0, 0xD2, 0x03, 0, 0, 0x2B, 0x01, 0, 0, 0x0F, 0x0B, 0, 0, 0x07, 0x01, 0x12, 0x00],
-                [0x05u8, 0x00, 0x01, 0x00, 0x4A, 0x0E, 0, 0, 0xD2, 0x03, 0, 0, 0x16, 0x00, 0, 0, 0x6C, 0x00, 0, 0],
-                CHART_LEGEND_INNER,
-            )
+        // The legend's rectangle, its frame and the record naming the preset
+        // position: the column family puts it on the right, a pie or doughnut
+        // in the corner, unless the spec says otherwise.
+        let position = spec.legend_position.unwrap_or(if pie {
+            LegendPos::Corner
         } else {
-            (CHART_LEGEND_RECT, CHART_LEGEND_FRAME, CHART_LEGEND_INNER)
+            LegendPos::Right
+        });
+        let (rect, frame, position_record) =
+            chart_legend(spec, position, chart_area_rect(&area_frame));
+        let inner = if scatter {
+            CHART_LEGEND_INNER_SCATTER
+        } else {
+            CHART_LEGEND_INNER
         };
         rec(&mut out, 0x1015, &rect);
         rec(&mut out, 0x1033, &[]);
@@ -3723,6 +3821,7 @@ fn chart_substream(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, O
         rec(&mut out, 0x1051, &chart_format_link(label_ifmt));
         rec(&mut out, 0x1034, &[]);
         rec(&mut out, 0x1032, &[0, 0, 2, 0]);
+        rec(&mut out, 0x089D, &position_record);
         rec(&mut out, 0x1033, &[]);
         rec(&mut out, 0x1007, &CHART_TEXT_HEAD_B);
         rec(&mut out, 0x100A, &CHART_FONT_C);
@@ -5000,6 +5099,39 @@ here");
 
         let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
         assert!(crate::records(&stream).iter().any(|r| r.kind == crate::chart::REC_LEGEND));
+    }
+
+    #[test]
+    fn a_chart_can_pin_the_legend_to_each_preset_position() {
+        for position in [
+            LegendPos::Bottom,
+            LegendPos::Corner,
+            LegendPos::Top,
+            LegendPos::Right,
+            LegendPos::Left,
+        ] {
+            let cells = [Cell { row: 0, col: 0, xf: 0, value: CellValue::Number(1.0), runs: None }];
+            let charts = [ChartSpec::new(ChartKind::Column, (1, 6, 1, 1), (2, 0))
+                .series("Sales")
+                .legend_at(position)];
+            let bytes = write_workbook(&[SheetData::new("Data", &cells).with_charts(&charts)]);
+            let wb = crate::parse(&bytes).expect("parse back");
+            let chart = &wb.charts[0];
+            assert!(chart.legend, "{} draws one", position.name());
+            assert_eq!(chart.legend_pos, Some(position), "{} reads back", position.name());
+            // The record naming the position rides right after the legend's.
+            let stream = office_cfb::Cfb::parse(bytes).unwrap().stream("Workbook").unwrap().to_vec();
+            let records = crate::records(&stream);
+            let at = records
+                .iter()
+                .position(|r| r.kind == crate::chart::REC_LEGEND)
+                .expect("a Legend record");
+            assert!(
+                records[at..].iter().any(|r| r.kind == 0x089D),
+                "{} carries its position record",
+                position.name()
+            );
+        }
     }
 
     #[test]
