@@ -226,7 +226,7 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 | office-doc | `picture-data.bin`（PICF+SpContainer+FBSE+BLIP 全计算，名字/uid 自选） | Word 打开，inline 形状照认（doc.md §14.6） |
 | office-xls | `picture-frame.bin`、`picture-obj.bin`、`chart-obj.bin`（ftCmo/属性表自算；孤儿中文名丢弃）、`picture-bstore.bin`、`chart-group.bin`（本就无引用） | Excel 锚点/图表照常 |
 | office-xls | `chart-frame.bin`（F00A msoChart + 6 属性 + 自名 complex 尾） | Excel 两图照常 |
-| office-xls | 32 份 `chart-*.bin`（八种图 × 无图例/图例/标签/图例+标签）：子流改为按记录布局从零拼（`CHART_*` 常量，`chart_substream()`），不再有 donor 快照 | 六份样本在真 Excel 2016 里读回类型/标题/系列/轴/标签数字格式全部正确（xls.md §33.6、§33.10、§33.12） |
+| office-xls | 32 份 `chart-*.bin`（八种图 × 无图例/图例/标签/图例+标签）：子流改为按记录布局从零拼（`CHART_*` 常量，`chart_substream()`），不再有 donor 快照 | 八种图 × 无图例/图例/标签/图例+标签 共 32 份在真 Excel 2016 里读回：类型、图例、标签、`0.0%` 格式、标题、系列名、点数全部正确，且都能正常打开（xls.md §33.6、§33.10、§33.12）；同一张矩阵另有内存往返单测 |
 | office-ppt | 五个自动形状 + `picture-shape.bin` + 三个备注占位符（`shape_container()`：spt/属性表/锚点/F011/F00D 全计算，donor 中文名 → `"shape"`） | PowerPoint：AutoShapeType/锚点/文本/备注页全部一致 |
 | office-ppt | `emphasis-set.bin`/`exit.bin`/`path-move.bin`（0x1388 时间树的行为层，逐记录拼装） | 与 donor 逐字节比对，仅 spid 补丁位不同；产出文件与模板版完全一致（ppt.md §9.30） |
 | office-xls | `globals.bin`（测试专用字节比对基准）移到 `samples/ms/globals-donor.bin`，测试运行时读取 | 测试照常通过 |
