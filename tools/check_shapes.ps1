@@ -1,4 +1,4 @@
-# Read `samples/written-shapes.ppt` back with real PowerPoint and report the
+﻿# Read `samples/written-shapes.ppt` back with real PowerPoint and report the
 # auto shapes: type, preset geometry, position and fill colour.
 param([string]$Path = "samples/written-shapes.ppt")
 $ErrorActionPreference = "Stop"
@@ -21,6 +21,9 @@ try {
             $line += " w=" + [math]::Round($shape.Width, 1) + " h=" + [math]::Round($shape.Height, 1)
             if ($shape.Type -eq 1) {
                 $line += " fill=" + $shape.Fill.ForeColor.RGB + " filltype=" + $shape.Fill.Type
+                $line += " line=" + $shape.Line.ForeColor.RGB + " weight=" + [math]::Round($shape.Line.Weight, 2)
+                $line += " dash=" + $shape.Line.DashStyle + " visible=" + $shape.Line.Visible
+                $line += " fillvis=" + $shape.Fill.Visible
             }
             Write-Host $line
         }

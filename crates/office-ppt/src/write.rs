@@ -1485,7 +1485,7 @@ const TRIANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/triangle-sha
 const ARROW_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/arrow-shape.bin");
 
 /// An auto shape on a slide: a preset geometry, its size, position and fill.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoShapeSpec {
     pub kind: AutoShape,
     /// Size in points.
@@ -1496,11 +1496,35 @@ pub struct AutoShapeSpec {
     /// Fill colour as `0x00BBGGRR` (PowerPoint's `RGB`); `None` keeps the
     /// template's colour.
     pub colour: Option<u32>,
+    /// `false` draws the outline only; `None` keeps the template's fill.
+    pub filled: Option<bool>,
+    /// Outline colour as `0x00BBGGRR`; `None` keeps the template's outline.
+    pub line_colour: Option<u32>,
+    /// Outline width in points; `None` keeps the template's width.
+    pub line_width: Option<f32>,
+    /// `false` hides the outline; `None` keeps the template's outline.
+    pub line_drawn: Option<bool>,
+    /// `msoLineDashStyle` (`1` solid, `2` round dot, `3` square dot,
+    /// `4` dash, `5` dash dot, `6` long dash, `7` long dash dot,
+    /// `8` long dash dot dot, `9` system dash); `None` keeps the template's
+    /// dash.
+    pub line_dash: Option<u8>,
 }
 
 impl AutoShapeSpec {
     pub fn new(kind: AutoShape, width: i32, height: i32) -> Self {
-        AutoShapeSpec { kind, width, height, at: None, colour: None }
+        AutoShapeSpec {
+            kind,
+            width,
+            height,
+            at: None,
+            colour: None,
+            filled: None,
+            line_colour: None,
+            line_width: None,
+            line_drawn: None,
+            line_dash: None,
+        }
     }
 
     /// Place the shape's top-left corner at `x`, `y` points.
@@ -1514,19 +1538,89 @@ impl AutoShapeSpec {
         self.colour = Some(colour);
         self
     }
+
+    /// Draw the shape without a fill, outline only.
+    pub fn unfilled(mut self) -> Self {
+        self.filled = Some(false);
+        self
+    }
+
+    /// Draw the outline in `colour` (`0x00BBGGRR`).
+    pub fn line_colour(mut self, colour: u32) -> Self {
+        self.line_colour = Some(colour);
+        self
+    }
+
+    /// Draw the outline `width` points wide.
+    pub fn line_width(mut self, width: f32) -> Self {
+        self.line_width = Some(width);
+        self
+    }
+
+    /// Draw the shape without an outline.
+    pub fn no_line(mut self) -> Self {
+        self.line_drawn = Some(false);
+        self
+    }
+
+    /// Dash the outline, `msoLineDashStyle` numbering (`1` solid, `2` round
+    /// dot, `3` square dot, `4` dash, `5` dash dot, `6` long dash,
+    /// `7` long dash dot, `8` long dash dot dot, `9` system dash).
+    pub fn line_dash(mut self, dash: u8) -> Self {
+        self.line_dash = Some(dash);
+        self
+    }
+}
+
+/// A line width in points as `0x01cb` wants it: EMU, 12700 per point
+/// (measured: 1 pt `0x319c`, 1.5 pt `0x4a6a`, 2.25 pt `0x6f9f`, 4 pt `0xc670`).
+fn line_emr(points: f32) -> u32 {
+    (points.max(0.0) * 12700.0).round() as u32
+}
+
+/// The `(0x01ce, 0x01d7)` pair PowerPoint writes for an `msoLineDashStyle`
+/// (measured in `tools/dash2.ppt`: 1 solid none, 2 `5 1`, 3 `5 0`, 4 `6 0`,
+/// 5 `8 0`, 6 `4 0`, 7 `7 0`, 8 `9 0`, 9 `10 0`).
+fn dash_pids(dash: Option<u8>) -> (u32, u32) {
+    match dash {
+        None | Some(1) => (0, 0),
+        Some(2) => (5, 1),
+        Some(3) => (5, 0),
+        Some(4) => (6, 0),
+        Some(5) => (8, 0),
+        Some(6) => (4, 0),
+        Some(7) => (7, 0),
+        Some(8) => (9, 0),
+        Some(9) => (10, 0),
+        _ => (0, 0),
+    }
 }
 
 /// An auto shape: a filled preset `width` x `height` points, drawn at the
 /// top-left of the template's anchor (docs/ppt.md §9.28).
 ///
 /// The template carries the whole `SpContainer` — `FSP`, the `FOPT` property
-/// table (fill, line, geometry), the `ClientAnchor`, the client data and a
-/// zipped format blob — so only the shape id, the fill colour and the anchor's
-/// right/bottom edges change. The geometry preset is **not** a property: it
-/// lives in the `F122` blob, which is why there are two templates.
+/// table (fill, line), the `ClientAnchor` and the client data — so only the
+/// shape id, the anchor's right/bottom edges and a handful of property values
+/// change. The geometry preset is **not** a property (it lives in the `F122`
+/// blob PowerPoint writes, which we leave out), so there is one template per
+/// preset.
+/// Set or clear one bit of a little-endian `u32` held in four bytes.
+fn set_bit(bytes: &mut [u8], bit: u32, on: bool) {
+    let mut value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    value = if on {
+        value | (1 << bit)
+    } else {
+        value & !(1 << bit)
+    };
+    bytes.copy_from_slice(&value.to_le_bytes());
+}
+
 pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
     let (kind, width, height) = (spec.kind, spec.width, spec.height);
     let (colour, spec_at) = (spec.colour, spec.at);
+    let (filled, line_colour) = (spec.filled, spec.line_colour);
+    let (line_width, line_drawn, line_dash) = (spec.line_width, spec.line_drawn, spec.line_dash);
     let mut shape = kind.template().to_vec();
     let mut pos = 8;
     while pos + 8 <= shape.len() {
@@ -1541,20 +1635,98 @@ pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
         match record {
             // The `Sp` record: the shape id, then 4 bytes of flags.
             0xF00A => shape[pos + 8..pos + 12].copy_from_slice(&spid.to_le_bytes()),
-            // The property table is a run of `(pid, value)` pairs of 6 bytes;
-            // `0x0181` is the fill foreground colour. (The star's table also
-            // carries complex values whose payload sits after the pairs, but
-            // its `0x0181` comes before them, so a fixed 6-byte stride reaches
-            // every preset's colour — see docs/ppt.md §9.28.)
+            // The property table is a run of `(pid, value)` pairs of 6 bytes,
+            // then a complex-value payload. The five templates all carry the
+            // same line/fill pids (`0x0181` fill colour, `0x01bf` fill bit,
+            // `0x01c0` line colour, `0x01cb` line width, `0x01ce`/`0x01d7`
+            // dash, `0x01ff` line bit), so only the values change and no
+            // record ever resizes — see docs/ppt.md §9.28.2.
             0xF00B => {
                 let mut at = pos + 8;
                 let stop = (pos + 8 + len).min(shape.len());
                 while at + 6 <= stop {
                     let pid = u16::from_le_bytes([shape[at], shape[at + 1]]);
-                    if pid == 0x0181 {
-                        if let Some(colour) = colour {
-                            shape[at + 2..at + 6].copy_from_slice(&colour.to_le_bytes());
+                    match pid {
+                        0x0181 => {
+                            let value = match (filled, colour) {
+                                // `0x08000004` is PowerPoint's "no fill".
+                                (Some(false), _) => Some(0x0800_0000),
+                                (_, Some(colour)) => Some(colour),
+                                _ => None,
+                            };
+                            if let Some(value) = value {
+                                shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
+                            }
                         }
+                        // `0x01bf` bit 4 is "this shape is filled". Only the
+                        // bit is cleared for no fill — the rest of the word is
+                        // PowerPoint's and must survive.
+                        0x01bf => {
+                            if filled == Some(false) {
+                                set_bit(&mut shape[at + 2..at + 6], 4, false);
+                            }
+                        }
+                        // `0x01d6` (the "same fill as the background" bit some
+                        // presets carry) keeps PowerPoint drawing a solid fill
+                        // even with `0x01bf` bit 4 cleared, so drop it too.
+                        0x01d6 => {
+                            if filled == Some(false) {
+                                shape[at + 2..at + 6].copy_from_slice(&0u32.to_le_bytes());
+                            }
+                        }
+                        // `0x01ff` bit 3 is "this shape has a line", the same
+                        // way bit 4 of `0x01bf` is its fill.
+                        0x01ff => {
+                            if let Some(drawn) = line_drawn {
+                                set_bit(&mut shape[at + 2..at + 6], 3, drawn);
+                            }
+                            // PowerPoint keeps a dash pattern outside the
+                            // simple list: with no `0x01ce` the line is solid
+                            // whatever `0x01d6` says, so "dash 1" means both
+                            // are zero.
+                            if line_dash.is_some() {
+                                set_bit(&mut shape[at + 2..at + 6], 4, false);
+                            }
+                        }
+                        0x01c0 => {
+                            if let Some(line_colour) = line_colour {
+                                shape[at + 2..at + 6]
+                                    .copy_from_slice(&line_colour.to_le_bytes());
+                            }
+                        }
+                        0x01cb => {
+                            if let Some(width) = line_width {
+                                shape[at + 2..at + 6]
+                                    .copy_from_slice(&line_emr(width).to_le_bytes());
+                            }
+                        }
+                        0x01ce => {
+                            let (style, _) = dash_pids(line_dash);
+                            let value = match line_dash {
+                                Some(_) => style,
+                                None => u32::from_le_bytes([
+                                    shape[at + 2],
+                                    shape[at + 3],
+                                    shape[at + 4],
+                                    shape[at + 5],
+                                ]),
+                            };
+                            shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
+                        }
+                        0x01d7 => {
+                            let (_, extra) = dash_pids(line_dash);
+                            let value = match line_dash {
+                                Some(_) => extra,
+                                None => u32::from_le_bytes([
+                                    shape[at + 2],
+                                    shape[at + 3],
+                                    shape[at + 4],
+                                    shape[at + 5],
+                                ]),
+                            };
+                            shape[at + 2..at + 6].copy_from_slice(&value.to_le_bytes());
+                        }
+                        _ => {}
                     }
                     at += 6;
                 }
@@ -2740,6 +2912,53 @@ mod tests {
             "ellipse missing: {shapes:?}"
         );
         assert_eq!(shapes.len(), 3, "title plus the two auto shapes: {shapes:?}");
+    }
+
+    /// Every simple pid of a shape's first `F00B`, keyed by pid.
+    fn fopt_of(shape: &[u8]) -> std::collections::HashMap<u16, u32> {
+        let mut out = std::collections::HashMap::new();
+        for child in crate::records(shape, 8, shape.len()) {
+            if child.kind == ESCHER_FOPT {
+                let p = child.payload(shape);
+                for pair in p.chunks_exact(6) {
+                    out.insert(
+                        u16::from_le_bytes([pair[0], pair[1]]),
+                        u32::from_le_bytes([pair[2], pair[3], pair[4], pair[5]]),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Line colour, width and dash are pids `0x01c0`, `0x01cb`, `0x01ce`; "no
+    /// line" and "no fill" are bits of `0x01ff` and `0x01bf` — see
+    /// `docs/ppt.md` §9.28.2.
+    #[test]
+    fn a_shape_can_set_its_outline() {
+        let shape = auto_shape(
+            7,
+            AutoShapeSpec::new(AutoShape::Oval, 100, 50)
+                .line_colour(0x0000_FF00)
+                .line_width(2.0)
+                .line_dash(4),
+        );
+        let pids = fopt_of(&shape);
+        assert_eq!(pids[&0x01c0], 0x0000_FF00, "outline colour");
+        assert_eq!(pids[&0x01cb], 25_400, "2 pt is 25400 EMU");
+        assert_eq!(pids[&0x01ce], 6, "msoLineDashStyle 4 is pid 6");
+        assert_eq!(pids[&0x01d7], 0);
+        assert_eq!(pids[&0x01ff] & 0x08, 0x08, "bit 3 says there is a line");
+        assert_eq!(pids[&0x01bf] & 0x10, 0x10, "bit 4 says there is a fill");
+
+        let bare = fopt_of(&auto_shape(
+            8,
+            AutoShapeSpec::new(AutoShape::Oval, 100, 50).unfilled().no_line(),
+        ));
+        assert_eq!(bare[&0x0181], 0x0800_0000, "no fill colour at all");
+        assert_eq!(bare[&0x01bf] & 0x10, 0, "and the fill bit is off");
+        assert_eq!(bare[&0x01d6], 0, "the background-fill bit is off too");
+        assert_eq!(bare[&0x01ff] & 0x08, 0, "the line bit is off");
     }
 
     /// `(sp type, left, top, width, height, fill)` for every auto shape in the

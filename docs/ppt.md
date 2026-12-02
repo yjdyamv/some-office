@@ -1864,11 +1864,11 @@ F004 spid=0x3405 type=3 flags=0xa00  parts=F00A F00B F122 F010 F00D
 一致（§9.5）：
 
 ```text
-crates/office-ppt/templates/rectangle-shape.bin          218 B   msoShapeRectangle
-crates/office-ppt/templates/oval-shape.bin               224 B   msoShapeOval
-crates/office-ppt/templates/rounded-rectangle-shape.bin  230 B   msoShapeRoundedRectangle
-crates/office-ppt/templates/triangle-shape.bin           226 B   msoShapeIsoscelesTriangle
-crates/office-ppt/templates/arrow-shape.bin              226 B   msoShapeRightArrow
+crates/office-ppt/templates/rectangle-shape.bin          230 B   msoShapeRectangle
+crates/office-ppt/templates/oval-shape.bin               236 B   msoShapeOval
+crates/office-ppt/templates/rounded-rectangle-shape.bin  242 B   msoShapeRoundedRectangle
+crates/office-ppt/templates/triangle-shape.bin           238 B   msoShapeIsoscelesTriangle
+crates/office-ppt/templates/arrow-shape.bin              238 B   msoShapeRightArrow
 ```
 
 （`msoShape5pointStar` 也能画，但它**不能**省 `F122`：省掉之后 PowerPoint 读回
@@ -1918,6 +1918,89 @@ slide 2: shapes=4
 锚点四个边界与 `0x0181` 的填充值）与
 `write::tests::every_preset_has_its_own_template`（五种预设各一个，断言
 `AutoShape::preset()` 依次是 `1 / 5 / 9 / 7 / 33`）。
+
+### 9.28.2 轮廓与填充（`0x01bf` / `0x01ff` 的两个标志位）
+
+`colour` 只管填充色。轮廓的颜色、粗细、虚实，以及「无线条」「无填充」也都在
+同一张属性表里，但**开关位不在看起来该在的地方**：
+
+| 概念 | pid | 值 |
+|---|---|---|
+| 填充前景色 | `0x0181` | `0x00BBGGRR`；无填充写 `0x08000000` |
+| **有填充** | `0x01bf` | 第 4 位（`0x00000010`），`0x00100010` = 有填充有线条 |
+| 轮廓颜色 | `0x01c0` | `0x00BBGGRR` |
+| 轮廓粗细 | `0x01cb` | EMU，`1 pt = 0x319c`（= 12700），`2 pt = 0x6338` |
+| 虚线样式 | `0x01ce` + `0x01d7` | 见下表 |
+| **有线条** | `0x01ff` | 第 3 位（`0x00000008`），`0x00080008` = 有线条 |
+| 背景填充位 | `0x01d6` | 1 = 跟随背景；无填充时要一并清 0 |
+
+最容易踩的两个坑：
+
+1. **「有线条」不是 `0x01bf` 的低半字。** 早先的实现把 `0x01bf` 从
+   `0x00100010` 改成 `0x00100000` 当「无线条」，PowerPoint 读回一律
+   `Line.Visible = -1`（照旧画线）。真正的开关是 `0x01ff` 的第 3 位。
+2. **「无填充」不只是颜色变灰。** 光把 `0x0181` 写成 `0x08000000`，PowerPoint
+   仍报 `Fill.Visible = -1`，`Fill.ForeColor.RGB` 读回 `16777215`（白）。必须同时
+   清掉 `0x01bf` 的第 4 位；`0x01d6`（部分模板带）也要清，否则形状内部仍是
+   背景色块。
+
+虚线是 `0x01ce`（主样式）与 `0x01d7`（是否加粗段）两两配对，
+`msoLineDashStyle` 1..9 实测为：
+
+| COM `DashStyle` | `0x01ce` | `0x01d7` |
+|---|---|---|
+| 1 实线 | 0（或省略两个 pid） | 0 |
+| 2 圆点 | 5 | 1 |
+| 3 方点 | 5 | 0 |
+| 4 短划线 | 6 | — |
+| 5 点划线 | 8 | — |
+| 6 长点划线 | 4 | — |
+| 7 长点划线点 | 7 | — |
+| 8 长划线 | 9 | — |
+| 9 长划线点 | 10 | — |
+
+（`—` 表示 PowerPoint 只写 `0x01ce`；我们模板里两个 pid 都有，写 0 即可。）
+
+```rust
+use office_ppt::write::{AutoShape, AutoShapeSpec};
+
+let slide = SlideSpec::new("Outlines")
+    .with_auto_shape(
+        AutoShapeSpec::new(AutoShape::Rectangle, 120, 60)
+            .at(40, 120)
+            .colour(0x0000_FF00)          // 绿色填充
+            .line_colour(0x00_0000_FF)    // 红色轮廓
+            .line_width(3.0),             // 3 pt
+    )
+    .with_auto_shape(
+        AutoShapeSpec::new(AutoShape::Oval, 120, 60).at(360, 120).no_line(),
+    )
+    .with_auto_shape(
+        AutoShapeSpec::new(AutoShape::Oval, 120, 60)
+            .at(40, 240)
+            .unfilled()
+            .line_colour(0x0000_FF00)
+            .line_width(2.0),
+    );
+```
+
+`line_width` 收的是磅值，写进 `0x01cb` 前乘 12700；`line_dash` 收 `msoLineDashStyle`
+的 1..9。真 PowerPoint 2016 读回 `samples/written-outlines.ppt`
+（`tools/check_shapes.ps1`）：
+
+```text
+  [矩形 3]  auto=1 fill=65280    filltype=1 line=255      weight=3   dash=1 visible=-1 fillvis=-1
+  [矩形 3]  auto=1 fill=65280    filltype=1 line=255      weight=1.5 dash=4 visible=-1 fillvis=-1
+  [椭圆 4]  auto=9 fill=65280    filltype=1 line=3351556  weight=1.5 dash=1 visible=0  fillvis=-1
+  [椭圆 4]  auto=9 fill=255      filltype=1 line=65280    weight=2   dash=1 visible=-1 fillvis=0
+  [三角形]  auto=7 fill=65280    filltype=1 line=3351556  weight=6   dash=2 visible=-1 fillvis=-1
+```
+
+第三行 `visible=0` 是 `no_line()`，第四行 `fillvis=0` 是 `unfilled()`，其余全为
+`-1`（有）。`line=3351556` 是模板默认的 `0x00332404`（深灰），没设轮廓色时沿用。
+
+单测 `write::tests::a_shape_can_set_its_outline`（解析 `F00B` 的简单属性，断言
+`0x01c0` / `0x01cb` = 25400 / `0x01ce` = 6 以及两个标志位）。
 
 ## 9.29 形状的出场动画（`AnimationInfoAtom`）
 

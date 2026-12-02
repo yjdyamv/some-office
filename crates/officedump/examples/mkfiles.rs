@@ -1107,6 +1107,47 @@ fn main() {
         println!("samples/written-shapes.ppt ({} bytes)", bytes.len());
     }
 
+    // One shape per outline/fill option, so real PowerPoint can report them.
+    {
+        let slides = vec![SlideSpec::new("Outlines")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 120, 60)
+                    .at(40, 120)
+                    .colour(0x0000_FF00)
+                    .line_colour(0x00_0000_FF)
+                    .line_width(3.0),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 120, 60)
+                    .at(200, 120)
+                    .colour(0x0000_FF00)
+                    .line_dash(4),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 120, 60)
+                    .at(360, 120)
+                    .colour(0x0000_FF00)
+                    .no_line(),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 120, 60)
+                    .at(40, 240)
+                    .unfilled()
+                    .line_colour(0x00_00FF_00)
+                    .line_width(2.0),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Triangle, 120, 60)
+                    .at(200, 240)
+                    .colour(0x0000_FF00)
+                    .line_width(6.0)
+                    .line_dash(2),
+            )];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-outlines.ppt", &bytes).unwrap();
+        println!("samples/written-outlines.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![
