@@ -2405,46 +2405,54 @@ A10: left=0     top=111.86 w=102.86 h=62.14  text=[tall box]
 `lib::tests::reads_the_comment_boxes_excel_anchored`（读
 `samples/ms/comment-boxes.xls`，四个框的角逐一核对）。
 
-## 33. 图表：模板 + 打补丁
+## 33. 图表：按记录布局算出来
 
 图表不是「几条记录」能拼出来的：Excel 2016 写一份折线图会在子流里放近九千
-字节，其中一大半是带 XML 的 2007 扩展记录（`0x08A4`/`0x08A5`/`0x08A6` …），
-手写不现实。这里的做法是**先让 Excel 自己写一份，剥掉扩展记录存成模板，
-再按需打补丁**。
+字节，其中一大半是带 XML 的 2007 扩展记录（`0x08A4`/`0x08A5`/`0x08A6` …）。
+这些记录 Excel 并不需要（剥掉后类型、标题、系列名、数据照样读得回来，文件
+小 80%），所以写入器不留任何 donor 快照：`chart_substream()` 直接按 kind 拼
+出子流，每一段的字节是 `write.rs` 里的 `CHART_*` 常量数组。
 
-### 33.1 模板从哪来
+### 33.1 布局是实测出来的
 
-`crates/officedump/examples/mkcharttpl.rs` 从 `tools/donor-<kind>.xls`（Excel
-2016 用 COM 造，每种图一份：sheet `Data`、A1 `Month`、B1 `Sales`、A2:B7 六行
-数据、一张嵌入图表）里切出六份模板，存进 `crates/office-xls/templates/`。
-donor 本身不入库（每份二十多 KB，而且只是 Excel 的输出），要重建模板就用
-`AddChart2`/`ChartType` 造一批同名文件再跑这个 example：
+早先的版本把 Excel 写出的子流剪成 `crates/office-xls/templates/chart-*.bin`，
+再在模板上改引用和文字。模板文件已经删掉了，但**记录布局仍然来自 donor 的实测**：
+`tools/` 里的一次性脚本用 COM 造 donor（sheet `Data`、A1 `Month`、B1 `Sales`、
+A2:B7 六行数据、一张嵌入图表），`officedump` 的 `xlsrecs` example 把子流逐条
+导出（kind、长度、字节），常量就照这份清单抄。要重建 donor 可以用
+`AddChart2`/`ChartType` 造同名文件。
 
-| 文件 | 内容 | 字节 |
+子流的骨架每种图都相同（只有个别记录分 kind）：
+
+| 段 | 记录 |
+| --- | --- |
+| 头 | `0x0809`(`BOF dt=0x0020`) `0x0014` `0x0015` `0x0083` `0x0084` `0x0026` `0x0027` `0x0028` `0x0029` `0x00A1` `0x0033` `0x0012` `0x00EC` |
+| 图表区 | `0x1001` `0x1002` `0x1033` `0x00A0` `0x1064` `0x1032` `0x1033` `0x1007` `0x100A` `0x1034` |
+| 系列 | `0x1003` … `0x1051`(值) `0x1051`(类别) `0x1051`(结束) `0x1006` `0x1033` `0x105F` `0x1007` `0x100A` `0x100B` [`0x1066`] `0x1009` [`0x100C`] `0x1034` `0x1045` |
+| 两根轴 | `0x1044` `0x1024` `0x1025` `0x1033` `0x104F` `0x1026` `0x1051` `0x1034` ×2，`0x1046` `0x1041` `0x1033` `0x104F` `0x101D` … |
+| 图例 | `0x1015` `0x1033` `0x104F` `0x1025` `0x1033` …（只有 `.legend()`） |
+| 绘图区/标题 | `0x1025` `0x1033` `0x104F` `0x1026` `0x1051` `0x100D` … `0x1027` |
+| 缓存 | `0x0200` `0x1065`×3 `0x000A`（自带数据时是真的 `DataFormat` 组） |
+
+`0x1007` 是「线/文字格式」，`0x100A` 是「填充 + 字体」，两者成对出现；`0x1066`
+是系列的属性包（`FOPT`），折线图不带它。折线图和雷达图的「系列默认」是另一组
+值（`CHART_TEXT_HEAD_LINE`/`CHART_FONT_LINE`/`CHART_AXES_INFO_LINE`）：填上
+别的面板那组，Excel 会把折线图读成 `xlLineMarkers`（`type=65` 而不是 `4`）。
+
+### 33.2 写侧填哪几处
+
+布局是死的，变的是这几处：
+
+| 记录 | 位置 | 写成 |
 | --- | --- | --- |
-| `chart-line.bin` | 折线图子流（`BOF dt=0x0020` … `EOF`） | 1519 |
-| `chart-column.bin` | 柱形图 | 1789 |
-| `chart-bar.bin` | 条形图 | 1789 |
-| `chart-pie.bin` | 饼图 | 3595 |
-| `chart-area.bin` | 面积图 | 1805 |
-| `chart-doughnut.bin` | 圆环图 | 3595 |
-| `chart-frame.bin` | 工作表里的 `MSODRAWING` 图表框 | 192 |
-| `chart-obj.bin` | `Obj`（`ot=0x05` = 图表） | 26 |
-
-剥掉的记录：`0x0850, 0x0852, 0x0853, 0x0856, 0x089C, 0x089D, 0x089E, 0x08A4,
-0x08A5, 0x08A6, 0x08A7`。剥完 Excel 仍然完全接受（类型、标题、系列名、数据
-全都读得回来），只是文件小了 80%。
-
-### 33.2 打哪三处补丁
-
-模板里的引用和文字都是 donor 的，写入时要改三样：
-
-| 记录 | 位置 | 改成 |
-| --- | --- | --- |
-| `0x1003`（`Chart`） | `body[4..6]` 与 `body[6..8]` | 系列点数（两处都要） |
-| `0x1051`（`SIIndex`） | `body[0] == 0x01` 的尾部 `Ref8U` | 值范围 |
-| `0x1051` | `body[0] == 0x02` | 类别范围；不给类别时保留模板里 8 字节占位 |
+| `0x1003`（`Chart`） | `body[0]` | `0x03` 带类别缓存、`0x01` 只有值 |
+| `0x1003` | `body[4..6]` / `body[6..8]` | 类别数 / 点数 |
+| `0x1051`（`body[0] == 0x01`） | 尾部 `Ref8U` | 值范围 |
+| `0x1051`（`body[0] == 0x02`） | 尾部 `Ref8U` | 类别范围；没有类别时是 8 字节占位 |
+| `0x1051`（`body[0] == 0x00`，8 字节） | 整条 | 标签的 `ifmt`（`chart_format_link`）；无格式时是 `00 01 00 00 00 00 00 00` |
 | `0x100D`（`SeriesText`） | 第 1 条 / 第 2 条 | 系列名 / 图表标题 |
+| `0x1001`/`0x1002` | 刻度字段 | `.axis(min, max, major)`，同时清掉「自动」位 |
+| `0x0200` + 缓存 | 整组 | `.inline_values(...)` 时换成真的 `DataFormat` 组 |
 
 `Ref8U` 的字段序是 `rwFirst, rwLast, colFirst, colLast`（0 基），和 `.xls`
 里别处的 `Ref8U` 一致；文本是 `00 00 | cch | 01 | UTF-16`。
@@ -2458,9 +2466,9 @@ Excel 的图表工作表**没有自己的 `WINDOW2` 与 `EOF`**：`Obj` 之后�
 
 ### 33.4 两个不在图表记录里的前提
 
-这两条是打补丁之外、但少一条 Excel 就不收（或收下后显示错）的：
+这两条不在子流里、但少一条 Excel 就不收（或收下后显示错）：
 
-1. **`FONT` 表要够长。** 图表的记录里带着模板来源工作簿的字体索引，我们的
+1. **`FONT` 表要够长。** 图表的记录里带着字体索引，我们的
    表只有四个基础字体，索引越界时 Excel 直接判文件损坏。有图表时把 `FONT`
    补齐到 `CHART_FONT_SLOTS`（24）条，多出来的用第一张脸复制。
 2. **`SUPBOOK` + `EXTERNSHEET` 要有。** 系列的点通过 `ixti` 解析到工作表；
@@ -2520,9 +2528,9 @@ Excel 不会把所有框塞进同一条 `MSODRAWING`。它的排法是：
 字节多：多出来的部分就是后面的框。写成一个容器时 Excel 不报错，但只画第一
 张图；把每个框都塞进第一个容器、长度又不留余量，则直接判文件损坏。
 
-还有一处容易踩：模板子流的 `EOF` **之后**还跟着工作表的收尾记录
+还有一处容易踩：图表子流的 `EOF` **之后**还跟着工作表的收尾记录
 （`WINDOW2`/`SELECTION`/`EOF`）。一张图时它正好收尾，两张图时它会把第二
-个框和图表挡在外面，所以要按 `EOF` 把模板切成两段：前段属于图表，后段等所
+个框和图表挡在外面，所以要按 `EOF` 把子流切成两段：前段属于图表，后段等所
 有图表写完再补一次。
 
 真 Excel 读回两张（折线 + 柱形，同一份数据）：
@@ -2616,39 +2624,35 @@ LegendPos::classify(area, legend)  // [x, y, dx, dy] 各 4 个 i32
 这条判据在 `samples/ms/chart-legends.xls`（Excel 用
 `$ch.Legend.Position = -4107 / 2 / -4160 / -4131 / -4152` 建的五张图 + 一张默认
 图）上 6/6 命中，判出来的名字就是图标题里的 `LEG-<position>`；`samples/ms/charts.xls`
-的五张图、我们自己的四个模板也都是 `Right`。
+的五张图、我们自己写出的文件也都是 `Right`。
 
 另一个「像是位置」的字段是 `0x089D`（60 字节的 `FrtHeaderOld`）里的
 `ordinal`：Excel 2016 给 `Corner`/`Top`/`Right`/`Left` 分别写 2/4/6/8，而
 `Bottom` 写 0——**和无关记录里的 0 撞车**，所以它只能当兜底：只有当图例记录在、
-图区框不在时才用它，否则一律 `Right`（我们自己的模板就没有哪怕一条 `0x089D`）。
+图区框不在时才用它，否则一律 `Right`（我们写出的子流里没有哪怕一条 `0x089D`）。
 README 以前写的「不读图例位置」到此为止。
 
-写侧画图例：`ChartSpec::legend()`。图例不能凭空插进无图例的模板——它是
+写侧画图例：`ChartSpec::legend()`。图例块不能只插一条 `0x1015`：
 
 ```
 1015 | 1033 | 104F | 1025 | 1033 | 104F | 1026 | 1051(8) | 1034 | 1032 00 00 02 00
 ```
 
-而它的收尾 `1034` 与绘图区（`1033` 开、`1034` 收）交错，切不出平衡的块；只插
-一条 `0x1015` 时 Excel 接受、`HasLegend` 也回 `True`，但一个条目也没有（空
-框）。所以**按图表类型各切一份带图例的模板**：
-`crates/office-xls/templates/chart-<kind>-legend.bin`，由
-`examples/mklegendtpl.rs` 从一个「六种图各一张、都 `HasLegend = $true`、标题
-`LEGEND-<KIND>`」的 donor（`tools/legend-charts.xls`，不入库）切出来，剥掉
-2007 扩展记录，并把 donor 里最后一张图之后的「工作表收尾记录」接在每份模板
-后面（一张图的工作簿也要有这段）。
+它的收尾 `1034` 与绘图区（`1033` 开、`1034` 收）交错，只插一条 `0x1015` 时
+Excel 接受、`HasLegend` 也回 `True`，但一个条目也没有（空框）。所以有图例时
+整块写出（`0x1015` 矩形、`0x104F` 框、`0x1025` 内框、收尾 `0x1034`）；饼图和
+圆环图用另一组常量——Excel 自己给它们在角落放图例，其余在右边（见下）。
 
 带图例时**文本对象仍是两条**，顺序不变：系列名（无文本框）在前、图表标题
 （有 `104F` 文本框）在后——图例里的条目文字直接取系列名，不是第三条 `100D`。
-所以写入器「第 1 条系列名、第 2 条标题」的打补丁规则不用改。
+所以写入器「第 1 条系列名、第 2 条标题」的换文本规则不用改。
 
 真 Excel 2016 读回 `samples/written-chart.xls` 第二张图：
 `haslegend=True legendentries=1 axis=[0..70/10]`，与 Excel 自己写的 donor
 （`count=1`）一致；`LegendEntry.Name` 在两边都读回空串（Excel 不在那里求值），
 所以条目名是借系列名文本验证的。
 
-**图例位置只能读，不能写**。模板里的图例框是切 donor 时那一份的几何：柱形、
+**图例位置只能读，不能写**。图例框是常量里固化的 donor 几何：柱形、
 折线、条形的图例在右边，饼图、圆环图在**角落**（Excel 自己建图时的默认值），
 这正是上面 `legend_pos` 判出来的东西——写入器不提供「把图例挪到顶部」的开关。
 
@@ -2662,8 +2666,8 @@ README 以前写的「不读图例位置」到此为止。
   （连同 `0x0850`/`0x0856`/`0x089C`/`0x08A4`/`0x08A5`/`0x08A6`，共 11 种）整族
   删掉，它就和我们的输出一样读回 `-4161`。
 
-我们写出来的图之所以是 `-4161`，就因为切模板时把这些记录**扔了**
-（`crates/officedump/examples/mklegendtpl.rs` 里的 `DROP` 表）。把 Excel 那份
+我们写出来的图之所以是 `-4161`，就因为这些记录压根没写
+（`mklegendtpl.rs` 当年切 donor 时把它们扔掉了）。把 Excel 那份
 完整的图表子流整块换进 `chart-column-legend.bin` 能逐字节复现 donor（除了格子和
 标题文字），**Excel 仍然报「Office 检测到文件中的问题」**——和 §33.11 旁边那节
 「坐标轴标题」是同一个根子：`0x089x` 这族记录里的字体/格式编号指向 globals 里的
@@ -2699,19 +2703,11 @@ tools/dl-plain.xls: line "LABELS" series=["Sales"] data=B2:B7 legend labels
 `None` 当成「标签没有格式」。写侧同理只接受自定义格式串
 （`ChartSpec::label_format`），因为内建格式在文件里根本没地方落脚。
 
-#### 写侧：标签块也在模板里，格式是另一条 `FORMAT`
+#### 写侧：标签块和它的格式
 
-数据标签的块（`0x100C` + 那条 8 字节 `0x1051`）**长在系列内部**，和图例一样不能
-凭空插进模板：插进去 Excel 要么忽略、要么把文件判坏。所以按「有没有标签」再切
-一层模板，`examples/cuttemplate.rs` 加 `--labels`：
-
-```console
-$ cargo run -q -p officedump --example cuttemplate --       tools/donor-column-labels.xls column --labels
-$ cargo run -q -p officedump --example cuttemplate --       tools/donor-column-legend-labels.xls column --legend --labels
-```
-
-得到 `chart-<kind>-labels.bin` 与 `chart-<kind>-legend-labels.bin`（八种图各一份，
-1589…3867 字节）。写入器走 `ChartSpec::labels()` / `ChartSpec::label_format("0.0%")`：
+数据标签的块是「`0x100C` + 一条 8 字节 `0x1051`」，分在**两处**：
+`0x100C` 长在系列内部（收尾 `0x1034` 之前），那条 `0x1051` 落在末尾标题块的
+`0x1027` 之后。两处都是常量，`ChartSpec::labels()` 各写一段：
 
 ```rust
 ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (6, 0))
@@ -2720,10 +2716,15 @@ ChartSpec::new(ChartKind::Column, (1, 3, 1, 1), (6, 0))
     .labels()
 ```
 
+`0x100C` 必须在系列收尾的 `0x1034` **之前**（Excel 的顺序是
+`1009, 100C, 1034, 1045`）；写在后面 Excel 读得下文件，但回 `labels=False`。
+
 **数字格式要两条记录**：`label_format()` 把格式串加进工作簿的 `FORMAT` 表
-（`ifmt = 164 + 序号`，与单元格数字格式同一张表），再把图表里那条 8 字节
-`0x1051` 改成 `00 01 01 00 <ifmt> ...`。只改图表不写 `FORMAT`，Excel 拿不到格式
-串，标签退回 General。
+（`ifmt = 164 + 序号`，与单元格数字格式同一张表），再把图表里**每一条** 8 字节
+`0x1051` 槽写成 `00 01 01 00 <ifmt> ...`（`chart_format_link`）。只改系列里
+那一条不够，Excel 仍回 `numfmt=[General]`——这是从 donor 记录里数出来的：带
+标签的图有五个这种槽（系列、两处轴默认文本、标题文本、末尾标签块），Excel 全
+写了同一个 `ifmt`。
 
 真 Excel 2016 读回 `samples/written-chart-labels.xls`：
 
@@ -2734,9 +2735,9 @@ chart 2: type=57 hastitle=True haslegend=True … title=[WRITER-LABEL-FORMAT]
   series 1: … labels=True numfmt=[0.0%]
 ```
 
-**切 donor 的坑**：`ChartObjects().Add()` 建出来的图 **默认带图例**
+**造 donor 的坑**：`ChartObjects().Add()` 建出来的图 **默认带图例**
 （`HasLegend = True`），脚本里若只在需要时写 `HasLegend = $true`，两份 donor 会
-一模一样（切出来的 `-labels` 与 `-legend-labels` 模板也逐字节相同）。要显式
+一模一样（两份 donor 切出来的子流也逐字节相同）。要显式
 `$ch.HasLegend = $legend`。
 
 单测：`chart::tests::legend_and_data_labels_are_presence_flags`、
@@ -2798,21 +2799,21 @@ chart 2: type=57 hastitle=True haslegend=True … title=[WRITER-LABEL-FORMAT]
 | `2` | **X 值**（`XValues`） | `01 00 06 00 00 00 00 00` = 行 1..6、列 0..0 |
 
 这与「`id = 1` 是值、`id = 2` 是类别」的既有规则一致，所以写侧不用为散点图加
-分支：`ChartSpec::categories(...)` 指向 X 那一列即可。模板按 §33.1 的办法从
-Excel 写的散点图 donor 切：
+分支：`ChartSpec::categories(...)` 指向 X 那一列即可。
 
-```console
-$ cargo run -q -p officedump --example cuttemplate -- tools/donor-scatter.xls scatter
-chart-scatter.bin 1780 bytes
-$ cargo run -q -p officedump --example cuttemplate -- tools/donor-scatter-legend.xls scatter --legend
-chart-scatter-legend.bin 1974 bytes
-```
+记录布局上散点图和别的图也不同：两根轴的内框是负偏移（`cb ff ff ff a7 ff
+ff ff`，别的图是 `cf`/`b0`），图表区、标题、绘图区的框也不一样，所以它另有一
+组常量：`CHART_RECT_SCATTER`、`CHART_AREA_FRAME_SCATTER`、
+`CHART_TITLE_FRAME_SCATTER`、`CHART_PLOT_FRAME_SCATTER`、
+`CHART_TITLE_FRAME_2_SCATTER`、`CHART_AXES_INFO_SCATTER`、`CHART_FONT_B_SCATTER`，
+以及带图例时的 `CHART_LEGEND_RECT_SCATTER`/`CHART_LEGEND_FRAME_SCATTER`/
+`CHART_LEGEND_INNER_SCATTER` 与 `_LEGEND` 版本的框。拿别的图的框填进去 Excel
+照样能开，但轴内框会多出正偏移，`0x1024` 的第二个字也从 `03` 回落到 `02`。
 
-`cuttemplate` 与 `mkcharttpl` 有一处必须做的事：**图表子流的 `EOF` 之后还要把
-工作表的收尾记录一起带上**（`WINDOW2`、`SELECTION`、`EOF`）。带图表的工作表
-自己不写 `WINDOW2`/`EOF`（§33.3），全靠模板带过来；第一版切模板时在 `EOF` 处
-停手，写出的散点图 Excel 报「无法读取文件」，而把同一段子流拼进 donor 却正常
-——差别就在这几条收尾记录上。
+**图表子流的 `EOF` 之后还有工作表的收尾记录**（`WINDOW2`、`SELECTION`、`EOF`）：
+带图表的工作表自己不写 `WINDOW2`/`EOF`（§33.3），所以 `chart_substream` 把这段
+单独交回，等所有图表写完再补一次。少了它 Excel 报「无法读取文件」——第一版
+在 `EOF` 处停手就踩的这个坑。
 
 真 Excel 2016 读回 `samples/written-scatter.xls`：
 
@@ -2833,21 +2834,16 @@ chart 2: type=-4169 hastitle=True haslegend=True  legendentries=1
 
 雷达图的图表组记录是 `RadarChart`（`0x103E`，4 字节），`xlRadar` 写出来就这一条
 ——没有 `0x1018`，也没有散点图那种 `0x1017` 伴生记录。数据引用与折线图相同
-（`id = 1` 值、`id = 2` 类别），所以写侧只是多一个模板：
+（`id = 1` 值、`id = 2` 类别），所以写侧不用为它加分支；它和折线图共用
+`CHART_*_LINE` 那组系列默认值（§33.1），只是雷达图带 `0x1066`、折线图不带。
 
-```console
-$ cargo run -q -p officedump --example cuttemplate -- tools/donor-radar.xls radar
-chart-radar.bin 1505 bytes
-$ cargo run -q -p officedump --example cuttemplate -- tools/donor-radar-legend.xls radar --legend
-chart-radar-legend.bin 1699 bytes
-```
-
-真 Excel 2016 读回 `samples/written-radar.xls`（`-4151` 是 `xlRadar`）：
+真 Excel 2016 读回 `samples/written-radar.xls`（`81` 是 `xlRadarMarkers`，
+Excel 给雷达图的默认值）：
 
 ```
-chart 1: type=-4151 hastitle=True haslegend=False axis=[0..60/20]
+chart 1: type=81 hastitle=True haslegend=False axis=[0..60/10]
   title=[WRITER-RADAR]  series 1: name=[Sales] values=[10,20,30,40,50,60] cats=[M2,M3,M4,M5,M6,M7]
-chart 2: type=-4151 hastitle=True haslegend=True legendentries=1
+chart 2: type=81 hastitle=True haslegend=True legendentries=1
 ```
 
 单测：`chart::tests::a_radar_group_is_its_own_kind`、
@@ -2888,7 +2884,7 @@ chart 2: type=-4151 hastitle=True haslegend=True legendentries=1
 `[3.1869E+231, 5.869E+250, 1.1293E+217, 1.7247E+212]`——这四个数正是
 `"alpha"` 的字节被当双精度解释（`05 00 01 61 00 6c 00 70` = `0x70006c0061010005`）。
 把同一个文件的 `0x1003` 首字节从 `1` 改成 `3`，类别立刻变成
-`alpha, beta, gamma, delta`。模板里的 `0x1003` 是 `0x01`，所以自带的数一旦
+`alpha, beta, gamma, delta`。常量里的 `0x1003` 是 `0x01`，所以自带的数一旦
 带类别，写侧必须把首字节改掉。
 
 同理，`0x1051` 的标志字节要说这个槽**有没有**缓存：`0x01` = 有，`0x00` = 空槽

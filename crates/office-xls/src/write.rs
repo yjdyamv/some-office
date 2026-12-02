@@ -35,9 +35,6 @@ pub use crate::{
     RuleKind, VAlign,
 };
 pub use crate::chart::ChartKind;
-use crate::chart::{
-    REC_BEGIN, REC_CHART_LINK, REC_END, REC_SERIES, REC_SERIES_TEXT, REC_VALUE_AXIS,
-};
 
 /// The corners of a range, in the order `ptgArea3d` stores them.
 trait Area {
@@ -168,7 +165,6 @@ const REC_DEFCOLWIDTH: u16 = 0x0055;
 /// Chart substream only: the literal-data header and its three blocks
 /// (`docs/xls.md` §33.14). They reuse `DIMENSIONS`/`NUMBER`/`LABEL` ids, which
 /// is why they live under their own names here.
-const CHART_REC_DATA_FORMAT: u16 = 0x0200;
 const CHART_REC_CACHED_VALUE: u16 = 0x0203;
 const CHART_REC_CACHED_LABEL: u16 = 0x0204;
 const CHART_REC_DATA_SOURCE: u16 = 0x1065;
@@ -2762,7 +2758,7 @@ fn picture_frame(spec: &PictureSpec<'_>, spid: u32, pib: u32) -> Vec<u8> {
     // orphaned ten-byte name tail that nothing pointed at, dropped here).
     sp.extend_from_slice(&[0x83u8, 0x00, 0x0B, 0xF0]);
     sp.extend_from_slice(&48u32.to_le_bytes());
-    let mut prop = |sp: &mut Vec<u8>, pid: u16, value: u32| {
+    let prop = |sp: &mut Vec<u8>, pid: u16, value: u32| {
         sp.extend_from_slice(&pid.to_le_bytes());
         sp.extend_from_slice(&value.to_le_bytes());
     };
@@ -2815,47 +2811,6 @@ fn picture_obj(id: u16) -> Vec<u8> {
     let mut out = Vec::new();
     rec(&mut out, REC_OBJ_WRITE, &body);
     out
-}
-
-/// Escher nests the anchor inside `DgContainer`/`SpgrContainer`/`SpContainer`,
-/// so the walk has to recurse; only the outermost record is length-prefixed.
-fn move_anchor(records: &mut [u8], spec: &ChartSpec<'_>) -> bool {
-    let mut at = 0usize;
-    while at + 8 <= records.len() {
-        let kind = u16::from_le_bytes([records[at + 2], records[at + 3]]);
-        let len =
-            u32::from_le_bytes([records[at + 4], records[at + 5], records[at + 6], records[at + 7]])
-                as usize;
-        let start = at + 8;
-        let end = start + len;
-        if end > records.len() {
-            return false;
-        }
-        if kind == 0xF010 && len >= 18 {
-            for (slot, value) in [
-                (0, 0u16),                    // flags: move and size with cells
-                (1, spec.at.1),               // colL
-                (2, 0),                       // dxL
-                (3, spec.at.0),               // rwT
-                (4, 0),                       // dyT
-                (5, spec.at.1 + spec.span.0), // colR
-                (6, 0),                       // dxR
-                (7, spec.at.0 + spec.span.1), // rwB
-                (8, 0),                       // dyB
-            ] {
-                records[start + slot * 2..start + slot * 2 + 2]
-                    .copy_from_slice(&value.to_le_bytes());
-            }
-            return true;
-        }
-        if matches!(kind, 0xF000 | 0xF001 | 0xF002 | 0xF003 | 0xF004 | 0xF005 | 0xF007 | 0xF008)
-            && move_anchor(&mut records[start..end], spec)
-        {
-            return true;
-        }
-        at = end;
-    }
-    false
 }
 
 /// The `Obj` that ties the frame to the chart substream, computed here:
@@ -2939,7 +2894,7 @@ fn write_sheet_shapes(
             out.extend_from_slice(&chart_obj(id));
             let chart_at = i - comments.len() - pictures.len();
             let ifmt = label_ifmts.get(chart_at).copied().flatten();
-            let (head, sheet_tail) = patched_chart(&charts[chart_at], ifmt);
+            let (head, sheet_tail) = chart_substream(&charts[chart_at], ifmt);
             out.extend_from_slice(&head);
             tail = sheet_tail;
         }
@@ -3119,56 +3074,6 @@ impl<'a> ChartSpec<'a> {
 }
 
 /// The chart substreams to append after a sheet, one per chart.
-/// The chart template for a kind. `Scatter` and `Other` have no template of
-/// their own and fall back to a line chart.
-fn chart_template(kind: ChartKind, legend: bool, labels: bool) -> &'static [u8] {
-    match (kind, (legend, labels)) {
-        (ChartKind::Column, (false, true)) => include_bytes!("../templates/chart-column-labels.bin"),
-        (ChartKind::Bar, (false, true)) => include_bytes!("../templates/chart-bar-labels.bin"),
-        (ChartKind::Pie, (false, true)) => include_bytes!("../templates/chart-pie-labels.bin"),
-        (ChartKind::Area, (false, true)) => include_bytes!("../templates/chart-area-labels.bin"),
-        (ChartKind::Doughnut, (false, true)) => {
-            include_bytes!("../templates/chart-doughnut-labels.bin")
-        }
-        (ChartKind::Scatter, (false, true)) => {
-            include_bytes!("../templates/chart-scatter-labels.bin")
-        }
-        (ChartKind::Radar, (false, true)) => include_bytes!("../templates/chart-radar-labels.bin"),
-        (_, (false, true)) => include_bytes!("../templates/chart-line-labels.bin"),
-        (ChartKind::Column, (true, true)) => {
-            include_bytes!("../templates/chart-column-legend-labels.bin")
-        }
-        (ChartKind::Bar, (true, true)) => include_bytes!("../templates/chart-bar-legend-labels.bin"),
-        (ChartKind::Pie, (true, true)) => include_bytes!("../templates/chart-pie-legend-labels.bin"),
-        (ChartKind::Area, (true, true)) => include_bytes!("../templates/chart-area-legend-labels.bin"),
-        (ChartKind::Doughnut, (true, true)) => {
-            include_bytes!("../templates/chart-doughnut-legend-labels.bin")
-        }
-        (ChartKind::Scatter, (true, true)) => {
-            include_bytes!("../templates/chart-scatter-legend-labels.bin")
-        }
-        (ChartKind::Radar, (true, true)) => {
-            include_bytes!("../templates/chart-radar-legend-labels.bin")
-        }
-        (_, (true, true)) => include_bytes!("../templates/chart-line-legend-labels.bin"),
-        (ChartKind::Column, (false, false)) => include_bytes!("../templates/chart-column.bin"),
-        (ChartKind::Bar, (false, false)) => include_bytes!("../templates/chart-bar.bin"),
-        (ChartKind::Pie, (false, false)) => include_bytes!("../templates/chart-pie.bin"),
-        (ChartKind::Area, (false, false)) => include_bytes!("../templates/chart-area.bin"),
-        (ChartKind::Doughnut, (false, false)) => include_bytes!("../templates/chart-doughnut.bin"),
-        (ChartKind::Scatter, (false, false)) => include_bytes!("../templates/chart-scatter.bin"),
-        (ChartKind::Radar, (false, false)) => include_bytes!("../templates/chart-radar.bin"),
-        (_, (false, false)) => include_bytes!("../templates/chart-line.bin"),
-        (ChartKind::Column, (true, false)) => include_bytes!("../templates/chart-column-legend.bin"),
-        (ChartKind::Bar, (true, false)) => include_bytes!("../templates/chart-bar-legend.bin"),
-        (ChartKind::Pie, (true, false)) => include_bytes!("../templates/chart-pie-legend.bin"),
-        (ChartKind::Area, (true, false)) => include_bytes!("../templates/chart-area-legend.bin"),
-        (ChartKind::Doughnut, (true, false)) => include_bytes!("../templates/chart-doughnut-legend.bin"),
-        (ChartKind::Scatter, (true, false)) => include_bytes!("../templates/chart-scatter-legend.bin"),
-        (ChartKind::Radar, (true, false)) => include_bytes!("../templates/chart-radar-legend.bin"),
-        (_, (true, false)) => include_bytes!("../templates/chart-line-legend.bin"),
-    }
-}
 
 /// A `RecordTString`: two reserved bytes, the character count, the "UTF-16"
 /// flag, then the text.
@@ -3198,6 +3103,18 @@ fn chart_link(id: u8, range: (u16, u16, u16, u16)) -> Vec<u8> {
 /// as numbers when a full link claims data that the group does not hold.
 fn chart_inline_link(id: u8, filled: bool) -> Vec<u8> {
     vec![id, u8::from(filled), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// The 8-byte `0x1051` slot Excel puts beside every cached text block: byte 2
+/// set means the `ifmt` that follows names a `FORMAT` record, and the empty
+/// form leaves the slot on General. A chart with a label format repeats the
+/// real link at each of those blocks — the series, the axis labels, the title
+/// and the data labels' own frame — not only at its series.
+fn chart_format_link(label_ifmt: Option<u16>) -> [u8; 8] {
+    match label_ifmt {
+        Some(ifmt) => [0, 1, 1, 0, ifmt as u8, (ifmt >> 8) as u8, 0, 0],
+        None => [0, 1, 0, 0, 0, 0, 0, 0],
+    }
 }
 
 /// The header of a chart's literal-data group. It is a `Dimensions` record
@@ -3259,15 +3176,248 @@ fn chart_inline_blocks_series(labels: &[String], series: &[&[f64]]) -> Vec<u8> {
     out
 }
 
-/// Patch a chart template: the point count, the two cell links and the texts.
-/// The chart substream with the spec's numbers patched in, plus whatever the
-/// template carries after the substream's `EOF` — the records a charted sheet
-/// ends with.
-fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Option<Vec<u8>>) {
-    let template = chart_template(spec.kind, spec.legend, spec.labels);
+/// The chart substream skeleton (`docs/xls.md` §33): the records Excel writes
+/// around a standard chart, as our own constants. The dynamic series, links,
+/// title and axis values are spliced in by [`chart_substream`]; the layout
+/// rectangles are Excel's standard chart geometry.
+
+const CHART_BOF: [u8; 16] = [
+    0x00, 0x06, 0x20, 0x00, 0x5A, 0x4F, 0xCD, 0x07, 0xC1, 0x00, 0x02, 0x00, 0x06, 0x08, 0x00, 0x00,
+];
+/// The chart's own drawing: a group shape in its own cluster, inside the chart
+/// substream (not the sheet's drawing group).
+const CHART_ESCHER: [u8; 80] = [
+    0x0F, 0x00, 0x02, 0xF0, 0x48, 0x00, 0x00, 0x00, 0x20, 0x00, 0x08, 0xF0, 0x08, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x0F, 0x00, 0x03, 0xF0, 0x30, 0x00, 0x00, 0x00,
+    0x0F, 0x00, 0x04, 0xF0, 0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x09, 0xF0, 0x10, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x0A, 0xF0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+];
+/// The `Chart` record: the chart's display rectangle.
+const CHART_RECT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x47, 0x92, 0x40, 0x01, 0x47, 0x92, 0xC8, 0x00,
+];
+/// The scatter's chart rectangle: its donor chart had a different size.
+const CHART_RECT_SCATTER: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB6, 0x6D, 0x2C, 0x01, 0xB6, 0x6D, 0xB4, 0x00,
+];
+/// The default-text block that carries a font: the `0x1007` head then the
+/// `0x100A` font. Three variants appear (title, series, axis).
+const CHART_TEXT_HEAD_A: [u8; 12] = [
+    0x80, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x00,
+];
+const CHART_FONT_A: [u8; 16] = [
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x4D, 0x00,
+];
+const CHART_TEXT_HEAD_B: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0xFF, 0xFF, 0x08, 0x00, 0x4D, 0x00,
+];
+const CHART_FONT_B: [u8; 16] = [
+    0x00, 0x80, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x09, 0x00,
+];
+/// The scatter's series font: its donor kept the workbook's default colour
+/// words where the others carry theirs.
+const CHART_FONT_B_SCATTER: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x4D, 0x00, 0x4D, 0x00,
+];
+const CHART_FONT_C: [u8; 16] = [
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4E, 0x00, 0x4D, 0x00,
+];
+/// The series' `0x1066` property bag: an `FOPT` blob with the series' fill and
+/// line.
+const CHART_SERIES_FOPT: [u8; 262] = [
+    0xE3, 0x01, 0x0B, 0xF0, 0xB4, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x81, 0x01,
+    0x15, 0x60, 0x82, 0x02, 0x82, 0x01, 0x00, 0x00, 0x01, 0x00, 0x83, 0x01, 0xFF, 0xFF, 0xFF, 0x02,
+    0x84, 0x01, 0x00, 0x00, 0x01, 0x00, 0x85, 0x01, 0xF4, 0x00, 0x00, 0x10, 0x86, 0xC1, 0x00, 0x00,
+    0x00, 0x00, 0x87, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x88, 0x01, 0x00, 0x00, 0x00, 0x00, 0x89, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x8A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x8C, 0x01, 0x00, 0x00, 0x00, 0x00, 0x8D, 0x01, 0x00, 0x00, 0x00, 0x00, 0x8E, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x8F, 0x01, 0x00, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00, 0x91, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x92, 0x01, 0x00, 0x00, 0x00, 0x00, 0x93, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x94, 0x01, 0x00, 0x00, 0x00, 0x00, 0x95, 0x01, 0x00, 0x00, 0x00, 0x00, 0x96, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x97, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x98, 0x01, 0x00, 0x00, 0x00, 0x00, 0x99, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x9A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x9B, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x9C, 0x01, 0x03, 0x00, 0x00, 0x40, 0xBF, 0x01, 0x1C, 0x00, 0x1F, 0x00, 0xB3, 0x00, 0x22, 0xF1,
+    0x42, 0x00, 0x00, 0x00, 0x9E, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x9F, 0x01, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xA0, 0x01, 0x00, 0x00, 0x00, 0x20, 0xA1, 0xC1, 0x00, 0x00, 0x00, 0x00, 0xA2, 0x01, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xA3, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xA4, 0x01, 0x00, 0x00, 0x00, 0x20, 0xA5, 0xC1,
+    0x00, 0x00, 0x00, 0x00, 0xA6, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xA7, 0x01, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xBF, 0x01, 0x00, 0x00, 0x60, 0x00,
+];
+/// The line and radar series' own defaults: no marker and no fill behind the
+/// line, where the filled kinds carry the grey area and the black outline.
+const CHART_TEXT_HEAD_LINE: [u8; 12] = [
+    0x00, 0x80, 0x80, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x15, 0x00,
+];
+const CHART_FONT_LINE: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x4D, 0x00, 0x4D, 0x00,
+];
+/// The series group's closing `0x1009`.
+const CHART_AXES_INFO: [u8; 20] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x4D, 0x00, 0x4D, 0x00,
+    0x3C, 0x00, 0x00, 0x00,
+];
+/// The line and radar variant: Excel reads a line chart as `xlLineMarkers` when
+/// this record carries the filled kinds' words instead of these.
+const CHART_AXES_INFO_LINE: [u8; 20] = [
+    0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00,
+    0x64, 0x00, 0x00, 0x00,
+];
+/// The scatter's own `0x1009`: its sheet-flag words differ from the others'.
+const CHART_AXES_INFO_SCATTER: [u8; 20] = [
+    0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x02, 0x00, 0x00, 0x00, 0x15, 0x00, 0x15, 0x00,
+    0xB4, 0x00, 0x00, 0x00,
+];
+/// The two `0x1025` frames before the axis groups.
+const CHART_FRAME_TOP: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCF, 0xFF, 0xFF, 0xFF, 0xB0, 0xFF, 0xFF, 0xFF,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+/// The chart-area frame.
+const CHART_AREA_FRAME: [u8; 18] = [
+    0x00, 0x00, 0x17, 0x01, 0x00, 0x00, 0x17, 0x03, 0x00, 0x00, 0x26, 0x0E, 0x00, 0x00, 0xC4, 0x0A,
+    0x00, 0x00,
+];
+/// The scatter's chart-area frame: two value axes give a narrower plot area;
+/// a legend takes the right-hand strip, so its width differs per case.
+const CHART_AREA_FRAME_SCATTER: [u8; 18] = [
+    0x00, 0x00, 0x2B, 0x01, 0x00, 0x00, 0x73, 0x03, 0x00, 0x00, 0xE9, 0x0D, 0x00, 0x00, 0x32, 0x0A,
+    0x00, 0x00,
+];
+const CHART_AREA_FRAME_SCATTER_LEGEND: [u8; 18] = [
+    0x00, 0x00, 0x2B, 0x01, 0x00, 0x00, 0x73, 0x03, 0x00, 0x00, 0x59, 0x0B, 0x00, 0x00, 0x32, 0x0A,
+    0x00, 0x00,
+];
+/// The title frame above the category axis.
+const CHART_TITLE_FRAME: [u8; 20] = [
+    0x02, 0x00, 0x02, 0x00, 0x29, 0x00, 0x00, 0x00, 0x6D, 0x02, 0x00, 0x00, 0x12, 0x0F, 0x00, 0x00,
+    0x46, 0x0D, 0x00, 0x00,
+];
+/// The scatter's title frame above its axes, with and without a legend.
+const CHART_TITLE_FRAME_SCATTER: [u8; 20] = [
+    0x02, 0x00, 0x02, 0x00, 0x2B, 0x00, 0x00, 0x00, 0xB5, 0x02, 0x00, 0x00, 0x1F, 0x0F, 0x00, 0x00,
+    0x00, 0x0D, 0x00, 0x00,
+];
+const CHART_TITLE_FRAME_SCATTER_LEGEND: [u8; 20] = [
+    0x02, 0x00, 0x02, 0x00, 0x2B, 0x00, 0x00, 0x00, 0xB5, 0x02, 0x00, 0x00, 0x8B, 0x0C, 0x00, 0x00,
+    0x00, 0x0D, 0x00, 0x00,
+];
+/// The category-axis extras (column, bar, line, area, radar only).
+const CHART_CAT_AXIS_HEAD: [u8; 8] = [0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00];
+const CHART_CAT_AXIS_MID: [u8; 18] = [
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xEF, 0x00,
+];
+const CHART_AXIS_FORMAT: [u8; 30] = [
+    0x02, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+];
+/// The value axis: automatic scale, the format index at the end.
+const CHART_VALUE_AXIS: [u8; 42] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x01,
+];
+const CHART_AXIS_TICKS: [u8; 30] = [
+    0x02, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x08, 0x00, 0x00, 0x00,
+];
+const CHART_TEXT_HEAD_C: [u8; 12] = [
+    0x80, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x17, 0x00,
+];
+/// The type-group line format (every kind carries one after its type record).
+const CHART_TYPE_LINE: [u8; 10] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x00,
+];
+/// The area chart's extra `0x086B` block.
+const CHART_AREA_EXTRA: [u8; 16] = [
+    0x6B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+];
+/// The plot-area frame and the title frame above the chart title; the
+/// rectangles depend on whether a legend shares the space.
+const CHART_PLOT_FRAME: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA5, 0x04, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00,
+    0x45, 0x06, 0x00, 0x00, 0xBE, 0x02, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x00,
+];
+const CHART_PLOT_FRAME_LEGEND: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D, 0x04, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+    0x7B, 0x07, 0x00, 0x00, 0x78, 0x03, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x00,
+];
+/// The scatter's plot frame: its two value axes leave the plot area different
+/// room, and the donor's rectangle ignores the legend.
+const CHART_PLOT_FRAME_SCATTER: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0x05, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00,
+    0xDE, 0x03, 0x00, 0x00, 0x10, 0x03, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x0A, 0x00, 0x00, 0x00,
+];
+const CHART_TITLE_FRAME_2: [u8; 20] = [
+    0x02, 0x00, 0x02, 0x00, 0xF5, 0xFF, 0xFF, 0xFF, 0xDC, 0xFF, 0xFF, 0xFF, 0x25, 0x01, 0x00, 0x00,
+    0x4F, 0x00, 0x00, 0x00,
+];
+const CHART_TITLE_FRAME_LEGEND: [u8; 20] = [
+    0x02, 0x00, 0x02, 0x00, 0x09, 0x00, 0x00, 0x00, 0xFE, 0x05, 0x00, 0x00, 0x5A, 0x00, 0x00, 0x00,
+    0x33, 0x01, 0x00, 0x00,
+];
+/// The scatter's title frame above the plot, with and without a legend.
+const CHART_TITLE_FRAME_2_SCATTER: [u8; 20] = [
+    0x02, 0x00, 0x02, 0x00, 0xFA, 0xFF, 0xFF, 0xFF, 0xE2, 0xFF, 0xFF, 0xFF, 0xA9, 0x00, 0x00, 0x00,
+    0x4F, 0x00, 0x00, 0x00,
+];
+/// The frame around the data labels' cached text: every chart that asks for
+/// labels keeps one, whatever its kind.
+const CHART_LABELS_FRAME: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCB, 0xFF, 0xFF, 0xFF, 0xA7, 0xFF, 0xFF, 0xFF,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+/// The legend block: the `Legend` record with its rectangle, then its text
+/// block.
+const CHART_LEGEND_RECT: [u8; 20] = [
+    0x68, 0x0D, 0x00, 0x00, 0x6D, 0x08, 0x00, 0x00, 0x15, 0x02, 0x00, 0x00, 0xD8, 0x01, 0x00, 0x00,
+    0x07, 0x01, 0x12, 0x00,
+];
+const CHART_LEGEND_FRAME: [u8; 20] = [
+    0x05, 0x00, 0x01, 0x00, 0x68, 0x0D, 0x00, 0x00, 0x6D, 0x08, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00,
+    0x12, 0x00, 0x00, 0x00,
+];
+const CHART_LEGEND_INNER: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCB, 0xFF, 0xFF, 0xFF, 0x9B, 0xFF, 0xFF, 0xFF,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+/// The scatter's legend sits slightly higher and closer to the plot.
+const CHART_LEGEND_RECT_SCATTER: [u8; 20] = [
+    0x3F, 0x0D, 0x00, 0x00, 0x60, 0x08, 0x00, 0x00, 0x3E, 0x02, 0x00, 0x00, 0xA1, 0x01, 0x00, 0x00,
+    0x07, 0x01, 0x12, 0x00,
+];
+const CHART_LEGEND_FRAME_SCATTER: [u8; 20] = [
+    0x05, 0x00, 0x01, 0x00, 0x3E, 0x0D, 0x00, 0x00, 0x5F, 0x08, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00,
+    0x12, 0x00, 0x00, 0x00,
+];
+const CHART_LEGEND_INNER_SCATTER: [u8; 32] = [
+    0x02, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCB, 0xFF, 0xFF, 0xFF, 0xA7, 0xFF, 0xFF, 0xFF,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+/// The records a charted sheet ends with (after the substream's `EOF`).
+const CHART_SHEET_TAIL_1: [u8; 18] = [
+    0xB6, 0x06, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEE, 0x13,
+    0x00, 0x00,
+];
+const CHART_SHEET_TAIL_2: [u8; 16] = [
+    0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x13,
+];
+const CHART_SHEET_TAIL_3: [u8; 15] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+const CHART_SHEET_TAIL_4: [u8; 6] = [0x18, 0x00, 0x37, 0x00, 0x00, 0x00];
+const CHART_SHEET_TAIL_5: [u8; 23] = [
+    0x67, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xFF,
+    0xFF, 0xFF, 0xFF, 0x03, 0x44, 0x00, 0x00,
+];
+
+/// The chart substream, computed here (`docs/xls.md` §33): every record from
+/// the substream `BOF` to its closing `EOF`, with the series, links, title and
+/// axis values from `spec`, plus the records a charted sheet ends with after
+/// the `EOF`.
+fn chart_substream(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Option<Vec<u8>>) {
     let inline = !spec.inline_values.is_empty();
-    // Every literal series of the chart: the first one comes from
-    // `inline_values`, the rest from `inline_more`.
     let mut all: Vec<&[f64]> = Vec::new();
     if inline {
         all.push(&spec.inline_values);
@@ -3279,196 +3429,389 @@ fn patched_chart(spec: &ChartSpec<'_>, label_ifmt: Option<u16>) -> (Vec<u8>, Opt
     } else {
         spec.values.1.saturating_sub(spec.values.0) + 1
     };
-    let category_count = if spec.inline_categories.is_empty() { count } else { spec.inline_categories.len() as u16 };
-    // Only an inline series can be cached-with-labels; a cell-linked one gets
-    // its categories from the sheet and keeps the template's link flag.
+    let category_count =
+        if spec.inline_categories.is_empty() { count } else { spec.inline_categories.len() as u16 };
     let cached_categories = inline && !spec.inline_categories.is_empty();
-    let mut out = Vec::with_capacity(template.len() + 16);
-    let mut at = 0usize;
-    let mut texts = 0usize;
-    let mut tail = None;
-    // The template ends with an empty literal-data group; when the chart plots
-    // literal numbers this is where the real one goes, in place of its stubs.
-    let mut skip_sources = false;
-    // The template holds one series block (`0x1003` … its closing `End`). Its
-    // bytes are remembered so a second literal series can be copied from it,
-    // and its nesting depth tells us where the block ends.
-    let mut series_block: Option<(usize, usize)> = None;
-    let mut series_at: Option<usize> = None;
-    let mut series_head: Option<usize> = None;
-    let mut depth = 0usize;
-    let mut extra_emitted = false;
-    while at + 4 <= template.len() && tail.is_none() {
-        let kind = u16::from_le_bytes([template[at], template[at + 1]]);
-        let len = u16::from_le_bytes([template[at + 2], template[at + 3]]) as usize;
-        let end = (at + 4 + len).min(template.len());
-        let mut body = template[at + 4..end].to_vec();
-        let mut emit = true;
-        if series_at.is_some() && series_block.is_none() {
-            if kind == REC_BEGIN {
-                depth += 1;
-            } else if kind == REC_END {
-                // The template's own `Series` block is everything up to the
-                // `End` that closes its outermost `Begin`.
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    series_block = series_at.map(|start| (start, at + 4));
-                }
-            }
-        }
-        match kind {
-            REC_SERIES => {
-                series_at = Some(at);
-                series_head = Some(at);
-                // Byte 0 says what the series carries: `0x03` when the
-                // categories are cached in the literal-data group as well as
-                // the values, `0x01` when only the values are. Excel reads
-                // the labels as doubles (`3.1869E+231`) when a series claims
-                // values only and then finds `CachedLabel` records.
-                if inline {
-                    body[0] = if cached_categories { 0x03 } else { 0x01 };
-                }
-                body[4..6].copy_from_slice(&category_count.to_le_bytes());
-                body[6..8].copy_from_slice(&count.to_le_bytes());
-            }
-            REC_CHART_LINK => match body.first().copied() {
-                // The 8-byte form with byte 2 set names the labels' number
-                // format; the template carries it with the "none" flag.
-                Some(0x00) if body.len() == 8 => {
-                    if let Some(ifmt) = label_ifmt {
-                        body = vec![0, 1, 1, 0, ifmt as u8, (ifmt >> 8) as u8, 0, 0];
-                    }
-                }
-                Some(0x01) if inline => body = chart_inline_link(0x01, true),
-                Some(0x01) => body = chart_link(0x01, spec.values),
-                Some(0x02) if inline => body = chart_inline_link(0x02, cached_categories),
-                Some(0x02) => {
-                    if let Some(range) = spec.categories {
-                        body = chart_link(0x02, range);
-                    }
-                }
-                _ => {}
-            },
-            CHART_REC_DATA_FORMAT => {
-                if inline {
-                    rec(&mut out, kind, &chart_inline_header_series(count as usize, series_count));
-                    out.extend_from_slice(&chart_inline_blocks_series(
-                        &spec.inline_categories,
-                        &all,
-                    ));
-                    skip_sources = true;
-                    emit = false;
-                }
-            }
-            CHART_REC_DATA_SOURCE if skip_sources => emit = false,
-            REC_VALUE_AXIS => {
-                if let Some((min, max, major)) = spec.axis {
-                    if body.len() >= 42 {
-                        body[0..8].copy_from_slice(&min.to_le_bytes());
-                        body[8..16].copy_from_slice(&max.to_le_bytes());
-                        body[16..24].copy_from_slice(&major.to_le_bytes());
-                        // Clear the "automatic" bits for those three; the minor
-                        // unit and the crossing point stay automatic.
-                        let flags = u16::from_le_bytes([body[40], body[41]]) & !0x0007;
-                        body[40..42].copy_from_slice(&flags.to_le_bytes());
-                    }
-                }
-            }
-            REC_SERIES_TEXT => {
-                // The series name comes first, the chart title second.
-                let text = if texts == 0 { spec.series } else { spec.title };
-                texts += 1;
-                body = chart_text(text);
-            }
-            _ => {}
-        }
-        if emit {
-            rec(&mut out, kind, &body);
-        }
-        at += 4 + len;
-        // A literal chart caches every series in the same group, so each extra
-        // series needs its own block of records. Excel writes them back to
-        // back: clone the template's series block, retag its `SeriesText` with
-        // the next name.
-        if series_block.is_some() && !extra_emitted {
-            // The cloned blocks must carry the same literal-data claims as the
-            // first series, or Excel reads their labels as doubles.
-            let mut body0 = [0u8; 12];
-            if let Some(head) = series_head {
-                body0[..12].copy_from_slice(&template[head + 4..head + 16]);
-            }
-            if inline {
-                body0[0] = if cached_categories { 0x03 } else { 0x01 };
-            }
-            body0[4..6].copy_from_slice(&category_count.to_le_bytes());
-            body0[6..8].copy_from_slice(&count.to_le_bytes());
-            if let Some((start, stop)) = series_block.take() {
-                let block = &template[start..stop];
-                for n in 0..all.len().saturating_sub(1) {
-                    let name = spec.extra_series_names.get(n).map_or("", String::as_str);
-                    out.extend_from_slice(&clone_series_block(block, name, &body0, cached_categories));
-                }
-            }
-            extra_emitted = true;
-        }
-        if kind == REC_EOF {
-            tail = Some(template[at..].to_vec());
-        }
-    }
-    (out, tail)
-}
+    let scatter = matches!(spec.kind, ChartKind::Scatter);
+    let line = matches!(spec.kind, ChartKind::Line | ChartKind::Radar);
+    let mut out: Vec<u8> = Vec::with_capacity(1400);
 
-/// One series block, retagged for another literal series: the `Series` record
-/// gets the first series' body, the `SeriesText` gets `name`, and the two
-/// `0x1051` links become literal-data links.
-fn clone_series_block(block: &[u8], name: &str, head: &[u8; 12], cached_categories: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(block.len() + name.len() * 2);
-    let mut at = 0usize;
-    let mut named = false;
-    while at + 4 <= block.len() {
-        let kind = u16::from_le_bytes([block[at], block[at + 1]]);
-        let len = u16::from_le_bytes([block[at + 2], block[at + 3]]) as usize;
-        if at + 4 + len > block.len() {
-            break;
+    // The substream head: the sheet-level records, then the chart's own.
+    rec(&mut out, 0x0809, &CHART_BOF);
+    rec(&mut out, 0x0014, &[]);
+    rec(&mut out, 0x0015, &[]);
+    rec(&mut out, 0x0083, &[0, 0]);
+    rec(&mut out, 0x0084, &[0, 0]);
+    for (i, inches) in [0.7f64, 0.7, 0.75, 0.75].iter().enumerate() {
+        rec(&mut out, 0x0026 + i as u16, &inches.to_le_bytes());
+    }
+    rec(&mut out, 0x00A1, &[
+        0x00, 0x00, 0x12, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0xD3, 0x3F, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0xD3, 0x3F, 0x0F, 0x00,
+    ]);
+    rec(&mut out, 0x0033, &[0x03, 0x00]);
+    rec(&mut out, 0x0012, &[0, 0]);
+    rec(&mut out, 0x00EC, &CHART_ESCHER);
+    rec(&mut out, 0x1001, &[0, 0]);
+    rec(&mut out, 0x1002, &if scatter { CHART_RECT_SCATTER } else { CHART_RECT });
+
+    // The chart group's head: the default text with its font.
+    rec(&mut out, 0x1033, &[]);
+    rec(&mut out, 0x00A0, &[1, 0, 1, 0]);
+    rec(&mut out, 0x1064, &[0, 0, 1, 0, 0, 0, 1, 0]);
+    rec(&mut out, 0x1032, &[0, 0, 2, 0]);
+    rec(&mut out, 0x1033, &[]);
+    rec(&mut out, 0x1007, &CHART_TEXT_HEAD_A);
+    rec(&mut out, 0x100A, &CHART_FONT_A);
+    rec(&mut out, 0x1034, &[]);
+
+    // One series group per series.
+    for ordinal in 0..series_count {
+        let name = if ordinal == 0 {
+            spec.series
+        } else {
+            spec.extra_series_names.get(ordinal - 1).map_or("", String::as_str)
+        };
+        rec(&mut out, 0x1003, &{
+            let mut head = [0u8; 12];
+            // Byte 0 says what the series caches: `0x03` with the categories,
+            // `0x01` values only — Excel reads cached labels as doubles when a
+            // values-only series is followed by label records.
+            head[0] = if cached_categories { 0x03 } else { 0x01 };
+            head[2..4].copy_from_slice(&1u16.to_le_bytes());
+            head[4..6].copy_from_slice(&category_count.to_le_bytes());
+            head[6..8].copy_from_slice(&count.to_le_bytes());
+            head[8..10].copy_from_slice(&1u16.to_le_bytes());
+            head
+        });
+        rec(&mut out, 0x1033, &[]);
+        // The label-format link (the "none" stub, or the real format).
+        rec(&mut out, 0x1051, &chart_format_link(label_ifmt));
+        rec(&mut out, 0x100D, &chart_text(name));
+        rec(&mut out, 0x1051, &if inline {
+            chart_inline_link(0x01, true)
+        } else {
+            chart_link(0x01, spec.values)
+        });
+        rec(&mut out, 0x1051, &if inline {
+            chart_inline_link(0x02, cached_categories)
+        } else if let Some(range) = spec.categories {
+            chart_link(0x02, range)
+        } else if matches!(spec.kind, ChartKind::Scatter) {
+            // A scatter's category link is its X values; Excel only accepts a
+            // real range there, so the plot runs against the values' own
+            // cells when the caller gave no separate X column.
+            chart_link(0x02, spec.values)
+        } else {
+            vec![2, 0, 0, 0, 0, 0, 0, 0]
+        });
+        rec(&mut out, 0x1051, &[3, 1, 0, 0, 0, 0, 0, 0]);
+        rec(&mut out, 0x1006, &[0xFF, 0xFF, 0, 0, 0, 0, 0, 0]);
+        rec(&mut out, 0x1033, &[]);
+        rec(&mut out, 0x105F, &[0, 0]);
+        rec(&mut out, 0x1007, &if line { CHART_TEXT_HEAD_LINE } else { CHART_TEXT_HEAD_B });
+        rec(&mut out, 0x100A, &if scatter {
+            CHART_FONT_B_SCATTER
+        } else if line {
+            CHART_FONT_LINE
+        } else {
+            CHART_FONT_B
+        });
+        rec(&mut out, 0x100B, &[0, 0]);
+        // The series' own format blob: the line chart's template has none.
+        if !matches!(spec.kind, ChartKind::Line) {
+            rec(&mut out, 0x1066, &CHART_SERIES_FOPT);
         }
-        let body = &block[at + 4..at + 4 + len];
-        match kind {
-            REC_SERIES => rec(&mut out, kind, head),
-            REC_SERIES_TEXT if !named => {
-                named = true;
-                rec(&mut out, kind, &chart_text(name));
+        rec(&mut out, 0x1009, &if scatter {
+            CHART_AXES_INFO_SCATTER
+        } else if line {
+            CHART_AXES_INFO_LINE
+        } else {
+            CHART_AXES_INFO
+        });
+        // The data-label record belongs inside this block: Excel writes
+        // `1009, 100C, 1034`, not `1009, 1034, 100C`.
+        if spec.labels {
+            rec(&mut out, 0x100C, &[1, 0]);
+        }
+        rec(&mut out, 0x1034, &[]);
+        rec(&mut out, 0x1045, &[0, 0]);
+        rec(&mut out, 0x1034, &[]);
+    }
+    rec(&mut out, 0x1044, &[0x1B, 0, 0, 0]);
+
+    // The two frames above the axis groups. A pie legend shifts their insets,
+    // and a scatter's two value axes sit their frames slightly closer.
+    let pie = matches!(spec.kind, ChartKind::Pie | ChartKind::Doughnut);
+    let inset: [u8; 8] = if scatter {
+        [0xCB, 0xFF, 0xFF, 0xFF, 0xA7, 0xFF, 0xFF, 0xFF]
+    } else if pie && spec.legend {
+        [0xCB, 0xFF, 0xFF, 0xFF, 0x9B, 0xFF, 0xFF, 0xFF]
+    } else {
+        [0xCF, 0xFF, 0xFF, 0xFF, 0xB0, 0xFF, 0xFF, 0xFF]
+    };
+    for (i, tail) in
+        [[0x30u8, 0x00, 0x08, 0x00, 0, 0, 0, 0], [0xB1, 0x00, 0x08, 0x00, 0, 0, 0, 0]]
+            .into_iter()
+            .enumerate()
+    {
+        // The scatter numbers its two frames 2 and 3; every other kind 2 and 2.
+        rec(&mut out, 0x1024, &[if scatter && i == 1 { 3 } else { 2 }, 0]);
+        rec(&mut out, 0x1025, &{
+            let mut frame = CHART_FRAME_TOP;
+            frame[8..16].copy_from_slice(&inset);
+            frame[24..32].copy_from_slice(&tail);
+            frame
+        });
+        rec(&mut out, 0x1033, &[]);
+        rec(&mut out, 0x104F, &[2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        rec(&mut out, 0x1026, &0x16u16.to_le_bytes());
+        rec(&mut out, 0x1051, &chart_format_link(label_ifmt));
+        rec(&mut out, 0x1034, &[]);
+    }
+    rec(&mut out, 0x1046, &[1, 0]);
+    // The chart-area and title frames: a pie's legend takes a corner bite out
+    // of them, so the pie carries its own pair per case; the scatter's two
+    // value axes give it its own pair.
+    rec(&mut out, 0x1041, &if scatter {
+        if spec.legend { CHART_AREA_FRAME_SCATTER_LEGEND } else { CHART_AREA_FRAME_SCATTER }
+    } else if pie {
+        if spec.legend {
+            [
+                0x00, 0x00, 0x30, 0x04, 0x00, 0x00, 0xDD, 0x03, 0x00, 0x00, 0xB2, 0x05, 0x00, 0x00,
+                0xEE, 0x0A, 0x00, 0x00,
+            ]
+        } else {
+            [
+                0x00, 0x00, 0x1C, 0x04, 0x00, 0x00, 0x0E, 0x03, 0x00, 0x00, 0x57, 0x07, 0x00, 0x00,
+                0xE9, 0x0B, 0x00, 0x00,
+            ]
+        }
+    } else {
+        CHART_AREA_FRAME
+    });
+
+    // The chart title's frame with its text, then the axes (unless a pie).
+    let with_axes = !pie;
+    rec(&mut out, 0x1033, &[]);
+    rec(&mut out, 0x104F, &if scatter {
+        if spec.legend { CHART_TITLE_FRAME_SCATTER_LEGEND } else { CHART_TITLE_FRAME_SCATTER }
+    } else if pie {
+        if spec.legend {
+            [
+                0x02, 0x00, 0x02, 0x00, 0x32, 0x04, 0x00, 0x00, 0xDC, 0x03, 0x00, 0x00, 0xB4, 0x05,
+                0x00, 0x00, 0xF2, 0x0A, 0x00, 0x00,
+            ]
+        } else {
+            [
+                0x02, 0x00, 0x02, 0x00, 0x1B, 0x04, 0x00, 0x00, 0x0C, 0x03, 0x00, 0x00, 0x5C, 0x07,
+                0x00, 0x00, 0xED, 0x0B, 0x00, 0x00,
+            ]
+        }
+    } else {
+        CHART_TITLE_FRAME
+    });
+    if with_axes {
+        // One axis block: the `0x101D` marker, the scale/format head (the
+        // category axes of the column family carry `0x1020`+`0x1062` instead
+        // of a `0x101F` scale), then the tick formats. A block carries two
+        // text styles except for the first axis of a column-family chart and
+        // of a scatter.
+        let axis_block = |out: &mut Vec<u8>, which: u8, category: bool, two_styles: bool| {
+            let mut marker = [0u8; 18];
+            marker[0] = which;
+            rec(out, 0x101D, &marker);
+            rec(out, 0x1033, &[]);
+            if category {
+                rec(out, 0x1020, &CHART_CAT_AXIS_HEAD);
+                rec(out, 0x1062, &CHART_CAT_AXIS_MID);
+                rec(out, 0x101E, &CHART_AXIS_FORMAT);
+            } else {
+                rec(out, 0x101F, &match spec.axis {
+                    Some((min, max, major)) if which == 1 => {
+                        let mut axis = CHART_VALUE_AXIS;
+                        axis[0..8].copy_from_slice(&min.to_le_bytes());
+                        axis[8..16].copy_from_slice(&max.to_le_bytes());
+                        axis[16..24].copy_from_slice(&major.to_le_bytes());
+                        let flags = u16::from_le_bytes([axis[40], axis[41]]) & !0x0007;
+                        axis[40..42].copy_from_slice(&flags.to_le_bytes());
+                        axis
+                    }
+                    _ => CHART_VALUE_AXIS,
+                });
+                rec(out, 0x101E, &CHART_AXIS_TICKS);
             }
-            REC_CHART_LINK => match body.first().copied() {
-                Some(0x01) => rec(&mut out, kind, &chart_inline_link(0x01, true)),
-                Some(0x02) => rec(&mut out, kind, &chart_inline_link(0x02, cached_categories)),
-                _ => rec(&mut out, kind, body),
-            },
-            _ => rec(&mut out, kind, body),
+            rec(out, 0x1026, &0x16u16.to_le_bytes());
+            rec(out, 0x1021, &[0, 0]);
+            rec(out, 0x1007, &CHART_TEXT_HEAD_C);
+            if two_styles {
+                rec(out, 0x1021, &[1, 0]);
+                rec(out, 0x1007, &CHART_TEXT_HEAD_A);
+            }
+            rec(out, 0x1034, &[]);
+        };
+        let radar = matches!(spec.kind, ChartKind::Radar);
+        let scatter = matches!(spec.kind, ChartKind::Scatter);
+        if !scatter {
+            // The category axis; the radar gives it two text styles.
+            axis_block(&mut out, 0, true, radar);
+        } else {
+            // A scatter's first value axis carries one text style.
+            axis_block(&mut out, 0, false, false);
         }
-        at += 4 + len;
+        // The value axis: two text styles for every kind that has axes.
+        axis_block(&mut out, 1, false, true);
+        rec(&mut out, 0x1035, &[]);
     }
-    out
-}
+    rec(&mut out, 0x1032, &[0, 0, 3, 0]);
+    rec(&mut out, 0x1033, &[]);
+    rec(&mut out, 0x1007, &CHART_TEXT_HEAD_B);
+    // The scatter's final style reuses the chart head's font.
+    rec(&mut out, 0x100A, &if scatter { CHART_FONT_A } else { CHART_FONT_C });
+    rec(&mut out, 0x1034, &[]);
 
-/// A record sequence's spans: `(kind, body start, body length)`.
-fn escher_records(buf: &[u8]) -> Vec<(u16, usize, usize)> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at + 8 <= buf.len() {
-        let kind = u16::from_le_bytes([buf[at + 2], buf[at + 3]]);
-        let len =
-            u32::from_le_bytes([buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7]]) as usize;
-        if at + 8 + len > buf.len() {
-            break;
+    // Every kind carries a `0x1014` block before the type record; the pie
+    // family's has its vary-colours flag set.
+    {
+        let mut block = [0u8; 20];
+        if pie {
+            block[16..20].copy_from_slice(&1u32.to_le_bytes());
         }
-        out.push((kind, at + 8, len));
-        at += 8 + len;
+        rec(&mut out, 0x1014, &block);
     }
-    out
-}
+    rec(&mut out, 0x1033, &[]);
+    match spec.kind {
+        ChartKind::Column | ChartKind::Other => {
+            rec(&mut out, 0x1017, &[0, 0, 0x96, 0, 0, 0]);
+        }
+        // A bar is the same `BarChart` record with `fTranspose` set.
+        ChartKind::Bar => rec(&mut out, 0x1017, &[0, 0, 0x96, 0, 1, 0]),
+        ChartKind::Line => rec(&mut out, 0x1018, &[0, 0]),
+        ChartKind::Area => rec(&mut out, 0x101A, &[0, 0]),
+        ChartKind::Scatter => rec(&mut out, 0x101B, &[0x64, 0, 1, 0, 0, 0]),
+        ChartKind::Radar => rec(&mut out, 0x103E, &[0, 0, 0, 0]),
+        ChartKind::Pie => rec(&mut out, 0x1019, &[0, 0, 0, 0, 0, 0]),
+        ChartKind::Doughnut => rec(&mut out, 0x1019, &[0, 0, 0x32, 0, 0, 0]),
+    }
+    rec(&mut out, 0x1022, &CHART_TYPE_LINE);
+    if matches!(spec.kind, ChartKind::Area) {
+        rec(&mut out, 0x086B, &CHART_AREA_EXTRA);
+    }
+    if spec.legend {
+        // The legend's rectangle: the column family puts it on the right, a
+        // pie or doughnut in the corner, and the scatter slightly higher.
+        let (rect, frame, inner) = if scatter {
+            (
+                CHART_LEGEND_RECT_SCATTER,
+                CHART_LEGEND_FRAME_SCATTER,
+                CHART_LEGEND_INNER_SCATTER,
+            )
+        } else if pie {
+            (
+                [0x4Cu8, 0x0E, 0, 0, 0xD2, 0x03, 0, 0, 0x2B, 0x01, 0, 0, 0x0F, 0x0B, 0, 0, 0x07, 0x01, 0x12, 0x00],
+                [0x05u8, 0x00, 0x01, 0x00, 0x4A, 0x0E, 0, 0, 0xD2, 0x03, 0, 0, 0x16, 0x00, 0, 0, 0x6C, 0x00, 0, 0],
+                CHART_LEGEND_INNER,
+            )
+        } else {
+            (CHART_LEGEND_RECT, CHART_LEGEND_FRAME, CHART_LEGEND_INNER)
+        };
+        rec(&mut out, 0x1015, &rect);
+        rec(&mut out, 0x1033, &[]);
+        rec(&mut out, 0x104F, &frame);
+        rec(&mut out, 0x1025, &inner);
+        rec(&mut out, 0x1033, &[]);
+        rec(&mut out, 0x104F, &[2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        rec(&mut out, 0x1026, &0x16u16.to_le_bytes());
+        rec(&mut out, 0x1051, &chart_format_link(label_ifmt));
+        rec(&mut out, 0x1034, &[]);
+        rec(&mut out, 0x1032, &[0, 0, 2, 0]);
+        rec(&mut out, 0x1033, &[]);
+        rec(&mut out, 0x1007, &CHART_TEXT_HEAD_B);
+        rec(&mut out, 0x100A, &CHART_FONT_C);
+        rec(&mut out, 0x1034, &[]);
+        rec(&mut out, 0x1034, &[]);
+    }
+    rec(&mut out, 0x1034, &[]);
+    rec(&mut out, 0x1034, &[]);
 
-fn escher_find(buf: &[u8], kind: u16) -> Option<(usize, usize)> {
-    escher_records(buf).into_iter().find(|r| r.0 == kind).map(|(_, start, len)| (start, len))
+    // The plot area and the chart title. The pie's plot rectangle shifts when
+    // a legend shares the space, exactly as the column family's does.
+    let plot_frame = match (pie, spec.legend) {
+        (true, true) => [0x02u8, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x37, 0x05, 0x00, 0x00,
+            0x38, 0x00, 0x00, 0x00, 0x26, 0x05, 0x00, 0x00, 0x78, 0x03, 0x00, 0x00, 0x00, 0x00,
+            0x08, 0x00, 0x0A, 0x00, 0x00, 0x00],
+        _ if scatter => CHART_PLOT_FRAME_SCATTER,
+        _ if spec.legend => CHART_PLOT_FRAME_LEGEND,
+        _ => CHART_PLOT_FRAME,
+    };
+    rec(&mut out, 0x1025, &plot_frame);
+    rec(&mut out, 0x1033, &[]);
+    rec(&mut out, 0x104F, &match (pie, spec.legend) {
+        (true, true) => [
+            0x02, 0x00, 0x02, 0x00, 0xFA, 0xFF, 0xFF, 0xFF, 0xEA, 0xFF, 0xFF, 0xFF, 0xE1, 0x00,
+            0x00, 0x00, 0x4F, 0x00, 0x00, 0x00,
+        ],
+        _ if scatter => CHART_TITLE_FRAME_2_SCATTER,
+        _ if spec.legend => CHART_TITLE_FRAME_LEGEND,
+        _ => CHART_TITLE_FRAME_2,
+    });
+    rec(&mut out, 0x1026, &0x17u16.to_le_bytes());
+    rec(&mut out, 0x1051, &chart_format_link(label_ifmt));
+    rec(&mut out, 0x100D, &chart_text(spec.title));
+    rec(&mut out, 0x1032, &[0, 0, 3, 0]);
+    rec(&mut out, 0x1033, &[]);
+    rec(&mut out, 0x1007, &CHART_TEXT_HEAD_B);
+    rec(&mut out, 0x100A, &CHART_FONT_C);
+    rec(&mut out, 0x1034, &[]);
+    rec(&mut out, 0x1027, &[1, 0, 0, 0, 0, 0]);
+    rec(&mut out, 0x1034, &[]);
+    // The data labels' own text block: every chart that asks for labels keeps
+    // one of these empty frames, whose number-format link Excel reads for the
+    // labels themselves.
+    if spec.labels {
+        rec(&mut out, 0x1025, &CHART_LABELS_FRAME);
+        rec(&mut out, 0x1033, &[]);
+        rec(&mut out, 0x104F, &[2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        rec(&mut out, 0x1026, &0x16u16.to_le_bytes());
+        rec(&mut out, 0x1051, &chart_format_link(label_ifmt));
+        rec(&mut out, 0x1027, &[4, 0, 0, 0, 0xFF, 0xFF]);
+    }
+    rec(&mut out, 0x1034, &[]);
+    // The labels frame opened its own group, so it takes one more closing
+    // `End` than the plain chart's plot.
+    if spec.labels {
+        rec(&mut out, 0x1034, &[]);
+    }
+
+    // The literal-data group: the real cache for inline series, the stub with
+    // the point count otherwise.
+    rec(&mut out, 0x0200, &if inline {
+        chart_inline_header_series(count as usize, series_count)
+    } else {
+        let mut header = vec![0u8; 14];
+        header[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+        header[10..12].copy_from_slice(&1u16.to_le_bytes());
+        header
+    });
+    if inline {
+        out.extend_from_slice(&chart_inline_blocks_series(&spec.inline_categories, &all));
+    }
+    rec(&mut out, 0x1065, &[2, 0]);
+    rec(&mut out, 0x1065, &[1, 0]);
+    rec(&mut out, 0x1065, &[3, 0]);
+    rec(&mut out, 0x000A, &[]);
+
+    // The records a charted sheet ends with — the caller writes them after
+    // the sheet's other trailing records, once for the whole sheet.
+    let mut tail = Vec::new();
+    rec(&mut tail, 0x023E, &CHART_SHEET_TAIL_1);
+    rec(&mut tail, 0x088B, &CHART_SHEET_TAIL_2);
+    rec(&mut tail, 0x001D, &CHART_SHEET_TAIL_3);
+    rec(&mut tail, 0x00EF, &CHART_SHEET_TAIL_4);
+    rec(&mut tail, 0x0867, &CHART_SHEET_TAIL_5);
+    rec(&mut tail, 0x000A, &[]);
+    (out, Some(tail))
 }
 
 /// The `SpContainer` of one chart frame, computed here: `F00A` with
@@ -3486,7 +3829,7 @@ fn chart_frame(spec: &ChartSpec<'_>, spid: u32) -> Vec<u8> {
     // entry points at (bit 15 set); ours, not the donor's.
     sp.extend_from_slice(&[0x63u8, 0x00, 0x0B, 0xF0]);
     sp.extend_from_slice(&46u32.to_le_bytes());
-    let mut prop = |sp: &mut Vec<u8>, pid: u16, value: u32| {
+    let prop = |sp: &mut Vec<u8>, pid: u16, value: u32| {
         sp.extend_from_slice(&pid.to_le_bytes());
         sp.extend_from_slice(&value.to_le_bytes());
     };
@@ -4010,6 +4353,7 @@ mod tab_tests {
 #[cfg(test)]
 mod style_tests {
     use super::*;
+    use crate::chart::REC_VALUE_AXIS;
 
     #[test]
     fn rich_runs_land_in_the_shared_string() {

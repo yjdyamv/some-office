@@ -182,7 +182,7 @@ $ uv run --no-project python tools/cfb_list.py samples/hello.doc
 | .xls 自动筛选 | ✅ 读：`Sheet::filter`（从 globals 的 `_FilterDatabase` 名字取区域）；写：`SheetData::with_filter`（`AutoFilterInfo` + `Name`），真 Excel 读回验证（xls.md §23） |
 | .xls 工作表视图 | ✅ 写：`Layout::gridlines`/`headings`/`outline_symbols`/`zoom`（`WINDOW2` 的 grbit + 偏移 12，另写 `Scl`）；读：`Sheet::furniture` 的同名字段（xls.md §31） |
 | .xls 分组（大纲） | ✅ 写：`Layout::group_rows`/`group_columns`/`collapse_rows`/`collapse_columns`；读：`Sheet::furniture.outlined_rows`/`outlined_columns`，真 Excel 读回 `OutlineLevel` 与隐藏状态（xls.md §30） |
-| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点/雷达，`ChartSpec::title`/`series`/`categories`/`span`，模板 + 打补丁，真 Excel 读回类型/标题/系列名/数值/类别；数据可以来自单元格区域，也可以直接给数值数组：`ChartSpec::inline` / `inline_categories`，工作表里不需要任何数据单元格，§33.14）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域或自带数组）。同一工作表可放多张（xls.md §33） |
+| .xls 图表 | ✅ 写：`SheetData::with_charts(&[ChartSpec])`（折线/柱形/条形/饼/面积/圆环/散点/雷达，`ChartSpec::title`/`series`/`categories`/`span`，子流按记录布局算出来，真 Excel 读回类型/标题/系列名/数值/类别；数据可以来自单元格区域，也可以直接给数值数组：`ChartSpec::inline` / `inline_categories`，工作表里不需要任何数据单元格，§33.14）；读：`Sheet` 的图表子流解析（类型/标题/轴标题/系列名/区域或自带数组）。同一工作表可放多张（xls.md §33） |
 | .xls 图片 | ✅ 写：`SheetData::with_pictures(&[PictureSpec])`（图存进 `MSODRAWINGGROUP` 的 BLIP 仓库，工作表只放框，可与批注/图表混排，真 Excel 读回 `Shapes.Count`/位置）；读：`office_xls::picture::pictures`（PNG/JPEG/BMP 原样取出，含所在单元格与跨度），`officedump media` 导出（xls.md §34） |
 | .xls 条件格式 | ✅ 读：`Sheet::conditional`（`ConditionalRange` / `CF`+`DXFN` 的字体、填充、边框）；写：`SheetData::with_conditional`、`ConditionalSpec::{compare,between,formula}`、`Dxf`，真 Excel 读回规则并显示黄底加粗/红字/线框（xls.md §29） |
 | .xls 富文本 | ✅ 读：`Cell::runs`（`Option<RichText>`，每个 `(起始字符, Font)`，字体已按 `ifnt` 解析）、`Workbook::sst_runs`（未落进单元格的字符串也能看到原始段）；写：`Cell::runs`，段里可以换字体、字号、粗斜体、颜色（默认 56 色表里的颜色逐字符生效；表外颜色只保证字号/粗斜体，见 xls.md §36.4），真 Excel 逐字符读回验证（xls.md §36） |
@@ -219,25 +219,21 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 ### 模板版权清理（进行中）
 
 库的写入器曾经携带若干从真 Office 文件里剪出的二进制模板（`include_bytes!`）。
-已全部改为代码生成、并在真 Office 里验证等效的：
+下表中的都已改为代码生成、并在真 Office 里验证等效：
 
 | crate | 已清除 | 验证 |
 |---|---|---|
 | office-doc | `picture-data.bin`（PICF+SpContainer+FBSE+BLIP 全计算，名字/uid 自选） | Word 打开，inline 形状照认（doc.md §14.6） |
 | office-xls | `picture-frame.bin`、`picture-obj.bin`、`chart-obj.bin`（ftCmo/属性表自算；孤儿中文名丢弃）、`picture-bstore.bin`、`chart-group.bin`（本就无引用） | Excel 锚点/图表照常 |
 | office-xls | `chart-frame.bin`（F00A msoChart + 6 属性 + 自名 complex 尾） | Excel 两图照常 |
+| office-xls | 32 份 `chart-*.bin`（八种图 × 无图例/图例/标签/图例+标签）：子流改为按记录布局从零拼（`CHART_*` 常量，`chart_substream()`），不再有 donor 快照 | 六份样本在真 Excel 2016 里读回类型/标题/系列/轴/标签数字格式全部正确（xls.md §33.6、§33.10、§33.12） |
 | office-ppt | 五个自动形状 + `picture-shape.bin` + 三个备注占位符（`shape_container()`：spt/属性表/锚点/F011/F00D 全计算，donor 中文名 → `"shape"`） | PowerPoint：AutoShapeType/锚点/文本/备注页全部一致 |
 | office-ppt | `emphasis-set.bin`/`exit.bin`/`path-move.bin`（0x1388 时间树的行为层，逐记录拼装） | 与 donor 逐字节比对，仅 spid 补丁位不同；产出文件与模板版完全一致（ppt.md §9.30） |
 | office-xls | `globals.bin`（测试专用字节比对基准）移到 `samples/ms/globals-donor.bin`，测试运行时读取 | 测试照常通过 |
 
 还在内嵌、需要下一轮处理的（按工作量排序）：
 
-1. **`.xls` 图表子流**（48 份 `chart-*.bin`，每份约 110 条 BIFF 记录，24 种记录签名）。
-   写侧是「模板 + 打补丁」，要干净就得从零生成子流：BOF(0x20)、绘图、
-   每系列的类型记录 + 链接 + 缓存、轴组、图例与字体表 —— 读取器
-   （`chart.rs`）已经能解析全部语义，照着它反写是可行的，但 24 种变体都要
-   真 Excel 逐个验收，是一整轮的活。xls.md §33 记录了模板的全部结构与坑。
-2. **`.ppt` `minimal.bin`**（55 KB，Document 骨架：Environment、主母版、版式、
+1. **`.ppt` `minimal.bin`**（55 KB，Document 骨架：Environment、主母版、版式、
    备注母版）。这是最难的一块：ppt.md §9.4.1 记录过五层从零实验全被 PowerPoint
    拒收，§9.4.2/§9.13 破解了 FDGG 簇分配后「Document + 携带的 master/layout」
    通过了，但**从零生成 master/layout 的形状树**仍是未解项（§9.15–9.21 找齐了
@@ -253,7 +249,7 @@ PowerPoint 打开写入器产出的文件并回读内容 —— 只有它们能�
 | 写入器不支持的细节 | `.doc` 的域用 `field()` 手写任意代码，缓存结果能显示（靠 `PlcffldMom`，doc.md §14.14.2）；类型码表（`field_type_code`，[MS-DOC] `flt` 共 90 条，Word 逐条 `Field.Type` 核对，§14.14.2）没收录的指令写 0，Word 报 `wdFieldEmpty` 但结果照显、尾注与脚注都可写自定义标记（`Documents::note_marks` / `endnote_marks`）（表格、图片可以写：`TDefTable` / `sprmCPicLocation`+`Data` 流，都经 Word 验证；嵌套表格只能读，写出去 Word 会把内层拍平，doc.md §14.32）；`.xls` 图表数据来自单元格区域或 `ChartSpec::inline` 直接给的数值数组（§33.14），多条系列各用各的数（`ChartSpec::inline_series`，§33.14「多条系列」），但**一条系列只能用一种**（公式可以写：`compile` 把文本编成 `rgce`；逐格数字格式可以写：`write_with_formats`；三者都经真 Excel 验证）；`.ppt` 的动画有出场效果（`SlideSpec::with_title_animation` / `with_body_animation`，`AnimationInfoAtom` 0x0FF1，33 种 `EntryEffect` 逐条实测，ppt.md §9.29）与强调/退出/动作路径（`with_title_effect` / `with_body_effect`，`EffectKind::{Emphasis, Exit, MotionPath}`，写在 `ProgTags` 0x1388 的时间节点树里，ppt.md §9.30）（切换效果可以写：`SlideSpec::with_transition`，ppt.md §9.26；隐藏幻灯片可以写：`SlideSpec::hidden`，ppt.md §9.26.1；自动形状可以画矩形、椭圆、圆角矩形、三角形与箭头，填充色、轮廓色/粗细/虚线、无线条与无填充都可控，形状里还能写字、能旋转翻转、能带阴影：`SlideSpec::with_auto_shape`，ppt.md §9.28–§9.28.5））；图片尺寸可控（`ClientAnchor` = `top,left,right,bottom`，1/8 pt，见 ppt.md §9.5） |
 | XOR 只测了合成流 | ~~已关闭~~：`samples/ms/xor.xls` 是微软 Excel 95 带修改密码保存的真文件（4 字节 `FILEPASS`），往返测试仍保留作无文件回归 |
 | `.doc` 的 XOR 混淆没有微软样本 | 密钥派生由真 `.xls` 钉死、边界由自造的 `samples/obfuscated.doc` 验证（§5.2）；Word 2016 已不再写这种保护 |
-| 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9）或自带的数值/类别数组（`Chart.inline_values`/`Chart.inline_categories`，§33.14），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`）和图例位置（`Chart.legend_pos`，`LegendPos`，由图例框落在图区框的哪一边推出，§33.10）；写侧图例位置固定为模板自带的那一个（柱形/折线/条形在右、饼图/圆环在角落），真正的开关 `0x089D` 那族记录只能在 Excel 的 globals 下生效（evidence.md §10.4.1）；标签的数字格式只读自定义的那一种（`Chart.label_format`，内建格式 Excel 不记录，§33.10）；写侧能画图例（`ChartSpec::legend`）、能印数据标签并给标签设数字格式（`ChartSpec::labels` / `label_format`，§33.10） |
+| 图表只读「是什么」 | .xls 图表能给出类型/标题/轴标题/系列名、数值与类别指向的单元格区域（`Chart.values`/`Chart.categories`，xls.md §33.9）或自带的数值/类别数组（`Chart.inline_values`/`Chart.inline_categories`，§33.14），以及图例与数据标签的**有无**（`Chart.legend`/`Chart.data_labels`）和图例位置（`Chart.legend_pos`，`LegendPos`，由图例框落在图区框的哪一边推出，§33.10）；写侧图例位置固定为常量里的那一个（柱形/折线/条形在右、饼图/圆环在角落），真正的开关 `0x089D` 那族记录只能在 Excel 的 globals 下生效（evidence.md §10.4.1）；标签的数字格式只读自定义的那一种（`Chart.label_format`，内建格式 Excel 不记录，§33.10）；写侧能画图例（`ChartSpec::legend`）、能印数据标签并给标签设数字格式（`ChartSpec::labels` / `label_format`，§33.10） |
 | 无公式求值 | 只还原公式文本，不计算（缓存值来自文件） |
 | BIFF5 只测了合成流 | ~~已关闭~~：`samples/ms/excel95.xls` 是真正的 BIFF5（`0x0500`），并据此发现 BIFF5 的 `ptgRef` 编码与 BIFF8 不同（§12.1） |
 
