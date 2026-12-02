@@ -446,7 +446,7 @@ pub fn write_presentation_with(
             next += 1;
         }
         for shape in &spec.auto_shapes {
-            shapes.push(auto_shape(next, *shape));
+            shapes.push(auto_shape(next, shape));
             next += 1;
         }
 
@@ -1484,8 +1484,9 @@ const TRIANGLE_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/triangle-sha
 /// `OfficeArtSpContainer` of a right arrow (`msoShapeRightArrow`).
 const ARROW_SHAPE_TEMPLATE: &[u8] = include_bytes!("../templates/arrow-shape.bin");
 
-/// An auto shape on a slide: a preset geometry, its size, position and fill.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// An auto shape on a slide: a preset geometry, its size, position, fill and
+/// outline, plus the text drawn inside it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutoShapeSpec {
     pub kind: AutoShape,
     /// Size in points.
@@ -1509,6 +1510,10 @@ pub struct AutoShapeSpec {
     /// `8` long dash dot dot, `9` system dash); `None` keeps the template's
     /// dash.
     pub line_dash: Option<u8>,
+    /// Text drawn inside the shape; empty keeps the template's empty box.
+    pub text: String,
+    /// Size of that text in points; `None` inherits from the master.
+    pub text_size: Option<u16>,
 }
 
 impl AutoShapeSpec {
@@ -1524,6 +1529,8 @@ impl AutoShapeSpec {
             line_width: None,
             line_drawn: None,
             line_dash: None,
+            text: String::new(),
+            text_size: None,
         }
     }
 
@@ -1560,6 +1567,13 @@ impl AutoShapeSpec {
     /// Draw the shape without an outline.
     pub fn no_line(mut self) -> Self {
         self.line_drawn = Some(false);
+        self
+    }
+
+    /// Write `text` inside the shape, `size` points tall.
+    pub fn text(mut self, text: impl Into<String>, size: u16) -> Self {
+        self.text = text.into();
+        self.text_size = Some(size);
         self
     }
 
@@ -1616,7 +1630,7 @@ fn set_bit(bytes: &mut [u8], bit: u32, on: bool) {
     bytes.copy_from_slice(&value.to_le_bytes());
 }
 
-pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
+pub fn auto_shape(spid: u32, spec: &AutoShapeSpec) -> Vec<u8> {
     let (kind, width, height) = (spec.kind, spec.width, spec.height);
     let (colour, spec_at) = (spec.colour, spec.at);
     let (filled, line_colour) = (spec.filled, spec.line_colour);
@@ -1754,6 +1768,14 @@ pub fn auto_shape(spid: u32, spec: AutoShapeSpec) -> Vec<u8> {
             _ => {}
         }
         pos += 8 + len;
+    }
+    // Text inside the shape: an auto shape's `ClientTextbox` is a placeholder
+    // box (text type 4) whose run properties state their own size, exactly as
+    // PowerPoint writes one (`docs/ppt.md` §9.28.3).
+    if !spec.text.is_empty() {
+        let props = spec.text_size.map(|size| (size, false));
+        let textbox = client_textbox(4, &spec.text, props);
+        replace_textbox(&mut shape, &textbox);
     }
     shape
 }
@@ -2938,7 +2960,7 @@ mod tests {
     fn a_shape_can_set_its_outline() {
         let shape = auto_shape(
             7,
-            AutoShapeSpec::new(AutoShape::Oval, 100, 50)
+            &AutoShapeSpec::new(AutoShape::Oval, 100, 50)
                 .line_colour(0x0000_FF00)
                 .line_width(2.0)
                 .line_dash(4),
@@ -2953,12 +2975,54 @@ mod tests {
 
         let bare = fopt_of(&auto_shape(
             8,
-            AutoShapeSpec::new(AutoShape::Oval, 100, 50).unfilled().no_line(),
+            &AutoShapeSpec::new(AutoShape::Oval, 100, 50).unfilled().no_line(),
         ));
         assert_eq!(bare[&0x0181], 0x0800_0000, "no fill colour at all");
         assert_eq!(bare[&0x01bf] & 0x10, 0, "and the fill bit is off");
         assert_eq!(bare[&0x01d6], 0, "the background-fill bit is off too");
         assert_eq!(bare[&0x01ff] & 0x08, 0, "the line bit is off");
+    }
+
+    /// Text inside a shape is a `ClientTextbox` with text type 4, the count of
+    /// its atoms one higher than the template's empty box
+    /// (`docs/ppt.md` §9.28.3).
+    #[test]
+    fn a_shape_can_carry_text() {
+        let shape = auto_shape(
+            9,
+            &AutoShapeSpec::new(AutoShape::Rectangle, 100, 60).text("hello", 20),
+        );
+        let textbox = textbox_of(&shape).expect("the shape has a ClientTextbox");
+        let mut text = None;
+        let mut size = None;
+        for rec in crate::records(&textbox, 8, textbox.len()) {
+            let body = &textbox[rec.offset + 8..rec.offset + 8 + rec.len];
+            match rec.kind {
+                RT_TEXT_HEADER_ATOM => assert_eq!(body, &4u32.to_le_bytes()),
+                RT_TEXT_BYTES_ATOM | RT_TEXT_CHARS_ATOM => text = Some(body.to_vec()),
+                RT_STYLE_TEXT_PROP_ATOM => {
+                    // Two runs, each with a mask word and one property.
+                    size = Some(u16::from_le_bytes([body[body.len() - 2], body[body.len() - 1]]));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(text.as_deref(), Some(&b"hello"[..]), "the bytes atom");
+        assert_eq!(size, Some(20), "the run states 20 pt");
+
+        // Without text the template's empty box stays untouched.
+        let plain = auto_shape(10, &AutoShapeSpec::new(AutoShape::Rectangle, 100, 60));
+        let textbox = textbox_of(&plain).expect("an empty box is still a textbox");
+        assert_eq!(textbox.len(), 94, "the template's own box, unchanged");
+    }
+
+    fn textbox_of(shape: &[u8]) -> Option<Vec<u8>> {
+        for rec in crate::records(shape, 8, shape.len()) {
+            if rec.kind == ESCHER_CLIENT_TEXTBOX {
+                return Some(shape[rec.offset..rec.offset + 8 + rec.len].to_vec());
+            }
+        }
+        None
     }
 
     /// `(sp type, left, top, width, height, fill)` for every auto shape in the

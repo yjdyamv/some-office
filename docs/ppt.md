@@ -2002,6 +2002,54 @@ let slide = SlideSpec::new("Outlines")
 单测 `write::tests::a_shape_can_set_its_outline`（解析 `F00B` 的简单属性，断言
 `0x01c0` / `0x01cb` = 25400 / `0x01ce` = 6 以及两个标志位）。
 
+### 9.28.3 形状里的文字
+
+自动形状的 `ClientTextbox`（`F00D`）本来就是个空文本框：模板里
+`0x0FA1` 的两个 `cRun` 都是 1，`0x0FA8`（字节串）长度为 0。要写字，**整块换掉**
+就行，记录形状与 `text_shape` 用的完全一样（§9.21）：
+
+```text
+F00D
+  0F9F  文本类型 4（不是占位符的 0..3，PowerPoint 给文本框写 4）
+  0FA8  正文（非 ASCII 走 0FA0，UTF-16LE）
+  0FA1  TextPFRun: cRun | indentLevel | PFMasks | 值 …
+        TextCFRun: cRun | CFMasks  | 值 …
+  0FAA  TextSpecialInfoAtom: 字数 | 段落/字符排版
+  0FA6  制表位（照抄）
+```
+
+`cch` 两个 `cRun` 都要**含段落标记**（字数 + 1），这是 §9.20 那个老坑；
+`0x0FAA` 的第一个 `u32` 是**不含**段落标记的字数。对齐/字号写在自己的 run
+里（`PFMasks = 0x00000800` 是 `textAlignment`，`CFMasks = 0x00020000` 是
+`fontSize`），不写就让母版的 `TextMasterStyleAtom` 决定。
+
+```rust
+let slide = SlideSpec::new("Shapes with text")
+    .with_auto_shape(
+        AutoShapeSpec::new(AutoShape::Rectangle, 240, 90)
+            .at(40, 120)
+            .colour(0x0000_FF00)
+            .line_width(2.0)
+            .text("hello", 20),          // 20 pt
+    );
+```
+
+实现上 `auto_shape` 先照旧改 `FOPT` 与 `ClientAnchor`，最后若 `spec.text` 非空，
+就 `replace_textbox(shape, client_textbox(4, &spec.text, size))`——`replace_textbox`
+会顺手把 `F004` 的头部长度改对（§9.28 的模板长度坑）。
+
+真 PowerPoint 2016 读回 `samples/written-shape-text.ppt`
+（`tools/check_shapes.ps1`，最后一段是新增的 `text=` / `size=`）：
+
+```text
+  [矩形 3]  type=1 auto=1 l=40  t=120 w=240 h=90 fill=65280 filltype=1 line=255 weight=2 dash=1 visible=-1 fillvis=-1 text=[hello] size=20
+  [椭圆 4]  type=1 auto=9 l=320 t=120 w=240 h=90 fill=16776960 filltype=1 line=3351556 weight=1.5 dash=1 visible=-1 fillvis=-1 text=[oval] size=28
+  [rounded] type=1 auto=5 l=40  t=240 w=240 h=90 fill=255 filltype=1 line=3351556 weight=1.5 dash=1 visible=-1 fillvis=-1 text=[rounded 14] size=14
+```
+
+单测 `write::tests::a_shape_can_carry_text`（断言 `0F9F` 是 4、字节串是
+`hello`、run 里的字号是 20，以及没有文字时模板的文本框原样保留）。
+
 ## 9.29 形状的出场动画（`AnimationInfoAtom`）
 
 PowerPoint 的「动画」不是一个幻灯片级字段，而是**每个形状自己的**一条

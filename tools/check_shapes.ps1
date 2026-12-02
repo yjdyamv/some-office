@@ -24,6 +24,10 @@ try {
                 $line += " line=" + $shape.Line.ForeColor.RGB + " weight=" + [math]::Round($shape.Line.Weight, 2)
                 $line += " dash=" + $shape.Line.DashStyle + " visible=" + $shape.Line.Visible
                 $line += " fillvis=" + $shape.Fill.Visible
+                if ($shape.HasTextFrame -and $shape.TextFrame.HasText) {
+                    $tf = $shape.TextFrame.TextRange
+                    $line += " text=[" + $tf.Text + "] size=" + $tf.Font.Size
+                }
             }
             Write-Host $line
         }

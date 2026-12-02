@@ -1148,6 +1148,33 @@ fn main() {
         println!("samples/written-outlines.ppt ({} bytes)", bytes.len());
     }
 
+    // Text drawn inside an auto shape.
+    {
+        let slides = vec![SlideSpec::new("Shapes with text")
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Rectangle, 240, 90)
+                    .at(40, 120)
+                    .colour(0x0000_FF00)
+                    .line_width(2.0)
+                    .text("hello", 20),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::Oval, 240, 90)
+                    .at(320, 120)
+                    .colour(0x00_FFFF_00)
+                    .text("oval", 28),
+            )
+            .with_auto_shape(
+                AutoShapeSpec::new(AutoShape::RoundedRectangle, 240, 90)
+                    .at(40, 240)
+                    .colour(0x0000_00FF)
+                    .text("rounded 14", 14),
+            )];
+        let bytes = write_presentation(&slides).unwrap();
+        std::fs::write("samples/written-shape-text.ppt", &bytes).unwrap();
+        println!("samples/written-shape-text.ppt ({} bytes)", bytes.len());
+    }
+
     // Slides hidden from the show: PowerPoint keeps the pages but skips them.
     {
         let slides = vec![
