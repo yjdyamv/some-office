@@ -2231,7 +2231,7 @@ fn append_picture(out: &mut Vec<u8>, picture: &InlinePicture) {
     let mut f00b: Vec<u8> = Vec::new();
     f00b.extend_from_slice(&[0x93u8, 0x00, 0x0B, 0xF0]);
     f00b.extend_from_slice(&(f00b_len as u32).to_le_bytes());
-    let mut prop = |f00b: &mut Vec<u8>, pid: u16, value: u32| {
+    let prop = |f00b: &mut Vec<u8>, pid: u16, value: u32| {
         f00b.extend_from_slice(&pid.to_le_bytes());
         f00b.extend_from_slice(&value.to_le_bytes());
     };

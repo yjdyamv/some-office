@@ -59,8 +59,6 @@ fn main() {
         println!("saved {out}");
         return;
     }
-    let data = &data;
-
     // The STSH: FIB pairs 2/3 (fcStshfOrig, unused) and 3/3... pair 2 is
     // fcStshf/lcbStshf in the modern numbering (`0x9A + 2*8` is pair 2 =
     // fcStshfOrig; Word writes the real STSH at pair 3's fc). Dump the first

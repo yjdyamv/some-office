@@ -80,7 +80,7 @@ fn main() {
             let word = cfb.stream("WordDocument").unwrap().to_vec();
             let pair = 0x9A;
             let fc = u32::from_le_bytes(word[pair..pair + 4].try_into().unwrap());
-            let lcb = u32::from_le_bytes(word[pair + 4..pair + 8].try_into().unwrap());
+            let _lcb = u32::from_le_bytes(word[pair + 4..pair + 8].try_into().unwrap());
             let stsh_at = fc as usize;
             let cb_stshi = u16::from_le_bytes(body[stsh_at..stsh_at + 2].try_into().unwrap()) as usize;
             let mut pos = stsh_at + 2 + cb_stshi;
@@ -146,7 +146,7 @@ fn main() {
             }
         }
         if name == "WordDocument" {
-            if let Some(mirror) = &donor_mirror {
+            if donor_mirror.is_some() {
                 // Repoint the two inner row ends' `sprmPTableProps` operands
                 // (0x20 and 0x43 in the Data stream) at the transplanted
                 // mirror.
