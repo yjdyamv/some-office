@@ -2748,60 +2748,70 @@ fn blip_entry(image: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `SpContainer` of one picture: the template's frame with the shape id,
-/// the BLIP number and the anchor patched in.
+/// The `SpContainer` of one picture, computed here: `F00A` (spid,
+/// `fHaveAnchor`|`fHaveSpt`), the `F00B` property table with the `pib` and the
+/// anchor in `F010`, then the empty `F011` (`docs/xls.md` §32.4).
 fn picture_frame(spec: &PictureSpec<'_>, spid: u32, pib: u32) -> Vec<u8> {
-    let mut body = include_bytes!("../templates/picture-frame.bin").to_vec();
-    // The template is one complete record already; patch inside its body.
-    let records: Vec<(u16, usize, usize)> = escher_records(&body[8..])
-        .into_iter()
-        .map(|(k, s, l)| (k, s + 8, l))
-        .collect();
-    for (kind, start, len) in records {
-        match kind {
-            0xF00A if len >= 8 => {
-                body[start..start + 4].copy_from_slice(&spid.to_le_bytes());
-            }
-            0xF00B => {
-                // Walk the property table: opid, then a 4- or 6-byte value.
-                let mut at = start;
-                while at + 6 <= start + len {
-                    let opid = u16::from_le_bytes([body[at], body[at + 1]]);
-                    if opid & 0x3FFF == 0x0104 {
-                        body[at + 2..at + 6].copy_from_slice(&pib.to_le_bytes());
-                        break;
-                    }
-                    at += 2 + if opid & 0x8000 != 0 { 6 } else { 4 };
-                }
-            }
-            0xF010 if len >= 18 => {
-                for (slot, value) in [
-                    (0, 2u16),                                  // move with cells, no resize
-                    (1, spec.at.1),                             // colL
-                    (2, 0),                                     // dxL
-                    (3, spec.at.0),                             // rowT
-                    (4, 0),                                     // dyT
-                    (5, spec.at.1 + spec.span.0),               // colR
-                    (6, 0),                                     // dxR
-                    (7, spec.at.0 + spec.span.1),               // rowB
-                    (8, 0),                                     // dyB
-                ] {
-                    body[start + slot * 2..start + slot * 2 + 2]
-                        .copy_from_slice(&value.to_le_bytes());
-                }
-            }
-            _ => {}
-        }
+    let mut sp = Vec::new();
+    // `F00A`: inst 0x4B = msoPicture.
+    sp.extend_from_slice(&[0xB2u8, 0x04, 0x0A, 0xF0]);
+    sp.extend_from_slice(&8u32.to_le_bytes());
+    sp.extend_from_slice(&spid.to_le_bytes());
+    sp.extend_from_slice(&[0x00u8, 0x0A, 0x00, 0x00]); // flags + unused
+    // `F00B`: eight properties (no complex entries — the template carried an
+    // orphaned ten-byte name tail that nothing pointed at, dropped here).
+    sp.extend_from_slice(&[0x83u8, 0x00, 0x0B, 0xF0]);
+    sp.extend_from_slice(&48u32.to_le_bytes());
+    let mut prop = |sp: &mut Vec<u8>, pid: u16, value: u32| {
+        sp.extend_from_slice(&pid.to_le_bytes());
+        sp.extend_from_slice(&value.to_le_bytes());
+    };
+    prop(&mut sp, 0x007F, 0x01FB_0000);
+    prop(&mut sp, 0x4104, pib as u32); // pib: the blip index
+    prop(&mut sp, 0x013F, 0x0006_0000);
+    prop(&mut sp, 0x0006, 0x0000_01BF);
+    prop(&mut sp, 0x0010, 0x0000_01FF);
+    prop(&mut sp, 0x0008, 0x0010_033F);
+    prop(&mut sp, 0x0018, 0x000A_C380);
+    prop(&mut sp, 0x0000, 0x0000_03BF);
+    // `F010`: the two-cell anchor; the frame moves with the cells but does
+    // not resize.
+    sp.extend_from_slice(&[0x00u8, 0x00, 0x10, 0xF0]);
+    sp.extend_from_slice(&18u32.to_le_bytes());
+    for value in [
+        2u16,                          // flags: move with cells, no resize
+        spec.at.1,                     // colL
+        0,                             // dxL
+        spec.at.0,                     // rowT
+        0,                             // dyT
+        spec.at.1 + spec.span.0,       // colR
+        0,                             // dxR
+        spec.at.0 + spec.span.1,       // rowB
+        0,                             // dyB
+    ] {
+        sp.extend_from_slice(&value.to_le_bytes());
     }
-    body
+    // `F011`: empty client data, Excel's placeholder for the anchor.
+    sp.extend_from_slice(&[0x00u8, 0x00, 0x11, 0xF0]);
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x0Fu8, 0x00, 0x04, 0xF0]);
+    out.extend_from_slice(&(sp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sp);
+    out
 }
 
-/// The `Obj` that ties a picture frame to its BLIP: `ot = 8` is "picture".
+/// The `Obj` that ties a picture frame to its BLIP, computed here: `ftCmo`
+/// with `ot = 8` (picture), the two picture flag groups and `ftEnd`.
 fn picture_obj(id: u16) -> Vec<u8> {
-    let mut body = include_bytes!("../templates/picture-obj.bin").to_vec();
-    if body.len() >= 8 {
-        body[6..8].copy_from_slice(&id.to_le_bytes());
-    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x15u8, 0x00, 0x12, 0x00, 0x08, 0x00]); // ftCmo, ot=8
+    body.extend_from_slice(&id.to_le_bytes());
+    body.extend_from_slice(&[0x11u8, 0x60]); // grbit
+    body.extend_from_slice(&[0u8; 12]); // reserved
+    body.extend_from_slice(&[0x07u8, 0x00, 0x02, 0x00, 0xFF, 0xFF]); // ft07 group
+    body.extend_from_slice(&[0x08u8, 0x00, 0x02, 0x00, 0x00, 0x00]); // ft08 group
+    body.extend_from_slice(&[0x00u8, 0x00, 0x00, 0x00]); // ftEnd
     let mut out = Vec::new();
     rec(&mut out, REC_OBJ_WRITE, &body);
     out
@@ -2848,12 +2858,15 @@ fn move_anchor(records: &mut [u8], spec: &ChartSpec<'_>) -> bool {
     false
 }
 
-/// The `Obj` that ties the frame to the chart substream: `ot = 5` is "chart".
+/// The `Obj` that ties the frame to the chart substream, computed here:
+/// `ftCmo` with `ot = 5` (chart) and `ftEnd`.
 fn chart_obj(id: u16) -> Vec<u8> {
-    let mut body = include_bytes!("../templates/chart-obj.bin").to_vec();
-    if body.len() >= 8 {
-        body[6..8].copy_from_slice(&id.to_le_bytes());
-    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x15u8, 0x00, 0x12, 0x00, 0x05, 0x00]); // ftCmo, ot=5
+    body.extend_from_slice(&id.to_le_bytes());
+    body.extend_from_slice(&[0x11u8, 0x40]); // grbit
+    body.extend_from_slice(&[0u8; 12]); // reserved
+    body.extend_from_slice(&[0x00u8, 0x00, 0x00, 0x00]); // ftEnd
     let mut out = Vec::new();
     rec(&mut out, REC_OBJ_WRITE, &body);
     out
@@ -4899,7 +4912,7 @@ here");
         // per further frame.
         assert_eq!(drawings.len(), 2, "{drawings:?}");
         assert_eq!(objects, 2);
-        // The first record declares both frames: 24 + 48 + 124 * 2.
+        // The first record declares both frames: 24 + 48 + 114 * 2.
         let first = crate::records(&stream)
             .into_iter()
             .find(|r| r.kind == 0x00EC)
@@ -4910,7 +4923,7 @@ here");
             first.data[6],
             first.data[7],
         ]);
-        assert_eq!(declared, 24 + 48 + 124 * 2);
+        assert_eq!(declared, 24 + 48 + 114 * 2);
         let read = crate::picture::pictures(&stream);
         assert_eq!(read.len(), 2);
         assert_eq!(read[1].at, Some((6, 3)));
@@ -4939,14 +4952,14 @@ here");
             .collect();
         // One record with the group and the picture frame, one with the chart
         // frame, then the chart's own drawing.
-        assert_eq!(drawings, vec![204, 112, 80]);
+        assert_eq!(drawings, vec![194, 112, 80]);
         let first = crate::records(&stream)
             .into_iter()
             .find(|r| r.kind == 0x00EC)
             .unwrap();
         let declared =
             u32::from_le_bytes([first.data[4], first.data[5], first.data[6], first.data[7]]);
-        assert_eq!(declared, 24 + 48 + 124 + 112);
+        assert_eq!(declared, 24 + 48 + 114 + 112);
         let read = crate::picture::pictures(&stream);
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].at, Some((1, 1)));

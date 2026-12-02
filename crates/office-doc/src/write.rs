@@ -2194,14 +2194,14 @@ fn append_picture(out: &mut Vec<u8>, picture: &InlinePicture) {
     let blip_len = 17 + picture.data.len(); // uid + tag + image
     let fbse_len = 36 + 8 + blip_len; // header fields + the nested BLIP record
     // The wrapper: `PICF` (0x44) + `SpContainer` header (8) + `F00A` (16) +
-    // `F00B` (8 + 54 + 2*name + 10) + `F122` (14) + `F010` (12) + the `FBSE`
+    // `F00B` (8 + 54 + 2*name) + `F122` (14) + `F010` (12) + the `FBSE`
     // record header (8).
     let name: Vec<u8> = PICTURE_NAME
         .encode_utf16()
         .chain([0])
         .flat_map(|c| c.to_le_bytes())
         .collect();
-    let prefix = 0x44 + 8 + 16 + 8 + 54 + name.len() * 2 + 10 + 14 + 12 + 8;
+    let prefix = 0x44 + 8 + 16 + 8 + 54 + name.len() * 2 + 14 + 12 + 8;
     let total = prefix + fbse_len;
 
     // The `PICF`: total length, the picture type, the layout size in twips
@@ -2218,21 +2218,16 @@ fn append_picture(out: &mut Vec<u8>, picture: &InlinePicture) {
     out.extend_from_slice(&picf);
 
     // The `SpContainer`: `F00A` (spid, `fHaveAnchor`|`fHaveSpt`), the `F00B`
-    // property table with the `pib` and the name, the tiny `F122` preset and
-    // the `F010` anchor at the origin.
+    // property table with the `pib` and two complex names (ours), the tiny
+    // `F122` preset and the `F010` anchor at the origin.
     let mut sp = Vec::new();
     sp.extend_from_slice(&[0xB2u8, 0x04, 0x0A, 0xF0]);
     sp.extend_from_slice(&8u32.to_le_bytes());
     sp.extend_from_slice(&0x401u32.to_le_bytes()); // spid
     sp.extend_from_slice(&0x0A00u16.to_le_bytes()); // fHaveAnchor|fHaveSpt
     sp.extend_from_slice(&0u16.to_le_bytes());
-    // The `SpContainer`: `F00A` (spid, `fHaveAnchor`|`fHaveSpt`), the `F00B`
-    // property table with the `pib` and the name, the tiny `F122` preset and
-    // the `F010` anchor at the origin. The `F00B`'s complex data holds the
-    // shape name twice with a fixed 10-byte blob between; the two complex
-    // entries point past the first name.
     let name_len = name.len();
-    let f00b_len = 54 + name_len * 2 + 10;
+    let f00b_len = 54 + name_len * 2;
     let mut f00b: Vec<u8> = Vec::new();
     f00b.extend_from_slice(&[0x93u8, 0x00, 0x0B, 0xF0]);
     f00b.extend_from_slice(&(f00b_len as u32).to_le_bytes());
@@ -2250,8 +2245,6 @@ fn append_picture(out: &mut Vec<u8>, picture: &InlinePicture) {
     prop(&mut f00b, 0x8380, 0x0A);
     prop(&mut f00b, 0x8381, 0x0C); // the second name, complex
     f00b.extend_from_slice(&name);
-    f00b.extend_from_slice(&[0xFEu8, 0x56, 0x47, 0x72, 0x20, 0x00, 0x31,
-        0x00, 0x00, 0x00]);
     f00b.extend_from_slice(&name);
     debug_assert_eq!(f00b.len(), 8 + f00b_len);
     sp.extend_from_slice(&f00b);
